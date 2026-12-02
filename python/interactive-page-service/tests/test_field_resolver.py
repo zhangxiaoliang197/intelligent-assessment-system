@@ -245,5 +245,38 @@ class BuildResolverTest(unittest.TestCase):
         self.assertEqual(resolver.unit_kind(), "facility")
 
 
+class ExplicitSemanticTest(unittest.TestCase):
+    """第 4 批显式语义：role=faction、radiusKind、精确键识别。"""
+
+    def test_radius_kind_from_annotation(self):
+        spec = _spec("t", {"weapon_range": ("double", "", {"role": "radius",
+                                                           "radiusKind": "strike"})})
+        resolver = FieldResolver(spec, ["weapon_range"], "t")
+        self.assertEqual("strike", resolver.radius_kind_of("weapon_range"))
+
+    def test_radius_kind_falls_back_when_unset(self):
+        spec = _spec("t", {"recon_radius_km": ("double", "", {"role": "radius"})})
+        resolver = FieldResolver(spec, ["recon_radius_km"], "t")
+        self.assertEqual("recon", resolver.radius_kind_of("recon_radius_km"))
+
+    def test_faction_role_arbitrary_column_name(self):
+        spec = _spec("t", {"party": ("varchar", "", {
+            "role": "faction",
+            "values": {"A": "合作方", "B": "平台方"},
+        })})
+        resolver = FieldResolver(spec, ["party", "note"], "t")
+        self.assertEqual("party", resolver.faction_column())
+
+    def test_key_column_ignores_id_substring(self):
+        resolver = FieldResolver(None, ["valid_from", "paid_at", "order_id"], "t")
+        self.assertEqual("order_id", resolver.key_column())
+
+    def test_key_column_prefers_annotated_role(self):
+        spec = _spec("t", {"cust_ref": ("varchar", "", {"role": "id"}),
+                           "order_id": ("varchar", "", None)})
+        resolver = FieldResolver(spec, ["cust_ref", "order_id"], "t")
+        self.assertEqual("cust_ref", resolver.key_column())
+
+
 if __name__ == "__main__":
     unittest.main()

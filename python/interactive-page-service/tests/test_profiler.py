@@ -76,6 +76,14 @@ class StaticProfileTest(unittest.TestCase):
         self.assertEqual(cap["entity"]["key"], "vehicle_id")
         self.assertEqual(cap["entity"]["kind"], "platform_ground")
 
+    def test_faction_role_overrides_name(self):
+        """role=faction 的列进入归属能力，不依赖列名/注释里的阵营词。"""
+        schema = _schema()
+        schema["fields"].append({"column": "party", "type": "VARCHAR(16)",
+                                 "semanticJson": '{"role":"faction"}'})
+        profile = profiler.build_profiles(_meta(schema))["byId"]["ds_equip"]
+        self.assertIn("party", profile["capabilities"]["affiliation"])
+
     def test_annotation_wins(self):
         """注解声明的坐标/时间优先于列名推断。"""
         schema = _schema(

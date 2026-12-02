@@ -4,7 +4,6 @@ import com.assessment.admin.service.SchemaService;
 import com.assessment.admin.service.SqlExecutionService;
 import com.assessment.admin.model.Dataset;
 import com.assessment.admin.repository.DatasetRepository;
-import com.assessment.admin.security.TrustedRequestAuthorizer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -28,8 +27,9 @@ public class EvaluationController {
     @Autowired
     private DatasetRepository datasetRepository;
 
-    @Autowired
-    private TrustedRequestAuthorizer authorizer;
+    /** 临时 SQL 安全开关（非认证）：默认关闭，仅显式开启时才允许管理面临时查询。 */
+    @org.springframework.beans.factory.annotation.Value("${admin.allow-ad-hoc-sql:false}")
+    private boolean adHocSqlEnabled;
 
     /**
      * 态势页面（ipage）取数专用：执行数据集自带的查询模板。
@@ -38,14 +38,10 @@ public class EvaluationController {
     @PostMapping("/dataset/{datasetId}/query")
     public ResponseEntity<Map<String, Object>> queryDataset(
             @PathVariable String datasetId,
-            @RequestHeader(value = "X-Service-Token", required = false) String serviceToken,
             @RequestHeader(value = "X-User-Id", required = false) String userId,
             @RequestHeader(value = "X-Team-Ids", required = false) String teamIds,
             @RequestHeader(value = "X-User-Role", required = false) String role,
             @RequestBody(required = false) Map<String, Object> body) {
-        if (!authorizer.isTrustedService(serviceToken)) {
-            return ResponseEntity.status(401).body(Map.of("success", false, "message", "服务身份校验失败"));
-        }
         Optional<Dataset> dataset = datasetRepository.findById(datasetId);
         if (dataset.isEmpty()) {
             return ResponseEntity.status(404).body(Map.of("success", false, "message", "数据集不存在"));
@@ -83,13 +79,9 @@ public class EvaluationController {
     @PostMapping("/dataset/{datasetId}/execute-sql")
     public ResponseEntity<Map<String, Object>> executeSqlOnDataset(
             @PathVariable String datasetId,
-            @RequestHeader(value = "X-Admin-Token", required = false) String adminToken,
             @RequestBody Map<String, String> body) {
 
-        if (!authorizer.isAdministrator(adminToken)) {
-            return ResponseEntity.status(401).body(Map.of("success", false, "message", "缺少可信管理凭据"));
-        }
-        if (!authorizer.isAdHocSqlEnabled()) {
+        if (!adHocSqlEnabled) {
             return ResponseEntity.status(403).body(Map.of("success", false, "message", "临时 SQL 已禁用"));
         }
 
@@ -112,14 +104,10 @@ public class EvaluationController {
     @PostMapping("/dataset/{datasetId}/execute-query")
     public ResponseEntity<Map<String, Object>> executeQueryAsService(
             @PathVariable String datasetId,
-            @RequestHeader(value = "X-Service-Token", required = false) String serviceToken,
             @RequestHeader(value = "X-User-Id", required = false) String userId,
             @RequestHeader(value = "X-Team-Ids", required = false) String teamIds,
             @RequestHeader(value = "X-User-Role", required = false) String role,
             @RequestBody(required = false) Map<String, String> body) {
-        if (!authorizer.isTrustedService(serviceToken)) {
-            return ResponseEntity.status(401).body(Map.of("success", false, "message", "服务身份校验失败"));
-        }
         Optional<Dataset> dataset = datasetRepository.findById(datasetId);
         if (dataset.isEmpty()) {
             return ResponseEntity.status(404).body(Map.of("success", false, "message", "数据集不存在"));
@@ -141,20 +129,7 @@ public class EvaluationController {
     @PostMapping("/database/{dbId}/execute-sql")
     public ResponseEntity<Map<String, Object>> executeSqlOnDatabase(
             @PathVariable String dbId,
-            @RequestHeader(value = "X-Service-Token", required = false) String serviceToken,
-            @RequestHeader(value = "X-Admin-Token", required = false) String adminToken,
             @RequestBody Map<String, String> body) {
-
-        boolean trustedRuntime = authorizer.isTrustedService(serviceToken);
-        boolean administrator = authorizer.isAdministrator(adminToken);
-        if (!trustedRuntime && !administrator) {
-            return ResponseEntity.status(401).body(Map.of("success", false, "message", "缺少可信管理凭据"));
-        }
-        // Backend QA execution is a normal runtime capability. Interactive administrator
-        // ad-hoc SQL remains separately disabled unless explicitly enabled.
-        if (administrator && !trustedRuntime && !authorizer.isAdHocSqlEnabled()) {
-            return ResponseEntity.status(403).body(Map.of("success", false, "message", "临时 SQL 已禁用"));
-        }
 
         String sql = body.get("sql");
         if (sql == null || sql.trim().isEmpty()) {

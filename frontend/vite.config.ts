@@ -8,17 +8,11 @@ import { createReadStream, statSync } from 'node:fs'
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, resolve(__dirname, '..'), '')
-  const adminToken = env.ADMIN_API_TOKEN?.trim()
   // 开发环境瓦片上游与生产 nginx 使用同一环境变量，避免两套口径不一致
   const mapTileUpstream = (env.MAP_TILE_UPSTREAM || 'http://localhost:9090').replace(/\/+$/, '')
   const adminProxy: ProxyOptions = {
     target: 'http://127.0.0.1:10258',
-    changeOrigin: true,
-    configure(proxy) {
-      proxy.on('proxyReq', (proxyReq) => {
-        if (adminToken) proxyReq.setHeader('X-Admin-Token', adminToken)
-      })
-    }
+    changeOrigin: true
   }
 
   return {
@@ -67,8 +61,7 @@ export default defineConfig(({ mode }) => {
         'Cross-Origin-Embedder-Policy': 'credentialless'
       },
       port: 10086,
-      // 开发代理会在 Node 服务端注入管理凭据，因此强制只监听回环地址。
-      // ADMIN_API_TOKEN 不会进入 import.meta.env，也不会被打进浏览器 bundle。
+      // 开发代理只在 Node 服务端转发管理请求，因此强制只监听回环地址。
       host: '127.0.0.1',
       proxy: {
       '/api/config': {

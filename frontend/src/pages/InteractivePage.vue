@@ -73,7 +73,7 @@
         </template>
         <!-- AI 等待态：生成期间显示"分析中..."（与智能问答一致） -->
         <div
-          v-if="store.status === 'generating' && store.sessionId === generatingSession"
+          v-if="store.status === 'generating' && store.sessionId === store.generatingSessionId"
           class="msg msg-ai"
         >
           <AssistantAvatar />
@@ -157,9 +157,9 @@
       <div v-else-if="store.status === 'generating'" class="canvas-placeholder generating">
         <el-icon class="rotating" :size="42" color="#1d4ed8"><Loading /></el-icon>
         <p>{{ activeStepLabel || '正在生成态势页面…' }}</p>
-        <div v-if="store.steps.length" class="gen-steps">
+        <div v-if="compactSteps.length" class="gen-steps">
           <span
-            v-for="s in store.steps"
+            v-for="s in compactSteps"
             :key="s.id"
             :class="['gen-step', s.state]"
           >{{ s.label }}</span>
@@ -204,8 +204,7 @@ const input = ref('')
 // 打开态势页面默认全屏：左侧修正对话栏初始收起，仅保留悬浮「对话」展开按钮
 const leftCollapsed = ref(true)
 const chatScrollRef = ref<HTMLElement | null>(null)
-// 发起修订时的会话快照：完成回写消息前若已切换页面/会话，则不本地追加
-let generatingSession = ''
+// 本轮生成所属会话由 store 统一持有（跨路由保留），此处不再维护本地快照
 
 const canRevise = computed(
   () => store.status === 'ready' && store.intent === 'data_page' && !!store.pageId,
@@ -215,6 +214,9 @@ const activeStepLabel = computed(() => {
   const active = store.steps.find((s) => s.state === 'active')
   return active ? `${active.label}${active.detail ? '：' + active.detail : ''}` : ''
 })
+
+// 工作台占位只展示主阶段，子任务（q1…qn）留在右侧执行面板，避免这里排成长条
+const compactSteps = computed(() => store.steps.filter((s) => !s.parent))
 
 // 本轮套用技能的展示条（未套用或未生效时不显示 / 示警）
 const appliedSkillBar = computed(() => {
@@ -287,7 +289,6 @@ async function onSend() {
   const q = input.value.trim()
   if (!q || store.status === 'generating' || !canRevise.value) return
   input.value = ''
-  generatingSession = store.sessionId
   store.appendLocalMessage({ role: 'user', kind: 'text', content: q })
   await scrollToBottom()
   await store.generate(q, { sessionId: store.sessionId, parentPageId: store.pageId })
@@ -296,7 +297,7 @@ async function onSend() {
 // 修订结束 → 同步消息 + 修正 URL 指向新页面
 watch(() => store.status, async (val) => {
   if (val === 'generating') return
-  if (store.sessionId !== generatingSession) return
+  if (store.sessionId !== store.generatingSessionId) return
   if (val === 'ready') {
     if (store.intent === 'general') {
       store.appendLocalMessage({ role: 'ai', kind: 'direct', content: store.directAnswer })
@@ -327,7 +328,11 @@ onMounted(async () => {
   // 此时不能 resetRound()，否则会清空页面并丢失流式进度。
   const reusable = !!pid && pid === store.pageId
     && (store.status === 'generating' || store.status === 'ready')
-  if (reusable) return
+  if (reusable) {
+    // 生成在离场期间已完成时，补发结果回执
+    store.restoreRoundResult()
+    return
+  }
 
   store.resetRound()
   if (pid) {

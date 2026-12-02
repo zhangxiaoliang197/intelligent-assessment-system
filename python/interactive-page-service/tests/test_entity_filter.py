@@ -81,5 +81,25 @@ class AnnotatedVocabularyTest(unittest.TestCase):
         self.assertEqual(aliases, {})
 
 
+class LabelOnlyMeaningTest(unittest.TestCase):
+    """纯字段标签（如「配送状态」）不是枚举取值，不得被实体过滤误伤。"""
+
+    def test_label_only_meaning_is_not_enum(self):
+        graph = _graph({"status": ("varchar", "配送状态", None)})
+        dc = next(c for c in graph.dimension_columns() if c.column == "status")
+        standards, _ = entity_filter._build_column_vocabulary(graph, dc)
+        self.assertNotIn("配送状态", standards)
+        scope, _ = entity_filter.resolve_scope("按配送状态统计", graph, ["flight_log"])
+        self.assertEqual(scope, {})
+
+    def test_explicit_enum_still_parsed(self):
+        from agent.dimension_graph import parse_enum_tokens
+        self.assertEqual(parse_enum_tokens("配送状态"), [])
+        self.assertEqual(parse_enum_tokens("配送状态；配送中/已签收/运输中"),
+                         ["配送中", "已签收", "运输中"])
+        self.assertEqual(parse_enum_tokens("类别：侦察机/轰炸机"), ["侦察机", "轰炸机"])
+        self.assertEqual(parse_enum_tokens("阵营（蓝方/红方）"), ["蓝方", "红方"])
+
+
 if __name__ == "__main__":
     unittest.main()

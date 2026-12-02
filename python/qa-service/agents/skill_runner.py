@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, AsyncGenerator, Callable, Dict, List
 
 from .skill_catalog import resolve_skill_datasets
+from .field_text import merge_field_texts
 from .state import EvaluationState
 from .text_to_sql import _validate_sql, run_text_to_sql
 from .tools import (
@@ -218,11 +219,11 @@ async def _resolve_runtime_datasets(
             if not isinstance(column, dict):
                 continue
             rendered = str(column.get("columnName") or "")
-            comment = str(
-                column.get("comment")
-                or column.get("businessMeaning")
-                or column.get("annotation")
-                or ""
+            # 数据库注释、业务含义、人工备注合并后参与表匹配
+            comment = merge_field_texts(
+                column.get("comment"),
+                column.get("businessMeaning"),
+                column.get("annotation"),
             ).strip()
             columns.append(f"{rendered}({comment[:100]})" if comment else rendered)
         table_context.append({
@@ -417,9 +418,10 @@ async def _metadata_operation_rows(
                         "可为空": column.get("isNullable", column.get("nullable", "")),
                         "主键": column.get("isPrimaryKey", False),
                         "字段注释": column.get("comment") or "",
-                        "业务含义": column.get("businessMeaning")
-                        or column.get("annotation")
-                        or "",
+                        "业务含义": merge_field_texts(
+                            column.get("businessMeaning"),
+                            column.get("annotation"),
+                        ),
                     }
                 )
         return columns, rows

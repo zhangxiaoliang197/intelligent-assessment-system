@@ -150,7 +150,7 @@
                 </template>
                 <!-- AI 等待态：生成期间显示"分析中..."（与智能问答一致） -->
                 <div
-                  v-if="store.status === 'generating' && store.sessionId === generatingSession"
+                  v-if="store.status === 'generating' && store.sessionId === store.generatingSessionId"
                   class="message assistant"
                 >
                   <AssistantAvatar />
@@ -208,7 +208,7 @@
                 <div class="section-header"><h5>生成步骤</h5></div>
                 <div class="steps-list">
                   <div
-                    v-for="s in store.steps"
+                    v-for="s in stepTree"
                     :key="s.id"
                     :class="['inline-step', stepStatusClass(s.state)]"
                   >
@@ -222,6 +222,24 @@
                       <div class="inline-step-title">{{ s.label }}</div>
                     </div>
                     <div v-if="s.detail" class="inline-step-detail">{{ s.detail }}</div>
+                    <div v-if="s.children.length" class="inline-substeps">
+                      <div
+                        v-for="c in s.children"
+                        :key="c.id"
+                        :class="['inline-step', 'inline-substep', stepStatusClass(c.state)]"
+                      >
+                        <div class="inline-step-header">
+                          <div class="inline-step-icon">
+                            <el-icon v-if="c.state === 'completed'"><CircleCheck /></el-icon>
+                            <el-icon v-else-if="c.state === 'error'"><CircleClose /></el-icon>
+                            <el-icon v-else-if="c.state === 'active'" class="rotating"><Loading /></el-icon>
+                            <span v-else class="step-dot-pending" />
+                          </div>
+                          <div class="inline-step-title">{{ c.label }}</div>
+                        </div>
+                        <div v-if="c.detail" class="inline-step-detail">{{ c.detail }}</div>
+                      </div>
+                    </div>
                   </div>
                 </div>
                 <el-empty v-if="!store.steps.length" description="发送问题后展示执行步骤" :image-size="56" />
@@ -309,8 +327,7 @@ const dsDialogVisible = ref(false)
 const dataSources = ref<Array<{ id: string; name: string; type?: string; status?: string }>>([])
 const dataSourceId = ref('')
 // 技能选择由 store 统一持有（会话级）：此处不再维护本地默认值，避免与工作台入口漂移
-// 发起生成时的会话快照：完成回写消息前若用户已切换会话，则不本地追加（后端已落库）
-const generatingSession = ref('')
+// 本轮生成所属会话由 store 统一持有（跨路由保留），此处不再维护本地快照
 
 // ── 历史记录搜索（与智能问答等模块一致）──
 const sessionSearch = ref('')
@@ -354,12 +371,27 @@ const suggestions = [
   },
 ]
 
-// ── 执行面板进度（三阶段步骤收敛为百分比）──
+// ── 执行面板进度（只统计叶子步骤，容器步骤不重复计数）──
 const execProgress = computed(() => {
   const steps = store.steps
   if (!steps.length) return { done: 0, total: 0, percent: 0 }
-  const done = steps.filter((s) => s.state === 'completed' || s.state === 'error').length
-  return { done, total: steps.length, percent: Math.round((done / steps.length) * 100) }
+  const parentIds = new Set(steps.filter((s) => s.parent).map((s) => String(s.parent)))
+  const leaves = steps.filter((s) => !parentIds.has(s.id))
+  const done = leaves.filter((s) => s.state === 'completed' || s.state === 'error').length
+  return { done, total: leaves.length, percent: Math.round((done / Math.max(1, leaves.length)) * 100) }
+})
+
+/** 主阶段 + 子任务两级结构，子任务按 order 排序 */
+const stepTree = computed(() => {
+  const childrenOf = (pid: string) => store.steps
+    .filter((s) => s.parent === pid)
+    .slice()
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+  return store.steps
+    .filter((s) => !s.parent)
+    .slice()
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .map((s) => ({ ...s, children: childrenOf(s.id) }))
 })
 
 const activeStepLabel = computed(() => {
@@ -474,7 +506,6 @@ async function onSend(text?: string) {
       return
     }
   }
-  generatingSession.value = store.sessionId
   store.appendLocalMessage({ role: 'user', kind: 'text', content: q })
   showExecPanel.value = true
   await scrollToBottom()
@@ -497,7 +528,7 @@ watch(() => store.status, async (val) => {
     await scrollToBottom()
     return
   }
-  if (store.sessionId !== generatingSession.value) return
+  if (store.sessionId !== store.generatingSessionId) return
   if (val === 'ready') {
     if (store.intent === 'general') {
       store.appendLocalMessage({ role: 'ai', kind: 'direct', content: store.directAnswer })
@@ -543,7 +574,7 @@ onMounted(async () => {
   // 从评估分析/态势页工作台返回时，store 中保存着刚生成页面的执行步骤；
   // 此时不能 resetRound()，否则执行过程面板会变成空白/全 pending。
   const hasLivePage = !!store.pageId
-    && (store.status === 'generating' || store.status === 'ready')
+    && (store.status === 'generating' || store.status === 'ready' || store.status === 'failed')
   if (!hasLivePage) {
     store.resetRound()
   }
@@ -558,6 +589,8 @@ onMounted(async () => {
       await scrollToBottom()
     } catch { /* 会话可能已删除，静默忽略 */ }
   }
+  // 若生成在离场期间已完成，补发结果回执（否则回来后看不到页面卡片/错误）
+  store.restoreRoundResult()
 })
 </script>
 
@@ -861,6 +894,10 @@ onMounted(async () => {
 .inline-step.completed .inline-step-icon { color: #67c23a; }
 .inline-step.error .inline-step-icon { color: #f56c6c; }
 .step-dot-pending { width: 8px; height: 8px; border-radius: 50%; background: #e2e8f0; display: inline-block; }
+.inline-substeps { margin-left: 12px; border-left: 1px dashed #e2e8f0; padding-left: 8px; }
+.inline-substep { padding: 6px 8px; }
+.inline-substep .inline-step-title { font-weight: 400; color: #334155; font-size: 12px; }
+.inline-substep .inline-step-detail { padding-left: 22px; }
 .dataset-list { display: flex; flex-direction: column; padding: 6px 10px; }
 .dataset-item {
   display: flex; align-items: center; gap: 6px;

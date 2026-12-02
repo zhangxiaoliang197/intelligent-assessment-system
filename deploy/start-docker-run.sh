@@ -60,8 +60,6 @@ LOG_LEVEL="${LOG_LEVEL:-INFO}"
 LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-14}"
 LOG_MAX_SIZE_MB="${LOG_MAX_SIZE_MB:-100}"
 INTERNAL_SERVICE_TOKEN="${INTERNAL_SERVICE_TOKEN:-}"
-ADMIN_API_TOKEN="${ADMIN_API_TOKEN:-}"
-ADMIN_UI_PASSWORD="${ADMIN_UI_PASSWORD:-}"
 IPAGE_LLM_ALLOWED_HOSTS="${IPAGE_LLM_ALLOWED_HOSTS:-api.deepseek.com,localhost,127.0.0.1,::1}"
 # 内网 HTTP 大模型端点：开启后仍只放行清单内主机，避免任意明文外联
 LLM_ALLOW_INSECURE_HTTP="${LLM_ALLOW_INSECURE_HTTP:-false}"
@@ -97,19 +95,9 @@ if [ ${#INTERNAL_SERVICE_TOKEN} -lt 24 ] || [ "$INTERNAL_SERVICE_TOKEN" = "local
     echo "ERROR: INTERNAL_SERVICE_TOKEN 必须显式配置为至少 24 位随机值"
     exit 1
 fi
-if [ ${#ADMIN_API_TOKEN} -lt 24 ]; then
-    echo "ERROR: ADMIN_API_TOKEN 必须显式配置为至少 24 位随机值"
-    exit 1
-fi
-if [ ${#ADMIN_UI_PASSWORD} -lt 16 ] || [ "$ADMIN_UI_PASSWORD" = "$ADMIN_API_TOKEN" ] || [ "$ADMIN_UI_PASSWORD" = "$INTERNAL_SERVICE_TOKEN" ]; then
-    echo "ERROR: ADMIN_UI_PASSWORD 必须为至少 16 位且与服务凭据不同的随机值"
-    exit 1
-fi
-case "$ADMIN_UI_PASSWORD" in
-    *'$'*) echo "ERROR: ADMIN_UI_PASSWORD 不能包含美元符号"; exit 1 ;;
-esac
+# 管理面登录认证已按要求移除，不再校验/注入 ADMIN_API_TOKEN、ADMIN_UI_PASSWORD。
 
-export INTERNAL_SERVICE_TOKEN ADMIN_API_TOKEN ADMIN_UI_PASSWORD
+export INTERNAL_SERVICE_TOKEN
 
 echo "  数据目录: $DATA_DIR"
 echo "  日志目录: $LOG_DIR_HOST"
@@ -241,7 +229,6 @@ docker run -d --name assessment-admin \
     -e DB_TYPE="$DB_TYPE" \
     -e SPRING_PROFILES_ACTIVE="$LOG_ENV" \
     -e INTERNAL_SERVICE_TOKEN="$INTERNAL_SERVICE_TOKEN" \
-    -e ADMIN_API_TOKEN="$ADMIN_API_TOKEN" \
     -e IPAGE_SERVICE_URL="http://assessment-ipage:10257" \
     -e ANNOTATION_DRAFT_ENABLED="${ANNOTATION_DRAFT_ENABLED:-true}" \
     -e ANNOTATION_DRAFT_MAX_COLUMNS="${ANNOTATION_DRAFT_MAX_COLUMNS:-40}" \
@@ -432,8 +419,6 @@ docker run -d --name assessment-frontend \
     --network "$NET_NAME" \
     -e TZ=Asia/Shanghai \
     -p 10086:80 \
-    -e ADMIN_API_TOKEN="$ADMIN_API_TOKEN" \
-    -e ADMIN_UI_PASSWORD="$ADMIN_UI_PASSWORD" \
     -e MAP_TILE_UPSTREAM="$MAP_TILE_UPSTREAM" \
     --add-host host.docker.internal:host-gateway \
     --log-driver json-file \

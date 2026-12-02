@@ -16,6 +16,18 @@ export interface IpageStep {
   label: string
   state: 'pending' | 'active' | 'completed' | 'error'
   detail?: string
+  /** 父步骤 id：子任务挂在容器步骤下（如 q1 挂在 research） */
+  parent?: string
+  /** stage=主阶段；subtask=子任务 */
+  kind?: 'stage' | 'subtask'
+  /** 同一父步骤下的展示顺序 */
+  order?: number
+  /** 数据行数（子问题完成时） */
+  rows?: number
+  /** 地理形态：tracks/points/circles/none */
+  geoKind?: string
+  /** 子问题告警 */
+  warnings?: string[]
 }
 
 export interface IpageHistoryItem {
@@ -138,6 +150,12 @@ export const useInteractiveStore = defineStore('interactive', () => {
   const sessionId = ref('')
   const sessions = ref<IpageSession[]>([])
   const messages = ref<IpageChatMessage[]>([])
+  /**
+   * 本轮生成所属会话。
+   * 必须放在 store 而非组件内：离开页面会销毁组件，局部变量丢失后
+   * 等待态判定与「完成回执」都会失效（呼吸灯消失、结果不返回）。
+   */
+  const generatingSessionId = ref('')
 
   // ── 评估分析 → 态势页面生成任务（跨路由保留，避免返回后回执消失）──
   const situationTask = ref<EvaluationSituationTask | null>(null)
@@ -244,6 +262,7 @@ export const useInteractiveStore = defineStore('interactive', () => {
 
   function resetRound() {
     closeStream()
+    generatingSessionId.value = ''
     pageId.value = ''
     parentPageId.value = ''
     status.value = 'idle'
@@ -259,48 +278,94 @@ export const useInteractiveStore = defineStore('interactive', () => {
     errorMsg.value = ''
     datasetLogs.value = []
     steps.value = [
-      { id: 'plan', label: '分析问题与规划页面', state: 'pending' },
-      { id: 'research', label: '查询数据集', state: 'pending' },
-      { id: 'write', label: '生成交互页面', state: 'pending' },
+      { id: 'plan', label: '分析问题与规划页面', state: 'pending', kind: 'stage', order: 0 },
+      { id: 'research', label: '查询数据集', state: 'pending', kind: 'stage', order: 1 },
+      { id: 'write', label: '生成交互页面', state: 'pending', kind: 'stage', order: 2 },
     ]
   }
 
-  function setStep(id: string, state: IpageStep['state'], detail?: string) {
-    const step = steps.value.find((s) => s.id === id)
-    if (step) {
-      step.state = state
-      if (detail !== undefined) step.detail = detail
+  /** 按 id 新增或合并步骤（支持动态子任务）；新步骤带 parent 时挂到容器步骤下 */
+  function upsertStep(patch: Partial<IpageStep> & { id: string }) {
+    const idx = steps.value.findIndex((s) => s.id === patch.id)
+    if (idx >= 0) {
+      steps.value[idx] = { ...steps.value[idx], ...patch }
+    } else {
+      steps.value.push({ label: patch.id, state: 'pending', ...patch } as IpageStep)
     }
+  }
+
+  function setStep(id: string, state: IpageStep['state'], detail?: string) {
+    upsertStep(detail === undefined ? { id, state } : { id, state, detail })
   }
 
   // ── SSE 事件落库 ──
   function applyEvent(type: string, data: any) {
     switch (type) {
-      case 'plan':
+      case 'plan': {
         plan.value = data.plan || null
         if (data.title) title.value = data.title
-        setStep('plan', 'completed')
-        setStep('research', 'active')
+        const sqCount = Array.isArray(data.plan?.subQuestions) ? data.plan.subQuestions.length : 0
+        const secCount = Array.isArray(data.plan?.sections) ? data.plan.sections.length : 0
+        upsertStep({
+          id: 'plan', state: 'completed',
+          detail: sqCount || secCount ? `规划 ${sqCount} 个子问题 · ${secCount} 个区块` : '规划完成',
+        })
+        upsertStep({ id: 'research', state: 'active' })
         break
-      case 'progress':
-        if (data.stage) {
+      }
+      case 'progress': {
+        if (data.stepId) {
+          // 结构化进度：按 stepId upsert，支持子任务嵌套
+          const patch: Partial<IpageStep> & { id: string } = {
+            id: String(data.stepId),
+            state: (data.state as IpageStep['state']) || 'active',
+          }
+          if (data.label) patch.label = String(data.label)
+          if (data.detail !== undefined) patch.detail = String(data.detail)
+          if (data.parent) patch.parent = String(data.parent)
+          if (data.kind) patch.kind = data.kind
+          if (data.order !== undefined) patch.order = Number(data.order)
+          upsertStep(patch)
+          if (patch.parent) upsertStep({ id: patch.parent, state: 'active' })
+        } else if (data.stage) {
+          // 兼容旧后端：只有粗粒度 stage
           const stageMap: Record<string, string> = { plan: 'plan', research: 'research', write: 'write' }
           const stepId = stageMap[data.stage]
           if (stepId) setStep(stepId, 'active', data.message)
         }
         break
-      case 'dataset':
+      }
+      case 'dataset': {
         datasetLogs.value.push(data)
-        setStep('research', 'active',
-          `已获取 ${datasetLogs.value.length} 个数据集：${datasetLogs.value.map((d) => d.name).join('、')}`)
+        const qid = String(data.qid || '')
+        if (qid) {
+          const modeLabel = data.mode === 'aggregate' ? '聚合'
+            : data.mode === 'timeseries' ? '时序' : '明细'
+          const parts: string[] = []
+          if (data.name) parts.push(String(data.name))
+          parts.push(modeLabel)
+          if (data.geoKind && data.geoKind !== 'none') parts.push(`geo=${data.geoKind}`)
+          if (data.totalRows !== undefined && data.totalRows !== null) parts.push(`${data.totalRows} 行`)
+          if (data.truncated) parts.push('已抽稀')
+          const warnings = Array.isArray(data.warnings) ? data.warnings : []
+          if (warnings.length) parts.push(`${warnings.length} 条告警`)
+          upsertStep({
+            id: qid, parent: 'research', kind: 'subtask', state: 'completed',
+            detail: parts.join(' · '), rows: data.totalRows, geoKind: data.geoKind,
+            warnings,
+          })
+        }
+        upsertStep({ id: 'research', state: 'active',
+          detail: `已获取 ${datasetLogs.value.length} 个数据集` })
         break
+      }
       case 'direct':
         intent.value = 'general'
         directAnswer.value = data.directAnswer || ''
         if (data.title) title.value = data.title
         steps.value = []
         break
-      case 'page':
+      case 'page': {
         intent.value = 'data_page'
         html.value = data.html || ''
         dataBundle.value = data.bundle || null
@@ -309,9 +374,15 @@ export const useInteractiveStore = defineStore('interactive', () => {
         usedTemplate.value = !!data.usedTemplate
         guardIssues.value = data.guardIssues || []
         revised.value = data.revised === undefined ? true : !!data.revised
-        setStep('write', 'completed')
+        const rounds = Number(data.rounds || 0)
+        const issueCount = Number(data.issueCount || 0)
+        const writeBits: string[] = [data.usedTemplate ? '已生成（标准模板兜底）' : '页面已生成']
+        if (rounds > 0) writeBits.push(`校验 ${rounds} 轮`)
+        if (issueCount > 0) writeBits.push(`${issueCount} 条问题`)
+        setStep('write', 'completed', writeBits.join(' · '))
         setStep('research', 'completed')
         break
+      }
       case 'error':
         errorMsg.value = data.message || '生成失败'
         if (data.fatal) {
@@ -405,6 +476,7 @@ export const useInteractiveStore = defineStore('interactive', () => {
     const epoch = ++generationEpoch
     resetRound()
     generationEpoch = epoch
+    generatingSessionId.value = opts.sessionId || sessionId.value || ''
     query.value = q2
     parentPageId.value = opts.parentPageId || ''
     status.value = 'generating'
@@ -436,6 +508,7 @@ export const useInteractiveStore = defineStore('interactive', () => {
       const data = resp.data || resp
       pageId.value = data.pageId
       if (data.sessionId && !sessionId.value) sessionId.value = data.sessionId
+      if (data.sessionId && !generatingSessionId.value) generatingSessionId.value = data.sessionId
       // POST 返回后立即把页面 id 绑定到评估页任务，方便返回时恢复回执
       syncSituationTask()
       subscribeSSE(data.pageId, epoch)
@@ -456,6 +529,7 @@ export const useInteractiveStore = defineStore('interactive', () => {
     if (situationTask.value?.status === 'generating') {
       updateSituationTask({ status: 'failed', error: '态势页面生成已取消' })
     }
+    generatingSessionId.value = ''
     status.value = 'idle'
   }
 
@@ -494,32 +568,72 @@ export const useInteractiveStore = defineStore('interactive', () => {
       ? { plan: '解析评估产物并规划页面', research: '整理勾选产物', write: '生成交互页面' }
       : { plan: '分析问题与规划页面', research: '查询数据集', write: '生成交互页面' }
     const pageTitle = String(plan?.title || item?.title || '')
+    const subQuestions = Array.isArray(plan?.subQuestions) ? plan.subQuestions : []
+    const sections = Array.isArray(plan?.sections) ? plan.sections : []
+    const planDetail = hasPlan
+      ? `规划 ${subQuestions.length} 个子问题 · ${sections.length} 个区块`
+        + (pageTitle ? `（${pageTitle}）` : '')
+      : undefined
     const researchDetail = isEvaluation
       ? `已整理 ${datasets.length} 个评估产物`
-      : sqlLog.length
-        ? `已执行 ${sqlLog.length} 条取数 SQL`
-        : datasets.length ? `已获取 ${datasets.length} 个数据集` : ''
+      : datasets.length
+        ? `已获取 ${datasets.length} 个数据集`
+        : sqlLog.length ? `已执行 ${sqlLog.length} 条取数 SQL` : ''
+
+    // 子问题 → 明细步骤：有落库结果即视为完成，失败/生成中按状态回填
+    const datasetByQid = new Map<string, any>()
+    for (const d of datasets) {
+      datasetByQid.set(String(d?.id || d?.qid || d?.datasetId || ''), d)
+    }
+    const childSteps: IpageStep[] = []
+    subQuestions.forEach((sq: any, i: number) => {
+      const qid = String(sq?.id || `q${i + 1}`)
+      const d = datasetByQid.get(qid)
+      const mode = String(sq?.mode || d?.mode || '')
+      const modeLabel = mode === 'aggregate' ? '聚合' : mode === 'timeseries' ? '时序' : '明细'
+      const geoKind = String(d?.geo?.kind || d?.geoKind || '')
+      const parts: string[] = []
+      if (d?.name) parts.push(String(d.name))
+      parts.push(modeLabel)
+      if (geoKind && geoKind !== 'none') parts.push(`geo=${geoKind}`)
+      if (d?.totalRows !== undefined && d?.totalRows !== null) parts.push(`${d.totalRows} 行`)
+      if (d?.truncated) parts.push('已抽稀')
+      const warnings = Array.isArray(d?.warnings) ? d.warnings : []
+      if (warnings.length) parts.push(`${warnings.length} 条告警`)
+      const qState: IpageStep['state'] = d ? 'completed'
+        : failed ? 'error' : generating ? 'active' : 'pending'
+      const qtext = String(sq?.question || '').trim()
+      const short = qtext.length > 24 ? qtext.slice(0, 24) + '…' : qtext
+      childSteps.push({
+        id: qid,
+        label: `${qid} ${short}`.trim() || qid,
+        state: qState,
+        parent: 'research',
+        kind: 'subtask',
+        order: i,
+        detail: parts.join(' · ') || undefined,
+        rows: d?.totalRows,
+        geoKind: geoKind || undefined,
+        warnings,
+      })
+    })
+
     const writeDetail = hasHtml
-      ? '页面已生成'
+      ? (item?.error === 'template_fallback' ? '已生成（标准模板兜底）' : '页面已生成')
       : failed ? String(item?.error || '页面生成失败') : ''
 
     return [
       {
-        id: 'plan',
-        label: labels.plan,
-        state: planState,
-        detail: pageTitle ? `页面标题：${pageTitle}` : undefined,
+        id: 'plan', label: labels.plan, state: planState, kind: 'stage', order: 0,
+        detail: planDetail,
       },
       {
-        id: 'research',
-        label: labels.research,
-        state: researchState,
+        id: 'research', label: labels.research, state: researchState, kind: 'stage', order: 1,
         detail: researchDetail || undefined,
       },
+      ...childSteps,
       {
-        id: 'write',
-        label: labels.write,
-        state: writeState,
+        id: 'write', label: labels.write, state: writeState, kind: 'stage', order: 2,
         detail: writeDetail || undefined,
       },
     ]
@@ -660,6 +774,36 @@ export const useInteractiveStore = defineStore('interactive', () => {
     })
   }
 
+  /**
+   * 生成在组件离场期间结束时，补一条结果回执。
+   *
+   * 组件的 status watch 只在挂载期间生效；若用户生成中离开、回来时状态已是 ready/failed，
+   * watch 不会补发消息。这里按 pageId/内容去重后补上，避免"回来了却看不到结果"。
+   */
+  function restoreRoundResult() {
+    if (!generatingSessionId.value || generatingSessionId.value !== sessionId.value) return
+    if (status.value === 'ready') {
+      if (intent.value === 'general') {
+        const text = directAnswer.value || ''
+        if (!messages.value.some((m) => m.kind === 'direct' && m.content === text)) {
+          appendLocalMessage({ role: 'ai', kind: 'direct', content: text })
+        }
+      } else if (pageId.value) {
+        if (!messages.value.some((m) => m.kind === 'page_card' && m.pageId === pageId.value)) {
+          appendLocalMessage({
+            role: 'ai', kind: 'page_card', content: '',
+            pageId: pageId.value, title: title.value, usedTemplate: usedTemplate.value,
+          })
+        }
+      }
+    } else if (status.value === 'failed') {
+      const text = errorMsg.value || '生成失败'
+      if (!messages.value.some((m) => m.kind === 'error' && m.content === text)) {
+        appendLocalMessage({ role: 'ai', kind: 'error', content: text })
+      }
+    }
+  }
+
   async function loadSessions() {
     try {
       const resp: any = await api.get('/ipage/sessions?pageNo=1&size=50')
@@ -734,14 +878,14 @@ export const useInteractiveStore = defineStore('interactive', () => {
     html, dataBundle, plan, directAnswer, usedTemplate, guardIssues, revised,
     errorMsg, steps, datasetLogs,
     history, historyTotal, historyPage,
-    sessionId, sessions, messages,
+    sessionId, sessions, messages, generatingSessionId,
     situationTask,
     startSituationTask, updateSituationTask, clearSituationTask,
     skills, skillsEnabled, matchedSkill,
     skillChoice, skillDefaultMode, effectiveSkillChoice, setSkillChoice, resolveSkillChoice,
     generate, cancel, loadPage, attachPage, loadFromRecord, fetchHistory, removePage,
     resetRound, closeStream,
-    appendLocalMessage, loadSessions, createSession, loadSession, deleteSession,
+    appendLocalMessage, restoreRoundResult, loadSessions, createSession, loadSession, deleteSession,
     loadSkills,
   }
 })

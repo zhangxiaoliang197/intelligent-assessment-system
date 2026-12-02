@@ -88,6 +88,10 @@ public class AdminController {
     @Autowired
     private com.assessment.admin.service.AnnotationDraftService annotationDraftService;
 
+    /** Excel 导入的字段翻译：仅用于 LLM 元数据兜底，不覆盖人工注解。 */
+    @Autowired
+    private com.assessment.admin.repository.TextTranslationRepository textTranslationRepo;
+
     @Autowired
     private DriverJarResolver driverJarResolver;
 
@@ -1043,17 +1047,20 @@ public class AdminController {
         try {
             try (Connection conn = getJdbcConnection(driver, jdbcUrl, dbConfig.getUsername(), dbConfig.getPassword())) {
                 DatabaseMetaData metadata = conn.getMetaData();
-                List<Map<String, Object>> columns = readMetadataColumns(
-                        metadata, safeCatalog(conn), safeSchema(conn), tableName);
-                if (columns.isEmpty()) {
-                    columns = readMetadataColumns(metadata, null, null, tableName);
-                }
+                // 统一走表结构读取器：自动枚举 schema 与大小写，元数据为空时用空结果集兜底
+                // （达梦/Oracle 的视图与小写表名靠这个才能读到列）。
+                List<Map<String, Object>> columns = com.assessment.admin.service.TableStructureReader
+                        .read(conn, tableName);
 
                 Map<String, Object> response = new LinkedHashMap<>();
                 response.put("success", true);
                 response.put("tableName", tableName);
                 response.put("columns", columns);
                 response.put("count", columns.size());
+                if (columns.isEmpty()) {
+                    response.put("message", "未能读取表结构：已尝试 schema、大小写与空结果集三种方式，"
+                            + "请确认表名/视图名正确，且当前账号对该对象有查询权限");
+                }
                 appendDatabaseProfile(response, dbConfig, metadata);
                 return ResponseEntity.ok(response);
             }
@@ -1113,7 +1120,7 @@ public class AdminController {
                 "sysadmin"
         );
         int rawCount = 0;
-        try (ResultSet rs = metadata.getTables(catalog, schema, "%", new String[]{"TABLE"})) {
+        try (ResultSet rs = metadata.getTables(catalog, schema, "%", new String[]{"TABLE", "VIEW"})) {
             while (rs.next()) {
                 rawCount++;
                 String tableName = rs.getString("TABLE_NAME");
@@ -1242,6 +1249,44 @@ public class AdminController {
             } catch (SQLException e2) {
                 logger.warn("all_tables 兜底查询也失败: {}", e2.getMessage());
             }
+        }
+        // 视图同样要补齐：财务/业务库常以 v_ 开头的视图对外提供数据
+        appendViewsViaSql(conn, tables, seen);
+    }
+
+    /** 达梦/Oracle 兜底：补视图（user_views → all_views）。 */
+    private void appendViewsViaSql(Connection conn, List<Map<String, Object>> tables, Set<String> seen) {
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT view_name FROM user_views ORDER BY view_name")) {
+            appendViewRows(rs, "", tables, seen, 1);
+        } catch (SQLException e) {
+            logger.warn("user_views 兜底查询失败: {}", e.getMessage());
+            try (Statement stmt = conn.createStatement();
+                 ResultSet rs = stmt.executeQuery(
+                         "SELECT owner, view_name FROM all_views ORDER BY owner, view_name")) {
+                appendViewRows(rs, null, tables, seen, 2);
+            } catch (SQLException e2) {
+                logger.warn("all_views 兜底查询也失败: {}", e2.getMessage());
+            }
+        }
+    }
+
+    private void appendViewRows(ResultSet rs, String fixedSchema,
+                                List<Map<String, Object>> tables, Set<String> seen,
+                                int nameColumn) throws SQLException {
+        while (rs.next()) {
+            String schema = fixedSchema == null ? Objects.toString(rs.getString(1), "") : fixedSchema;
+            String name = rs.getString(nameColumn);
+            if (name == null || name.isBlank() || !seen.add(name.toLowerCase(Locale.ROOT))) {
+                continue;
+            }
+            Map<String, Object> table = new LinkedHashMap<>();
+            table.put("tableName", name);
+            table.put("schemaName", schema);
+            table.put("catalogName", "");
+            table.put("tableComment", "");
+            table.put("objectType", "VIEW");
+            tables.add(table);
         }
     }
 
@@ -1379,10 +1424,14 @@ public class AdminController {
             fa.setColumnComment((String) item.get("columnComment"));
             fa.setAnnotation((String) item.get("annotation"));
             fa.setBusinessMeaning((String) item.get("businessMeaning"));
+            fa.setMeaningSource(normalizeMeaningSource(item.get("meaningSource"),
+                    (String) item.get("businessMeaning")));
             fa.setDataCategory((String) item.get("dataCategory"));
             fa.setSemanticJson(Objects.toString(item.get("semanticJson"), null));
             fieldAnnotationRepo.save(fa);
         }
+        // 字段角色已落库：若数据集级四项为空，用角色自动补齐（不覆盖已有值）
+        autoFillDatasetSemantic(ds, fieldAnnotationRepo.findByDatasetId(datasetId));
 
         // 注解已落库，通知 ipage 失效其进程内缓存（未配置 ipage 时跳过）
         List<String> warnings = new ArrayList<>();
@@ -1732,6 +1781,8 @@ public class AdminController {
             return rejectByAnnotations(check);
         }
         fieldAnnotationRepo.save(fa);
+        // 单字段更新同样触发数据集级语义自动补齐
+        autoFillDatasetSemantic(ds, fieldAnnotationRepo.findByDatasetId(datasetId));
 
         List<String> warnings = new ArrayList<>();
         warnings.addAll(check.getWarnings());
@@ -1922,8 +1973,17 @@ public class AdminController {
         // 数据集所属数据源的数据库类型：Python 侧据此为每个数据集选择 SQL 方言，
         // 避免多数据源混合时全部回退到元数据库的 MySQL 方言。
         Map<String, String> databaseTypes = new java.util.HashMap<>();
+        // 数据源画像：类型 + JDBC URL 模板（不含账号密码），供 ipage 在 databaseType
+        // 为自定义驱动名时反推 SQL 方言，避免"识别不了就默认 MySQL"导致换库语法错误。
+        Map<String, Map<String, Object>> databaseProfiles = new LinkedHashMap<>();
         for (DatabaseConfig cfg : dbConfigRepo.findAll()) {
             databaseTypes.put(cfg.getId(), Objects.toString(cfg.getType(), ""));
+            Map<String, Object> profile = new LinkedHashMap<>();
+            profile.put("type", Objects.toString(cfg.getType(), ""));
+            Driver driver = findDriverByType(cfg.getType());
+            profile.put("urlTemplate", driver == null
+                    ? "" : Objects.toString(driver.getUrlTemplate(), ""));
+            databaseProfiles.put(cfg.getId(), profile);
         }
         for (Dataset ds : datasets) {
             if (ds.getTableName() == null) continue;
@@ -1985,6 +2045,9 @@ public class AdminController {
         // 目标库方言：ipage 生成"时间桶聚合 SQL"时按方言选择日期截断函数
         // （mysql=DATE_FORMAT / postgresql=to_char / h2=FORMATDATETIME），避免跨库语法不兼容
         result.put("dbType", dbType);
+        // 每个数据源的方言线索：ipage 优先用数据集级 databaseType，缺失时用这里的
+        // type/urlTemplate 识别（PG/达梦/Oracle/SQL Server 等不再被误判为 MySQL）。
+        result.put("databaseProfiles", databaseProfiles);
         result.put("exportTime", java.time.LocalDateTime.now().toString());
 
         return ResponseEntity.ok(Map.of("success", true, "data", result));
@@ -2003,17 +2066,21 @@ public class AdminController {
      * 5. 字段级领域语义（semantic_json）随字段一并导出，消费侧优先使用；降级路径该列为空串。
      */
     private List<Map<String, Object>> buildExportFields(Dataset ds) {
+        Map<String, String> translations = loadFieldTranslations(ds);
         // 1) 人工注解优先
         List<FieldAnnotation> annotated = fieldAnnotationRepo.findByDatasetId(ds.getId());
         if (!annotated.isEmpty()) {
             List<Map<String, Object>> fieldList = new ArrayList<>();
             for (FieldAnnotation f : annotated) {
+                String translated = translations.getOrDefault(
+                        Objects.toString(f.getColumnName(), "").toLowerCase(Locale.ROOT), "");
                 Map<String, Object> fd = new LinkedHashMap<>();
                 fd.put("column", f.getColumnName());
                 fd.put("type", f.getColumnType());
-                fd.put("comment", f.getColumnComment());
+                // 物理注释缺失时用 Excel 翻译补齐，便于 LLM 理解字段含义
+                fd.put("comment", firstNonBlank(f.getColumnComment(), translated));
                 fd.put("annotation", f.getAnnotation());
-                fd.put("businessMeaning", f.getBusinessMeaning());
+                fd.put("businessMeaning", firstNonBlank(f.getBusinessMeaning(), translated));
                 fd.put("category", f.getDataCategory());
                 fd.put("isPrimaryKey", f.getIsPrimaryKey());
                 // 字段级领域语义（结构化，消费侧优先使用；空表示回退到 businessMeaning 解析）
@@ -2064,12 +2131,15 @@ public class AdminController {
             if (!allowed.isEmpty() && !allowed.contains(lower)) continue;
             if (sensitive.contains(lower)) continue;
             String comment = Objects.toString(c.get("comment"), "");
+            // 物理列注释为空或与列名重复时，用 Excel 翻译兜底
+            String translated = translations.getOrDefault(lower, "");
+            String meaning = firstNonBlank(comment, translated);
             Map<String, Object> fd = new LinkedHashMap<>();
             fd.put("column", columnName);
             fd.put("type", Objects.toString(c.get("dataType"), ""));
-            fd.put("comment", comment);
+            fd.put("comment", meaning);
             fd.put("annotation", "");
-            fd.put("businessMeaning", comment);
+            fd.put("businessMeaning", meaning);
             fd.put("category", "");
             fd.put("isPrimaryKey", Boolean.TRUE.equals(c.get("isPrimaryKey")));
             fd.put("semanticJson", "");
@@ -2083,6 +2153,193 @@ public class AdminController {
         logger.info("导出 LLM 元数据：数据集 {}（{}）无字段注解，降级导出物理表结构 {} 个字段",
                 ds.getId(), ds.getTableName(), fieldList.size());
         return fieldList;
+    }
+
+    /**
+     * 读取 Excel 导入的字段翻译（列名小写 → 中文含义）。
+     *
+     * <p>只作为元数据导出的兜底层：人工注解与物理注释优先，翻译仅在两者缺失时补齐，
+     * 避免覆盖人工确认过的语义。</p>
+     */
+    private Map<String, String> loadFieldTranslations(Dataset ds) {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (ds.getDatabaseId() == null || ds.getDatabaseId().isBlank()
+                || ds.getTableName() == null || ds.getTableName().isBlank()) {
+            return map;
+        }
+        try {
+            for (com.assessment.admin.model.TextTranslation item
+                    : textTranslationRepo.findByDatabaseIdAndTableName(ds.getDatabaseId(), ds.getTableName())) {
+                if (item.getColumnName() != null && !item.getColumnName().isBlank()
+                        && item.getText() != null && !item.getText().isBlank()) {
+                    map.put(item.getColumnName().toLowerCase(Locale.ROOT), item.getText());
+                }
+            }
+        } catch (Exception e) {
+            logger.warn("读取字段翻译失败 dataset={}: {}", ds.getId(), e.getMessage());
+        }
+        return map;
+    }
+
+    /** 返回第一个非空白字符串；都为空时返回空串。 */
+    private String firstNonBlank(String first, String second) {
+        if (first != null && !first.isBlank()) {
+            return first;
+        }
+        return second == null ? "" : second;
+    }
+
+    /**
+     * 归一化字段含义来源：只接受 manual / excel / ai；
+     * 未提供时，有含义按 manual 处理，无含义留空。
+     */
+    private String normalizeMeaningSource(Object raw, String meaning) {
+        String value = Objects.toString(raw, "").trim().toLowerCase(Locale.ROOT);
+        if ("manual".equals(value) || "excel".equals(value) || "ai".equals(value)) {
+            return value;
+        }
+        return meaning == null || meaning.isBlank() ? "" : "manual";
+    }
+
+    /**
+     * 用字段角色自动补齐数据集级语义（不覆盖已有值）。
+     *
+     * <p>只填空缺项：`role=lng/lat` → geometry，`role=time` → eventTimeColumn，
+     * `role=id`（或 name）→ trackGroupKey，`role=radius` → geometry.radiusColumn。
+     * 补齐后运行期走第一优先级，不再依赖列名启发式；补齐结果先过语义 schema 校验，
+     * 不合法则跳过，绝不写入半成品。</p>
+     */
+    private void autoFillDatasetSemantic(Dataset ds, List<FieldAnnotation> fields) {
+        if (ds == null || fields == null || fields.isEmpty()) {
+            return;
+        }
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        Map<String, String> roleColumn = new LinkedHashMap<>();
+        for (FieldAnnotation fa : fields) {
+            String role = "";
+            try {
+                com.fasterxml.jackson.databind.JsonNode node = fa.getSemanticJson() == null
+                        ? null : mapper.readTree(fa.getSemanticJson());
+                role = node == null ? "" : node.path("role").asText("").trim();
+            } catch (Exception ignored) {
+                // 单个字段解析失败不影响其它字段
+            }
+            if (!role.isEmpty() && !roleColumn.containsKey(role) && fa.getColumnName() != null) {
+                roleColumn.put(role, fa.getColumnName());
+            }
+        }
+        String lng = roleColumn.get("lng");
+        String lat = roleColumn.get("lat");
+        String time = roleColumn.get("time");
+        String group = roleColumn.containsKey("id") ? roleColumn.get("id") : roleColumn.get("name");
+        String radius = roleColumn.get("radius");
+        if (lng == null && lat == null && time == null && group == null && radius == null) {
+            return;
+        }
+
+        com.fasterxml.jackson.databind.node.ObjectNode root;
+        try {
+            String raw = ds.getSemanticJson();
+            com.fasterxml.jackson.databind.JsonNode parsed =
+                    (raw == null || raw.isBlank()) ? null : mapper.readTree(raw);
+            root = parsed != null && parsed.isObject()
+                    ? (com.fasterxml.jackson.databind.node.ObjectNode) parsed
+                    : mapper.createObjectNode();
+        } catch (Exception e) {
+            root = mapper.createObjectNode();
+        }
+
+        boolean changed = false;
+        boolean hasGeometry = root.has("geometry") && !root.get("geometry").isNull();
+        if (!hasGeometry && lng != null && lat != null) {
+            com.fasterxml.jackson.databind.node.ObjectNode geometry = root.putObject("geometry");
+            geometry.put("lngColumn", lng);
+            geometry.put("latColumn", lat);
+            if (radius != null) {
+                geometry.put("radiusColumn", radius);
+            }
+            changed = true;
+        }
+        boolean hasTime = root.has("eventTimeColumn")
+                && !root.get("eventTimeColumn").asText("").isBlank();
+        if (!hasTime && time != null) {
+            root.put("eventTimeColumn", time);
+            changed = true;
+        }
+        boolean hasGroup = root.has("trackGroupKey")
+                && root.get("trackGroupKey").isArray()
+                && !root.get("trackGroupKey").isEmpty();
+        if (!hasGroup && group != null) {
+            com.fasterxml.jackson.databind.node.ArrayNode arr = root.putArray("trackGroupKey");
+            arr.add(group);
+            changed = true;
+        }
+        if (!changed) {
+            return;
+        }
+
+        String merged = root.toString();
+        try {
+            List<String> errors = semanticSchemaValidator.validateDataset(merged);
+            if (!errors.isEmpty()) {
+                logger.warn("自动补齐数据集语义未通过校验，已跳过 dataset={}: {}", ds.getId(), errors);
+                return;
+            }
+        } catch (Exception e) {
+            logger.warn("自动补齐数据集语义校验异常，已跳过 dataset={}: {}", ds.getId(), e.getMessage());
+            return;
+        }
+        ds.setSemanticJson(merged);
+        datasetRepo.save(ds);
+        logger.info("已按字段角色自动补齐数据集语义 dataset={}（坐标={}/{}，时间={}，分组={}）",
+                ds.getId(), lng, lat, time, group);
+    }
+
+    /**
+     * 为缺失含义或缺失角色的字段生成 AI 建议（只读，不落库）。
+     *
+     * <p>只针对"人工注解与 Excel 翻译都为空"或"已有含义但未选角色"的字段；已有值一律不覆盖。
+     * 已有人工/Excel 含义会作为上下文传给模型，辅助其推断字段角色。
+     * 前端异步调用，不阻塞注解弹窗打开。</p>
+     */
+    @PostMapping("/dataset/{datasetId}/meaning-suggest")
+    public ResponseEntity<Map<String, Object>> suggestFieldMeanings(
+            @PathVariable String datasetId,
+            @RequestBody(required = false) Map<String, Object> body) {
+        try {
+            List<String> columns = new ArrayList<>();
+            Object raw = body == null ? null : body.get("columns");
+            if (raw instanceof List<?> list) {
+                for (Object item : list) {
+                    if (item != null && !String.valueOf(item).isBlank()) {
+                        columns.add(String.valueOf(item));
+                    }
+                }
+            }
+            boolean force = body != null && Boolean.TRUE.equals(body.get("force"));
+            return ResponseEntity.ok(annotationDraftService.suggestMeanings(datasetId, columns, force));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.ok(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            return ResponseEntity.ok(Map.of("success", false, "message", "AI 补充失败: " + e.getMessage()));
+        }
+    }
+
+    /**
+     * 数据集级描述 + 语义注解 AI 建议（只读，不落库）。
+     *
+     * <p>注解弹窗首次打开时自动补全"数据集描述"和"数据集级语义注解"的缺失项；
+     * 前端只填充空值，不覆盖人工已填内容。</p>
+     */
+    @PostMapping("/dataset/{datasetId}/dataset-suggest")
+    public ResponseEntity<Map<String, Object>> suggestDataset(@PathVariable String datasetId) {
+        try {
+            return ResponseEntity.ok(annotationDraftService.suggestDataset(datasetId));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.ok(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            return ResponseEntity.ok(Map.of("success", false, "message", "AI 建议失败: " + e.getMessage()));
+        }
     }
 
     /**

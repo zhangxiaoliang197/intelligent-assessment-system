@@ -1,7 +1,7 @@
 """把红蓝对抗制空权案例数据写入专用 MySQL 库，并在管理端配置为数据集（幂等）。
 
 用法（在 python/qa-service 目录）：
-    MYSQL_PASSWORD=****** ADMIN_API_TOKEN=****** INTERNAL_SERVICE_TOKEN=****** \
+    MYSQL_PASSWORD=****** INTERNAL_SERVICE_TOKEN=****** \
         python init_airpower_case_mysql.py
 
 脚本完成四件事：
@@ -327,15 +327,12 @@ FIELD_SEMANTICS: dict[str, dict[str, tuple[str, str]]] = {
 
 
 def _admin_client():
-    """构造 admin-service 调用函数（统一注入管理面与服务间令牌）。"""
+    """构造 admin-service 调用函数（统一注入服务间令牌；管理面已无登录认证）。"""
     token = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
-    admin_token = os.getenv("ADMIN_API_TOKEN", "").strip()
     admin_url = os.getenv("ADMIN_SERVICE_URL", "http://localhost:10258").rstrip("/")
     headers = {"Content-Type": "application/json", "X-User-Role": "admin", "X-User-Id": "system"}
     if token:
         headers["X-Service-Token"] = token
-    if admin_token:
-        headers["X-Admin-Token"] = admin_token
 
     def call(path: str, method: str = "GET", body=None) -> dict:
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")

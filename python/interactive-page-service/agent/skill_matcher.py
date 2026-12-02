@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
@@ -115,6 +116,58 @@ def _score_skill(query_vec: Sequence[float], skill_vectors: Sequence[Sequence[fl
     return sum(head) / len(head)
 
 
+# 关键词兜底的字符二元组切分（中文无需分词；英文按字符也能覆盖同根词）
+_NGRAM_SIZE = 2
+_NGRAM_CLEAN_RE = re.compile(r"[^\w\u4e00-\u9fa5]+", re.UNICODE)
+
+
+def _char_ngrams(text: str) -> set:
+    """文本 → 字符二元组集合（去标点、转小写）。"""
+    cleaned = _NGRAM_CLEAN_RE.sub("", str(text or "")).lower()
+    if not cleaned:
+        return set()
+    if len(cleaned) < _NGRAM_SIZE:
+        return {cleaned}
+    return {cleaned[i:i + _NGRAM_SIZE] for i in range(len(cleaned) - _NGRAM_SIZE + 1)}
+
+
+def _keyword_score(query_grams: set, skill: Skill) -> float:
+    """问题与技能语料的 2-gram 余弦式系数（取语料最高分）。"""
+    best = 0.0
+    for text in skill.corpus:
+        grams = _char_ngrams(text)
+        if not grams or not query_grams:
+            continue
+        overlap = len(query_grams & grams)
+        if overlap:
+            best = max(best, overlap / math.sqrt(len(query_grams) * len(grams)))
+    return best
+
+
+def _keyword_fallback(skills: Sequence[Skill], query: str, top_n: int,
+                      base_reason: str) -> MatchResult:
+    """向量服务不可用时的确定性兜底：只返回候选，绝不自动套用。
+
+    2-gram 分数不代表语义等价，自动套用会把不相关剧本套到问题上；
+    因此 auto_id 恒为空，交由用户在技能选择器里手动确认。
+    """
+    if not config.IPAGE_SKILL_KEYWORD_FALLBACK:
+        return MatchResult(reason=base_reason)
+    query_grams = _char_ngrams(query)
+    scored = [(skill, _keyword_score(query_grams, skill))
+              for skill in skills if skill.corpus]
+    scored = [(skill, score) for skill, score in scored
+              if score >= config.IPAGE_SKILL_KEYWORD_LOW]
+    if not scored:
+        return MatchResult(reason=base_reason + "，关键词兜底也未命中候选")
+    scored.sort(key=lambda item: item[1], reverse=True)
+    candidates = [{"id": skill.id, "name": skill.name, "score": round(score, 4)}
+                  for skill, score in scored[:max(1, top_n)]]
+    logger.info("技能关键词兜底候选：%s", ", ".join(
+        f"{c['id']}={c['score']:.3f}" for c in candidates))
+    return MatchResult(candidates, "", base_reason + "（关键词兜底，仅出候选）")
+
+
 def _corpus_fingerprint(skills: Sequence[Skill]) -> str:
     """语料指纹：技能 id + 内容哈希 + 语料条数。"""
     raw = "|".join(f"{s.id}:{s.content_hash}:{len(s.corpus)}" for s in skills)
@@ -174,16 +227,16 @@ def match(query: str, top_n: int = 3) -> MatchResult:
     try:
         corpus = _corpus_vectors(skills)
     except Exception as exc:
-        logger.warning("技能语料向量化异常，本次不套用技能: %s", exc)
-        return MatchResult(reason="向量服务异常，本次不套用技能")
+        logger.warning("技能语料向量化异常，已降级为关键词候选: %s", exc)
+        return _keyword_fallback(skills, text, top_n, "向量服务异常")
     if corpus is None:
-        return MatchResult(reason="向量服务不可用，本次不套用技能")
+        return _keyword_fallback(skills, text, top_n, "向量服务不可用")
     if not corpus:
         return MatchResult(reason="技能语料为空，本次不套用技能")
 
     query_vectors = embed_texts([text])
     if not query_vectors:
-        return MatchResult(reason="向量服务不可用，本次不套用技能")
+        return _keyword_fallback(skills, text, top_n, "向量服务不可用")
     query_vec = query_vectors[0]
 
     scored: List[tuple] = []

@@ -22,7 +22,7 @@
 
 环境变量（均可缺省，默认对齐本地 .env）：
     ADMIN_SERVICE_URL  默认 http://localhost:10258
-    ADMIN_API_TOKEN    管理面认证令牌
+    INTERNAL_SERVICE_TOKEN  服务间调用令牌（可选）
 """
 
 import os
@@ -38,8 +38,7 @@ logger = logging.getLogger("configure_field_annotations")
 
 # ── 配置：admin-service 地址与认证 ──
 BASE_URL = os.getenv("ADMIN_SERVICE_URL", "http://localhost:10258")
-TOKEN = os.getenv("ADMIN_API_TOKEN", "")
-SERVICE_TOKEN = os.getenv("INTERNAL_SERVICE_TOKEN", TOKEN)  # /export/for-llm 走服务身份认证
+SERVICE_TOKEN = os.getenv("INTERNAL_SERVICE_TOKEN", "")  # /export/for-llm 走服务身份认证（可选）
 MOCK_DATABASE_ID = "db_81653e63"  # 作战数据 mock 库（admin-service 注册的 databaseId）
 SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql")
 
@@ -225,7 +224,6 @@ def _http_json(method: str, path: str, body=None) -> dict:
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Content-Type", "application/json")
-    req.add_header("X-Admin-Token", TOKEN)        # 管理面接口认证
     req.add_header("X-Service-Token", SERVICE_TOKEN)  # 服务间接口认证（/export/for-llm）
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -237,10 +235,6 @@ def _http_json(method: str, path: str, body=None) -> dict:
 
 
 def main() -> None:
-    if not TOKEN:
-        logger.error("未配置 ADMIN_API_TOKEN 环境变量，无法认证")
-        sys.exit(1)
-
     # 1. 取数据集列表，按 databaseId + tableName 匹配 datasetId
     ds_resp = _http_json("GET", "/api/admin/dataset/list")
     datasets = {

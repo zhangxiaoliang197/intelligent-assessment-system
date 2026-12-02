@@ -17,6 +17,7 @@ from agent.page_writer import PageWriter
 from agent.evaluation_bridge import build_bundle_and_plan
 from agent import bundle_meta
 from agent import dimension_graph, entity_filter, skill_catalog, skill_matcher, profiler
+from agent import domain_profile
 from models import PageRecord
 from store import admin_client, page_store
 
@@ -41,6 +42,19 @@ def _save(page: PageRecord) -> None:
         logger.error("页面落库失败 pageId=%s: %s", page.pageId, exc)
 
 
+def _attach_domain_profile(bundle: Dict[str, Any], meta: Dict[str, Any],
+                           fallback: Dict[str, Any] = None) -> None:
+    """把领域简报写入数据包（供 PageWriter 注入提示词）。
+
+    元数据不可用（如评估产物模式）时沿用父页面已有的简报，避免修订后叙事风格跳变。
+    """
+    profile = domain_profile.build_profile(meta)
+    if not profile.get("line") and isinstance(fallback, dict):
+        profile = fallback.get("domainProfile") or {}
+    if isinstance(profile, dict) and profile.get("line"):
+        bundle["domainProfile"] = profile
+
+
 async def _research_all(plan: Dict[str, Any], meta: Dict[str, Any],
                         query: str,
                         entity_scope: Dict[str, Any] = None,
@@ -61,16 +75,40 @@ async def _research_all(plan: Dict[str, Any], meta: Dict[str, Any],
                         sq.get("id"), sq.get("mode"), _elapsed_ms(started))
             return entry
 
-    # as_completed 完成顺序不固定，通过结果内 id 关联子问题
-    futures = [asyncio.create_task(run_one(sq)) for sq in sub_questions]
+    # as_completed 完成顺序不固定，通过 task→子问题映射关联 id；
+    # 每个子问题单独发一条 progress（active），前端据此展示细粒度步骤。
+    futures = []
+    task_sq: Dict[Any, Dict[str, Any]] = {}
+    for idx, sq in enumerate(sub_questions):
+        qid = str(sq.get("id") or f"q{idx + 1}")
+        qtext = str(sq.get("question") or "").strip()
+        short = (qtext[:24] + "…") if len(qtext) > 24 else qtext
+        mode_label = {"detail": "明细", "aggregate": "聚合",
+                      "timeseries": "时序"}.get(str(sq.get("mode") or ""), "")
+        yield ("progress", {
+            "stage": "research",
+            "message": f"正在查询 {qid}…",
+            "stepId": qid,
+            "parent": "research",
+            "kind": "subtask",
+            "label": f"{qid} {short}".strip(),
+            "state": "active",
+            "detail": " · ".join(p for p in (mode_label, str(sq.get("datasetId") or "")) if p),
+            "order": idx,
+        })
+        task = asyncio.create_task(run_one(sq))
+        task_sq[task] = sq
+        futures.append(task)
     entries = []
     sql_log = []
     for coro in asyncio.as_completed(futures):
+        sq = task_sq.get(coro) or {}
+        qid = str(sq.get("id") or "")
         try:
             entry = await coro
         except Exception as exc:
-            logger.error("子问题取数失败: %s", exc)
-            yield ("error-item", {"message": str(exc)[:200]})
+            logger.error("子问题取数失败 qid=%s: %s", qid, exc)
+            yield ("error-item", {"qid": qid, "message": str(exc)[:200]})
             continue
         entries.append(entry)
         sql_log.append(entry.pop("_sqlLog", {}))
@@ -493,6 +531,7 @@ async def generate_stream(page: PageRecord, meta: Dict[str, Any],
             page_timeline = build_page_timeline(entries)
             if page_timeline:
                 bundle["timeline"] = page_timeline
+            _attach_domain_profile(bundle, meta, parent.dataBundle)
             bundle_meta.apply_bundle_meta(bundle)
             _finalize_skill(plan, skill_context)
             page.plan = plan
@@ -503,7 +542,9 @@ async def generate_stream(page: PageRecord, meta: Dict[str, Any],
                 yield ev("plan", plan=_public_plan(plan), title=page.title)
     elif not artifacts:
         # ── 阶段一：Planner ──
-        yield ev("progress", stage="plan", message="正在分析问题并规划页面结构…")
+        yield ev("progress", stage="plan", stepId="plan", kind="stage",
+                 label="分析问题并规划页面", state="active",
+                 message="正在分析问题并规划页面结构…")
         plan_started = time.monotonic()
         try:
             # 技能决策在规划之前：命中后把取数剧本与区块剧本作为脚手架注入 Planner
@@ -545,14 +586,20 @@ async def generate_stream(page: PageRecord, meta: Dict[str, Any],
         logger.info("阶段耗时 实体过滤=%d ms", _elapsed_ms(filter_started))
         if entity_scope:
             logger.info("本次提问命中实体过滤: %s", entity_hits)
-        yield ev("progress", stage="research", message="正在查询数据集…")
+        yield ev("progress", stage="research", stepId="research", kind="stage",
+                 label="查询数据集", state="active", message="正在查询数据集…")
         entries, sql_log = [], []
         research_started = time.monotonic()
         async for kind, payload in _research_all(plan, meta, query, entity_scope, entity_hits):
             if kind == "dataset":
                 yield ev("dataset", **payload)
+            elif kind == "progress":
+                yield ev("progress", **payload)
             elif kind == "error-item":
                 yield ev("progress", stage="research",
+                         stepId=str(payload.get("qid") or ""),
+                         parent="research", kind="subtask", state="error",
+                         detail=f"查询失败：{payload.get('message')}",
                          message=f"部分数据查询失败：{payload.get('message')}")
             elif kind == "__datasets__":
                 entries, sql_log = payload["entries"], payload["sqlLog"]
@@ -580,13 +627,15 @@ async def generate_stream(page: PageRecord, meta: Dict[str, Any],
         page_timeline = build_page_timeline(entries)
         if page_timeline:
             bundle["timeline"] = page_timeline
+        _attach_domain_profile(bundle, meta)
         bundle_meta.apply_bundle_meta(bundle)
         page.dataBundle = bundle
         page.sqlLog = sql_log
         _save(page)
 
     # ── 阶段三：PageWriter（生成 + Guard + 兜底 / 修订）──
-    yield ev("progress", stage="write", message="数据就绪，正在生成交互页面…")
+    yield ev("progress", stage="write", stepId="write", kind="stage",
+             label="生成交互页面", state="active", message="数据就绪，正在生成交互页面…")
     writer = PageWriter()
     write_started = time.monotonic()
     try:
@@ -621,6 +670,8 @@ async def generate_stream(page: PageRecord, meta: Dict[str, Any],
     yield ev("page", title=page.title, html=html, bundle=bundle, plan=_public_plan(plan),
              usedTemplate=bool(write_meta.get("usedTemplate")),
              revised=bool(write_meta.get("revised")),
+             rounds=int(write_meta.get("rounds") or 0),
+             issueCount=len(write_meta.get("issues") or []),
              guardIssues=write_meta.get("issues", []))
     yield ev("done", status="ready", intent=page.intent or "data_page",
              usedTemplate=bool(write_meta.get("usedTemplate")),

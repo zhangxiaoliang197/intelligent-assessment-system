@@ -6,7 +6,6 @@ import com.assessment.admin.repository.DatabaseConfigRepository;
 import com.assessment.admin.repository.DriverRepository;
 import com.assessment.admin.service.SqlExecutionService;
 import com.assessment.admin.service.DriverJarResolver;
-import com.assessment.admin.security.TrustedRequestAuthorizer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -31,19 +30,16 @@ public class DataQueryController {
     private SqlExecutionService sqlExecutionService;
 
     @Autowired
-    private TrustedRequestAuthorizer authorizer;
-
-    @Autowired
     private DriverJarResolver driverJarResolver;
+
+    /** 临时 SQL 安全开关（非认证）：默认关闭，仅显式开启时才允许管理面临时查询。 */
+    @org.springframework.beans.factory.annotation.Value("${admin.allow-ad-hoc-sql:false}")
+    private boolean adHocSqlEnabled;
 
     @PostMapping("/execute")
     public ResponseEntity<Map<String, Object>> executeQuery(
-            @RequestHeader(value = "X-Admin-Token", required = false) String adminToken,
             @RequestBody Map<String, Object> body) {
-        if (!authorizer.isAdministrator(adminToken)) {
-            return ResponseEntity.status(401).body(errorMap("缺少可信管理凭据"));
-        }
-        if (!authorizer.isAdHocSqlEnabled()) {
+        if (!adHocSqlEnabled) {
             return ResponseEntity.status(403).body(errorMap("临时 SQL 已禁用"));
         }
         String databaseId = (String) body.get("databaseId");

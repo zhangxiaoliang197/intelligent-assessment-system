@@ -22,14 +22,18 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import cache_registry
 import semantic_validator
+from agent import identifiers, sql_dialect
+from agent.field_text import merge_field_texts
 from store import admin_client
 
 logger = logging.getLogger("ipage-service")
 
-# 安全标识符（表名/列名只允许字母数字下划线$与中文，杜绝注入标点）
-_SAFE_IDENT_RE = re.compile(r"^[A-Za-z_一-龥][A-Za-z0-9_$一-龥]*$")
-# 外键列形态：xxx_id
-_FK_COL_RE = re.compile(r"^(.+)_id$")
+# 外键候选列后缀（归一化后比较）：_id/_no/_code/_key/_uuid；中文键后缀
+_FK_SUFFIXES = ("_id", "_no", "_code", "_key", "_uuid")
+_CN_KEY_SUFFIXES = ("编号", "编码", "代码", "标识")
+# 通用键名：自身就是主键/代理键，不作为"引用其它表"的候选
+_GENERIC_KEY_TOKENS = {"id", "guid", "uid", "uuid", "pk", "key", "code", "no"}
+
 # 数值型物理类型（不参与文本维度采样）
 _NUMERIC_TYPE_RE = re.compile(r"(int|decimal|numeric|float|double|real|number|bit|bool)", re.IGNORECASE)
 _TEXT_TYPE_RE = re.compile(r"(char|text|clob|string|varchar)", re.IGNORECASE)
@@ -176,18 +180,6 @@ def clear_caches(database_id: Optional[str] = None,
 cache_registry.register_cache("dimension_graph.graph", clear_caches)
 
 
-def _singularize(token: str) -> str:
-    """英文表名常见复数转单数（regions→region, categories→category）。"""
-    t = token.lower()
-    if t.endswith("ies") and len(t) > 3:
-        return t[:-3] + "y"
-    if t.endswith("ses") and len(t) > 3:
-        return t[:-2]
-    if t.endswith("s") and not t.endswith("ss") and len(t) > 2:
-        return t[:-1]
-    return t
-
-
 @dataclass
 class TableSpec:
     """单个数据集（物理表）的结构摘要。"""
@@ -198,6 +190,11 @@ class TableSpec:
     pk_columns: List[str] = field(default_factory=list)
     # 数据集级领域语义（semantic_json 解析结果；空 dict 表示未配置）
     semantic: Dict[str, Any] = field(default_factory=dict)
+    # 该表所属数据源的 SQL 方言（采样 SQL 的引用符与行数限制由它决定）
+    dialect: str = ""
+    # 表引用派生信息：bare=裸表名，qualifier=schema/库限定段（用于同名比较与 schema 亲和）
+    bare_table: str = ""
+    qualifier: Tuple[str, ...] = ()
 
     def is_textual(self, col: str) -> bool:
         """该列是否像文本列（用于采样前粗筛）。"""
@@ -218,6 +215,58 @@ class DimensionColumn:
     meaning: str
     by_name: bool          # 是否由列名结构信号选中（名称列）
     by_meaning: bool       # 是否由 businessMeaning 结构信号选中
+
+
+# ── 外键候选与目标定位（纯结构规则，不含业务词）──────────────────
+
+def _looks_like_key_column(column: str, semantic: Dict[str, Any]) -> bool:
+    """列是否像引用键：注解 role=id 优先，其次命名后缀（_id/_no/_code/_key/_uuid/中文键）。"""
+    if str((semantic or {}).get("role") or "").strip() == "id":
+        return True
+    norm = identifiers.normalize_ident(column)
+    return any(norm.endswith(suffix) and len(norm) > len(suffix)
+               for suffix in _FK_SUFFIXES + _CN_KEY_SUFFIXES)
+
+
+def _fk_token(column: str, semantic: Dict[str, Any]) -> str:
+    """取引用 token：customer_id→customer，orderNo→order；通用键名返回空串。"""
+    norm = identifiers.normalize_ident(column)
+    for suffix in _FK_SUFFIXES + _CN_KEY_SUFFIXES:
+        if norm.endswith(suffix) and len(norm) > len(suffix):
+            token = norm[:-len(suffix)]
+            return "" if token in _GENERIC_KEY_TOKENS else token
+    return "" if norm in _GENERIC_KEY_TOKENS else norm
+
+
+def _preferred_key_column(spec: "TableSpec", source_col: str, token: str) -> str:
+    """目标表里挑最可能对应的键列：同名 → token_id → id → 主键 → token。"""
+    normalized = {identifiers.normalize_ident(c): c for c in spec.columns}
+    for candidate in (identifiers.normalize_ident(source_col), token + "_id", "id"):
+        found = normalized.get(candidate)
+        if found:
+            return found
+    if spec.pk_columns:
+        return spec.pk_columns[0]
+    return normalized.get(token, "")
+
+
+def _pick_affinity(hits: List[Tuple[str, str]],
+                   spec: "TableSpec") -> Optional[Tuple[str, str]]:
+    """候选选择：唯一直接返回；多个先按同 schema 过滤，仍不唯一视为歧义。"""
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        same_schema = [h for h in hits
+                       if identifiers.parse_table_ref(h[0]).qualifier == spec.qualifier]
+        if len(same_schema) == 1:
+            return same_schema[0]
+    return None
+
+
+def _log_ambiguous(table: str, column: str, hits: List[Tuple[str, str]]) -> None:
+    """歧义只写 debug 日志：不污染页面的取数提示，排障时打开日志可见。"""
+    logger.debug("外键候选存在歧义，已放弃 table=%s column=%s 候选=%s",
+                 table, column, [h[0] for h in hits][:5])
 
 
 class DimensionGraph:
@@ -250,6 +299,8 @@ class DimensionGraph:
 
         # 语义格式规范随元数据下发，注入本地校验器（与 admin 侧同一份 schema）
         semantic_validator.set_schema(data.get("semanticSchema") if isinstance(data, dict) else None)
+        profiles = data.get("databaseProfiles") if isinstance(data, dict) else None
+        profiles = profiles if isinstance(profiles, dict) else {}
 
         specs: List[TableSpec] = []
         for schema in schemas:
@@ -257,10 +308,22 @@ class DimensionGraph:
                 continue
             table = str(schema.get("tableName") or "").strip()
             ds_id = str(schema.get("datasetId") or schema.get("id") or "").strip()
-            if not table or not ds_id or not _SAFE_IDENT_RE.match(table):
+            if not table or not ds_id or not identifiers.is_safe_table_ref(table):
                 continue
             raw_fields = schema.get("fields") or schema.get("columns") or []
-            spec = TableSpec(table=table, dataset_id=ds_id)
+            db_id = str(schema.get("databaseId") or "")
+            db_profile = profiles.get(db_id) if isinstance(profiles.get(db_id), dict) else {}
+            table_ref = identifiers.parse_table_ref(table)
+            spec = TableSpec(
+                table=table,
+                dataset_id=ds_id,
+                dialect=sql_dialect.resolve_name(
+                    str(schema.get("databaseType") or db_profile.get("type") or ""),
+                    str(db_profile.get("urlTemplate") or ""),
+                ),
+                bare_table=table_ref.bare,
+                qualifier=table_ref.qualifier,
+            )
             spec.semantic = parse_semantic(schema.get("semanticJson"))
             if spec.semantic:
                 _log_semantic_errors("数据集", table, "",
@@ -269,10 +332,11 @@ class DimensionGraph:
                 if not isinstance(f, dict):
                     continue
                 col = str(f.get("column") or f.get("name") or f.get("fieldName") or "").strip()
-                if not col or not _SAFE_IDENT_RE.match(col):
+                if not col or not identifiers.is_safe_column(col):
                     continue
-                meaning = str(f.get("businessMeaning") or f.get("annotation")
-                              or f.get("comment") or "")
+                # 业务含义、人工备注、数据库注释三者合并，保证备注不被含义遮蔽
+                meaning = merge_field_texts(f.get("businessMeaning"), f.get("annotation"),
+                                            f.get("comment"))
                 is_pk = bool(f.get("isPrimaryKey"))
                 col_semantic = parse_semantic(f.get("semanticJson"))
                 if col_semantic:
@@ -310,45 +374,100 @@ class DimensionGraph:
             return graph
 
     def _discover_edges(self) -> None:
-        """纯结构规则发现外键边：A.<x>_id → B 主键同名列 / B 表名与 x 单复数匹配。"""
+        """纯结构规则发现外键边（候选流水线，见第 2 批方案 3.3）。
+
+        候选列：注解 role=id，或列名归一化后以 _id/_no/_code/_key/_uuid/编号/编码/代码/标识 结尾。
+        目标定位按置信度：同 schema 同名主键 → 全库唯一同名主键 → 表名单复数 →
+        token+"_id" 主键 → 全库唯一同名列；多候选一律放弃（宁可少连，不可错连）。
+        """
         table_items = list(self.tables.items())
         for table, spec in table_items:
             out: Dict[str, Tuple[str, str]] = {}
-            for col in spec.columns:
-                m = _FK_COL_RE.match(col)
-                if not m:
-                    continue
+            for col, meta in spec.columns.items():
                 if col in spec.pk_columns:
                     continue  # 本表主键（自引用 ID）不算外键
-                token = m.group(1).lower()
-                if token in {"id", "guid", "uid", "uuid"}:
+                semantic = meta.get("semantic") if isinstance(meta.get("semantic"), dict) else {}
+                if not _looks_like_key_column(col, semantic):
                     continue
-                # 规则1：目标表存在与该列同名的主键（最强信号）
-                pk_hits = [
-                    (t, s) for t, s in table_items
-                    if col in s.pk_columns and t != table
-                ]
-                if len(pk_hits) == 1:
-                    out[col] = (pk_hits[0][0], col)
+                token = _fk_token(col, semantic)
+                if not token:
                     continue
-                if len(pk_hits) > 1:
-                    # 多个表都有同名主键：歧义，放弃该列（保守）
-                    continue
-                # 规则2：token 与表名单数形式匹配（如 region_id→regions）
-                name_hits = []
-                for t, s in table_items:
-                    if t == table:
-                        continue
-                    low = t.lower()
-                    bare = low.split(".")[-1]
-                    stem = bare[5:] if bare.startswith("mock_") else bare
-                    candidates = {_singularize(stem), stem}
-                    if token in candidates:
-                        name_hits.append((t, token if token in s.columns else None))
-                if len(name_hits) == 1 and name_hits[0][1]:
-                    out[col] = (name_hits[0][0], name_hits[0][1])
+                ref = self._resolve_fk(table, spec, col, token, table_items)
+                if ref:
+                    out[col] = ref
             if out:
                 self.edges[table] = out
+
+    def _resolve_fk(self, table: str, spec: TableSpec, col: str, token: str,
+                    table_items: List[Tuple[str, TableSpec]]) -> Optional[Tuple[str, str]]:
+        """按置信度解析单列的目标表/列；返回 None 表示无候选或歧义放弃。"""
+        norm_col = identifiers.normalize_ident(col)
+
+        def others():
+            """排除自身与「同裸表名的另一 schema 副本」，避免自己连自己。"""
+            for t, s in table_items:
+                if t == table:
+                    continue
+                if s.bare_table and s.bare_table.lower() == spec.bare_table.lower():
+                    continue
+                yield t, s
+
+        # S1：同 schema 内存在唯一一张表以同名列为主键
+        hits = [(t, col) for t, s in others()
+                if s.qualifier == spec.qualifier and col in s.pk_columns]
+        picked = _pick_affinity(hits, spec)
+        if picked:
+            return picked
+        if len(hits) > 1:
+            _log_ambiguous(table, col, hits)
+            return None
+
+        # S2：全库同名主键（schema 亲和优先，仍多则放弃）
+        hits = [(t, col) for t, s in others() if col in s.pk_columns]
+        picked = _pick_affinity(hits, spec)
+        if picked:
+            return picked
+        if len(hits) > 1:
+            _log_ambiguous(table, col, hits)
+            return None
+
+        # S3：token 与目标裸表名（去前缀后）的单复数形式匹配
+        forms = identifiers.singular_plural_forms(token)
+        hits = []
+        for t, s in others():
+            stem = identifiers.normalize_ident(identifiers.strip_table_prefix(s.bare_table))
+            if stem not in forms:
+                continue
+            ref_col = _preferred_key_column(s, col, token)
+            if ref_col:
+                hits.append((t, ref_col))
+        picked = _pick_affinity(hits, spec)
+        if picked:
+            return picked
+        if len(hits) > 1:
+            _log_ambiguous(table, col, hits)
+            return None
+
+        # S4：目标表主键等于 token+"_id"（覆盖 xxx → xxx_id 的主键命名）
+        target_pk = token + "_id"
+        hits = [(t, pk) for t, s in others() for pk in s.pk_columns
+                if identifiers.normalize_ident(pk) == target_pk]
+        picked = _pick_affinity(hits, spec)
+        if picked:
+            return picked
+        if len(hits) > 1:
+            _log_ambiguous(table, col, hits)
+            return None
+
+        # S5：全库只有一张其它表存在同名（归一化）列 —— 唯一的弱信号兜底
+        same_name = [(t, c) for t, s in others() for c in s.columns
+                     if identifiers.normalize_ident(c) == norm_col]
+        tables = {t for t, _ in same_name}
+        if len(tables) == 1:
+            return same_name[0]
+        if len(tables) > 1:
+            _log_ambiguous(table, col, same_name)
+        return None
 
     # ── 维度列与采样 ──────────────────────────────────────────────
 
@@ -374,8 +493,9 @@ class DimensionGraph:
                 # 显式声明值域（字段级 values/synonyms 注解）即为维度列，不依赖列名与业务含义文本：
                 # 这是"字段命名完全不一致"时仍能做实体过滤的关键；无注解时该条件恒为假。
                 col_semantic = meta.get("semantic") if isinstance(meta.get("semantic"), dict) else {}
-                if not (by_name or by_meaning) and not (col_semantic.get("values")
-                                                        or col_semantic.get("synonyms")):
+                if not (by_name or by_meaning) and not (
+                        col_semantic.get("values") or col_semantic.get("synonyms")
+                        or str(col_semantic.get("role") or "") == "faction"):
                     continue
                 if not spec.is_textual(col):
                     continue
@@ -394,9 +514,16 @@ class DimensionGraph:
             return self._value_cache[cache_key]
         spec = self.tables.get(table)
         values: Optional[List[str]] = None
-        if spec is not None and _SAFE_IDENT_RE.match(table) and _SAFE_IDENT_RE.match(col):
-            sql = (f"SELECT {col} AS dim_value, COUNT(*) AS cnt "
-                   f"FROM {table} GROUP BY {col} ORDER BY cnt DESC")
+        if spec is not None and identifiers.is_safe_table_ref(table) \
+                and identifiers.is_safe_column(col):
+            dialect = sql_dialect.get(spec.dialect)
+            # 别名同样要引用：Oracle 会把未引用别名大写，导致结果集键名对不上
+            value_alias, count_alias = dialect.quote("dim_value"), dialect.quote("cnt")
+            sql = (f"SELECT {dialect.quote(col)} AS {value_alias}, COUNT(*) AS {count_alias} "
+                   f"FROM {dialect.quote(table)} "
+                   f"GROUP BY {dialect.quote(col)} ORDER BY {count_alias} DESC")
+            # 只取上限+1 行即可判定高基数列，避免大表全量 GROUP BY 拖慢/打爆内存
+            sql, _limited = dialect.wrap_limit(sql, _MAX_DIMENSION_CARDINALITY + 1)
             try:
                 payload = admin_client.execute_dataset_sql(spec.dataset_id, sql)
                 if isinstance(payload, dict) and payload.get("success"):
@@ -449,6 +576,10 @@ class DimensionGraph:
 # ── businessMeaning 枚举/同义词解析（通用，不含业务词）──────────────
 
 _ENUM_SPLIT_RE = re.compile(r"[\/、|，,；;]")
+# 枚举声明的"标签:取值"分隔符（冒号前是字段标签，不是取值）
+_ENUM_LABEL_RE = re.compile(r"[：:]")
+# 标签与枚举列表的分组分隔符（如「配送状态；配送中/已签收」，标签在前）
+_ENUM_GROUP_RE = re.compile(r"[；;|]")
 # A=B / A:B / A即B / A 指 B 形式的同义词映射
 _ALIAS_PAIR_RES = (
     re.compile(r"([一-龥A-Za-z0-9]{2,8})\s*[=＝:：]\s*([一-龥A-Za-z0-9]{1,8})"),
@@ -471,13 +602,32 @@ def _enum_like_meaning(meaning: str) -> bool:
 
 
 def parse_enum_tokens(meaning: str) -> List[str]:
-    """从注解的枚举声明区切分出候选取值（如「类别：侦察机/轰炸机」→ 两个值）。"""
+    """从注解的枚举声明区切分出候选取值（如「类别：侦察机/轰炸机」→ 两个值）。
+
+    只认**显式枚举结构**：括号区，或存在分隔符/冒号的分段；
+    纯字段标签（如「配送状态」）不是枚举，返回空 —— 否则会被实体过滤当成
+    一个真实取值，导致 ``WHERE status='配送状态'`` 查空。
+    """
     if not meaning:
         return []
-    zone = meaning
-    bracket = re.search(r"[（(]([^（）()]{2,60})[）)]", meaning)
+    text = str(meaning).strip()
+    bracket = re.search(r"[（(]([^（）()]{2,60})[）)]", text)
     if bracket:
         zone = bracket.group(1)
+    else:
+        colon = _ENUM_LABEL_RE.search(text)
+        group = _ENUM_GROUP_RE.search(text)
+        if colon:
+            # 冒号前是字段标签（如「配送状态：」），只取冒号后的枚举区
+            zone = text[colon.end():]
+        elif group:
+            # 标签与枚举用「；/|」分组（如「配送状态；配送中/已签收」），取分组后的枚举区
+            zone = text[group.end():]
+        elif _ENUM_SPLIT_RE.search(text):
+            zone = text
+        else:
+            # 纯字段标签（如「配送状态」）不是枚举
+            return []
     tokens = [t.strip() for t in _ENUM_SPLIT_RE.split(zone) if t.strip()]
     return [t for t in tokens if 1 <= len(t) <= 10 and not t.isdigit()]
 

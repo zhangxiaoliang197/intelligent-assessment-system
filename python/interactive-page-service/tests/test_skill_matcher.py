@@ -189,6 +189,16 @@ class DegradeTest(_MatcherCase):
         self.assertEqual("", result.auto_id)
         self.assertIn("向量服务不可用", result.reason)
 
+    def test_keyword_fallback_returns_candidates_only(self):
+        """向量不可用但关键词命中：只出候选，绝不自动套用。"""
+        self._add_skill("skill-a", "技能甲", "甲类分析方法",
+                        ["甲问题一", "甲问题二", "甲问题三"], _unit(0.90))
+        skill_matcher.embed_texts = lambda texts, timeout=0: None
+        result = skill_matcher.match("甲问题一 分析")
+        self.assertEqual("", result.auto_id)
+        self.assertTrue(result.candidates)
+        self.assertIn("关键词兜底", result.reason)
+
     def test_vector_service_raises(self):
         self._add_skill("skill-a", "技能甲", "甲类分析方法",
                         ["甲问题一", "甲问题二", "甲问题三"], _unit(0.90))

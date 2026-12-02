@@ -53,10 +53,9 @@ public class AnnotationDraftService {
 
     /** 与 semantic-schema.json 对齐的角色取值（写进提示词，避免模型自造角色） */
     private static final String ROLE_HINT =
-            "id/name/time/lng/lat/radius/seq/measure/dimension/status/altitude/speed/heading";
-    private static final String SYMBOL_HINT =
-            "fighter/awacs/recon/bomber/base/sam/radar/coastal/flag/depot/fuel/anchor/runway/tower/"
-                    + "boom/cross/magnifier/ring/dot";
+            "id/name/time/lng/lat/radius/seq/measure/dimension/faction/status/altitude/speed/heading/path";
+    private static final String SYMBOL_HINT = SymbolCatalog.hint();
+    private static final String ENTITY_KIND_HINT = SymbolCatalog.entityKindHint();
     private static final String STATUS_KEY_HINT = "destroyed/miss/critical/heavy/light";
 
     private static final Pattern SAFE_IDENT =
@@ -68,36 +67,43 @@ public class AnnotationDraftService {
 
             字段级可用键（与系统 schema 严格一致）：
             - role（字段角色）：%s
+            - radiusKind（半径类型，仅 role=radius 时填）：strike=打击范围，recon=侦察/探测范围；
+              拿不准就留空，不要硬猜
             - symbol（象形符号，可选）：%s
             - unit（单位，可选，如 km / km/h / m）
             - values（原始值 → 规范值映射，可选）："键"必须是真实取值样例中的原始文本；
-              阵营类字段（取值形如 红方/蓝方/我方/敌方）的"规范值"只能用 blue（我方/红方）与 red（敌方/蓝方），
-              不要自造 friendly / enemy 等其它词；status 类规范值见下方规则 2
+              规范值可自定义（如 我方/敌方/合作方/配送中）；使用内置语义色词（红方/蓝方 或 blue/red）
+              时无需额外配色，其它自定义规范值必须在 datasetSemantic.valueStyles 中给出颜色；
+              status 类规范值见下方规则 2
             - synonyms（别名 → 规范值映射，可选）
 
             硬性规则：
             1. 只输出你确有把握的列；没有线索的列不要出现在结果里（宁缺勿滥）。
-            2. role=status 时，values 的规范值只能是 %s。
+            2. role=status 时，规范值优先使用内置键 %s；
+               业务状态不同（如 已签收/配送中）时可自定义，但必须在 datasetSemantic.valueStyles.status 中给出颜色。
             3. values/synonyms 的"键"必须是给定的真实取值样例里出现过的原始文本，严禁编造；
                role=dimension 的列若样例里看不出"取值→语义"的对应关系，就不要给 values。
             4. 不要输出 businessMeaning 之类自然语言说明（那部分由人工维护）。
             5. 数据集级语义只在线索充分时给出（例如成对经纬度列、或"实体编号+序号+时间"的航迹表）；
                无线索就输出空对象。
             6. 每个字段可附 "reason"（一句话中文理由，便于人工审核，最长 60 字）。
+            7. 取值是阵营/归属/敌我/合作方等互斥分组时，role 用 faction（不要用 dimension），
+               并用 values 给出"原始值 → 规范值"；普通分类（类型/等级/区域）仍用 dimension。
 
             输出结构：
             {
               "columns": [
-                {"columnName": "home_lng", "role": "lng", "unit": "", "symbol": "",
-                 "values": {}, "synonyms": {}, "reason": "列名与样例均为经纬度"}
+                {"columnName": "home_lng", "role": "lng", "radiusKind": "", "unit": "",
+                 "symbol": "", "values": {}, "synonyms": {}, "reason": "列名与样例均为经纬度"}
               ],
               "datasetSemantic": {
-                "entityKind": "air|ground_facility|base|other",
+                "entityKind": "%s",
                 "symbolDefault": "", "trackGroupKey": ["..."], "eventTimeColumn": "",
-                "geometry": {"lngColumn": "...", "latColumn": "...", "radiusColumn": "..."}
+                "geometry": {"lngColumn": "...", "latColumn": "...", "radiusColumn": "..."},
+                "valueStyles": {"status": {}, "faction": {}}
               }
             }
-            """.formatted(ROLE_HINT, SYMBOL_HINT, STATUS_KEY_HINT);
+            """.formatted(ROLE_HINT, SYMBOL_HINT, STATUS_KEY_HINT, ENTITY_KIND_HINT);
 
     private final LlmChatClient llmChatClient;
     private final DatasetRepository datasetRepo;
@@ -107,7 +113,57 @@ public class AnnotationDraftService {
     private final AnnotationValidator annotationValidator;
     private final SqlExecutionService sqlExecutionService;
     private final IpPageCacheInvalidator cacheInvalidator;
+    /** Excel 导入的中文字段翻译，作为 AI 草稿的输入提示（不覆盖人工注解）。 */
+    private final com.assessment.admin.repository.TextTranslationRepository translationRepo;
     private final ObjectMapper mapper = new ObjectMapper();
+
+    /** 含义/角色建议缓存：同一数据集 + 同一批候选列 + 同样的现有含义与采样值，10 分钟内直接复用，避免重复烧 token。 */
+    private static final long MEANING_CACHE_TTL_MS = 10L * 60 * 1000;
+    private static final int MEANING_CACHE_MAX = 200;
+    private final java.util.Map<String, CachedMeaning> meaningCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final String MEANING_SYSTEM_PROMPT = """
+            你是数据字段含义标注助手。根据字段名、数据类型、现有含义与真实取值样例，给出简洁、可读的中文含义（不超过 20 字），
+            并在有把握时推断该字段在系统里的角色。
+            要求：
+            1. 只依据字段名、现有含义与真实样例判断，不要臆造业务口径；没有把握的字段不要输出。
+            2. 若字段带有"现有含义"，它由人工或 Excel 翻译维护，必须以其为准：不要改写含义，
+               只结合含义、类型与真实取值推断角色；这类字段允许只输出 role，meaning 留空字符串。
+            3. 角色只能是：id/name/time/lng/lat/radius/seq/measure/dimension/faction/status/
+               altitude/speed/heading/path；拿不准就把 role 留空字符串，不要硬猜。
+            4. 只输出 JSON：{"columns":[{"columnName":"...","meaning":"...","role":"","confidence":"high|medium","reason":"依据"}]}
+            5. 不要输出 markdown 代码块或解释文字。
+            """;
+
+    /** 允许 AI 推断的字段角色（与 semantic-schema.json 的 fieldSemantic.role 对齐）。 */
+    private static final Set<String> MEANING_ROLES = Set.of(
+            "id", "name", "time", "lng", "lat", "radius", "seq",
+            "measure", "dimension", "faction", "status", "altitude", "speed", "heading", "path");
+
+    /**
+     * 数据集级描述 + 语义注解建议提示词（只读，不落库）。
+     *
+     * <p>与注解草稿共用同一套 LLM 客户端与采样上下文；强调 trackGroupKey 不得使用
+     * 逐行唯一主键，避免"每行自成一航迹"的典型误配。</p>
+     */
+    private static final String DATASET_SUGGEST_PROMPT = """
+            你是数据资产语义标注助手。根据数据表结构、字段注释与真实取值样例，产出：
+            1) description：一句话中文数据集描述（不超过 60 字，说明这张表记录什么业务事实）。
+            2) datasetSemantic：数据集级语义（只在有充分线索时给出，键必须与系统 schema 一致）：
+               - entityKind：本表主体类型，取 %s 之一；
+               - symbolDefault：象形符号（可选），取 %s 之一；
+               - trackGroupKey：航迹拆分键数组（实体标识列 + 任务列），必须是真实列名；
+               - eventTimeColumn：事件时间列，必须是真实列名；
+               - geometry：{"lngColumn":"...","latColumn":"...","radiusColumn":"..."}，列名必须真实存在。
+               - pathSpec（可选）：整列样例值都是 WKT / GeoJSON / JSON 点数组时给出
+                 {"mode":"wkt|geojson|json_array","column":"含轨迹的列","pointKeys":{"lng":"...","lat":"..."}}；
+                 column 必须真实存在；pointKeys 只在点对象键名明确时给出，否则省略走自动识别。
+            硬性规则：
+            1. 只输出有把握的内容；无线索的键不要输出，严禁编造列名。
+            2. trackGroupKey 严禁使用逐行唯一主键（如自增 id），否则会把每行拆成一条独立航迹；
+               应使用实体标识列（如 aircraft_id、enemy_aircraft_id）与任务列（如 mission_id）。
+            3. 只输出 JSON：{"description":"...","datasetSemantic":{...}}，不要 markdown 或解释文字。
+            """.formatted(ENTITY_KIND_HINT, SYMBOL_HINT);
 
     @Value("${annotation.draft.enabled:false}")
     private boolean enabled = false;
@@ -129,7 +185,8 @@ public class AnnotationDraftService {
                                   SemanticSchemaValidator schemaValidator,
                                   AnnotationValidator annotationValidator,
                                   SqlExecutionService sqlExecutionService,
-                                  IpPageCacheInvalidator cacheInvalidator) {
+                                  IpPageCacheInvalidator cacheInvalidator,
+                                  com.assessment.admin.repository.TextTranslationRepository translationRepo) {
         this.llmChatClient = llmChatClient;
         this.datasetRepo = datasetRepo;
         this.fieldAnnotationRepo = fieldAnnotationRepo;
@@ -138,6 +195,7 @@ public class AnnotationDraftService {
         this.annotationValidator = annotationValidator;
         this.sqlExecutionService = sqlExecutionService;
         this.cacheInvalidator = cacheInvalidator;
+        this.translationRepo = translationRepo;
     }
 
     public boolean isEnabled() {
@@ -175,6 +233,8 @@ public class AnnotationDraftService {
 
         List<String> notes = new ArrayList<>();
         Map<String, List<String>> sampled = sampleValues(ds, columns, notes);
+        // 内网 Excel 导入的中文翻译：作为人工确认事实喂给模型，弥补"只看列名猜"的短板
+        Map<String, String> translations = loadTranslations(ds);
         String fewShot = buildFewShot(ds, datasetId);
         String batchId = "ad_" + UUID.randomUUID().toString().substring(0, 8);
         String promptHash = sha256(SYSTEM_PROMPT);
@@ -189,7 +249,7 @@ public class AnnotationDraftService {
 
         List<AnnotationDraft> saved = new ArrayList<>();
         for (List<String> chunk : chunks) {
-            String userPrompt = buildUserPrompt(ds, chunk, existing, sampled, fewShot);
+            String userPrompt = buildUserPrompt(ds, chunk, existing, sampled, fewShot, translations);
             String content = llmChatClient.chat(config, SYSTEM_PROMPT, userPrompt, true);
             JsonNode root = parseJson(content);
             if (root == null) {
@@ -385,11 +445,12 @@ public class AnnotationDraftService {
         List<String> columns = resolveColumns(ds, existing);
         List<String> notes = new ArrayList<>();
         Map<String, List<String>> sampled = sampleValues(ds, columns, notes);
+        Map<String, String> translations = loadTranslations(ds);
 
         String feedback = "上一版被驳回，原因：" + Objects.toString(old.getReviewRemark(), "未填写")
                 + "。请据此修正后重新给出该" + (SCOPE_DATASET.equals(old.getScope()) ? "数据集级语义" : "字段的语义");
         if (SCOPE_FIELD.equals(old.getScope())) {
-            String userPrompt = buildUserPrompt(ds, List.of(old.getColumnName()), existing, sampled, "")
+            String userPrompt = buildUserPrompt(ds, List.of(old.getColumnName()), existing, sampled, "", translations)
                     + "\n\n【额外要求】" + feedback;
             String content = llmChatClient.chat(config, SYSTEM_PROMPT, userPrompt, true);
             JsonNode root = parseJson(content);
@@ -403,7 +464,7 @@ public class AnnotationDraftService {
             draftRepo.save(old);
             return created.get(0);
         }
-        String userPrompt = buildUserPrompt(ds, columns, existing, sampled, "")
+        String userPrompt = buildUserPrompt(ds, columns, existing, sampled, "", translations)
                 + "\n\n【额外要求】" + feedback + "（只需输出 datasetSemantic）";
         String content = llmChatClient.chat(config, SYSTEM_PROMPT, userPrompt, true);
         AnnotationDraft created = persistDatasetDraft(ds, parseJson(content) == null
@@ -509,7 +570,7 @@ public class AnnotationDraftService {
                 continue;
             }
             Map<String, Object> semantic = new LinkedHashMap<>();
-            for (String key : List.of("role", "symbol", "unit", "values", "synonyms")) {
+            for (String key : List.of("role", "radiusKind", "symbol", "unit", "values", "synonyms")) {
                 JsonNode value = item.get(key);
                 if (value != null && !value.isNull()
                         && !(value.isObject() && value.size() == 0)
@@ -724,7 +785,8 @@ public class AnnotationDraftService {
     // ──────────────────────────────────────────────────────────────────
 
     private String buildUserPrompt(Dataset ds, List<String> columns, List<FieldAnnotation> existing,
-                                   Map<String, List<String>> sampled, String fewShot) {
+                                   Map<String, List<String>> sampled, String fewShot,
+                                   Map<String, String> translations) {
         StringBuilder sb = new StringBuilder();
         sb.append("数据表：").append(Objects.toString(ds.getTableName(), ""))
                 .append("（数据集：").append(Objects.toString(ds.getName(), "")).append("）\n");
@@ -738,17 +800,319 @@ public class AnnotationDraftService {
                     .findFirst().orElse(null);
             String comment = meta == null ? "" : Objects.toString(meta.getBusinessMeaning(),
                     Objects.toString(meta.getColumnComment(), ""));
+            // 人工注解优先；没有注解含义时用 Excel 翻译兜底
+            String translation = translations == null ? ""
+                    : Objects.toString(translations.get(column.toLowerCase(Locale.ROOT)), "");
+            String meaning = !comment.isBlank() ? comment : translation;
             List<String> values = sampled.get(column);
             sb.append("- ").append(column)
                     .append(" | 类型=").append(meta == null ? "" : Objects.toString(meta.getColumnType(), ""))
-                    .append(" | 注释=").append(comment);
+                    .append(" | 注释=").append(meaning);
+            if (!translation.isBlank() && !Objects.equals(translation, meaning)) {
+                sb.append(" | Excel翻译=").append(translation);
+            }
             if (values != null && !values.isEmpty()) {
                 sb.append(" | 真实取值样例=").append(String.join("、", values));
             }
             sb.append('\n');
         }
+        sb.append("\n说明：Excel 翻译是人工维护的事实，优先采信；若含义过于笼统（如只写\"编号\"），"
+                + "请结合数据类型与真实取值判断它在系统里的用途（坐标/时间/分组/度量等），并在 reason 里写清依据。\n");
         sb.append("\n请输出 JSON（只包含确有把握的字段；示例值中的原始文本可用于 values 的键）。");
         return sb.toString();
+    }
+
+    /** 读取该数据集在 Excel 导入中配置的字段翻译（列名小写 → 中文含义）。 */
+    private Map<String, String> loadTranslations(Dataset ds) {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (ds.getDatabaseId() == null || ds.getDatabaseId().isBlank()
+                || ds.getTableName() == null || ds.getTableName().isBlank()) {
+            return map;
+        }
+        try {
+            for (com.assessment.admin.model.TextTranslation item
+                    : translationRepo.findByDatabaseIdAndTableName(ds.getDatabaseId(), ds.getTableName())) {
+                if (item.getColumnName() != null && !item.getColumnName().isBlank()
+                        && item.getText() != null && !item.getText().isBlank()) {
+                    map.put(item.getColumnName().toLowerCase(Locale.ROOT), item.getText());
+                }
+            }
+        } catch (Exception e) {
+            logger.warn("读取字段翻译失败 dataset={}: {}", ds.getId(), e.getMessage());
+        }
+        return map;
+    }
+
+    /**
+     * 为缺失含义或缺失角色的字段生成 AI 中文建议（只读，不落库）。
+     *
+     * <p>过滤规则：人工已填含义且已选角色、Excel 翻译已有且已选角色的字段一律跳过，
+     * 保证"只补缺失、不覆盖"。已有人工/Excel 含义但未选角色的字段也会进入候选，
+     * 并把现有含义作为上下文交给模型辅助角色判断。输入同时包含字段名、类型与真实取值采样，
+     * 避免只凭列名猜。结果按"数据集 + 候选列 + 现有含义 + 采样值"缓存 10 分钟，
+     * 宽表重复打开不会反复调用模型。</p>
+     *
+     * @param datasetId        数据集 id
+     * @param requestedColumns 指定列；为空时使用数据集全部列
+     * @param force            忽略缓存强制重算
+     * @return {success, items:[{columnName, meaning, role, confidence, reason}], missing, cached}
+     */
+    public Map<String, Object> suggestMeanings(String datasetId, List<String> requestedColumns, boolean force) {
+        Dataset ds = datasetRepo.findById(datasetId)
+                .orElseThrow(() -> new IllegalStateException("数据集不存在"));
+        LlmConfig config = llmChatClient.activeConfig()
+                .orElseThrow(() -> new IllegalStateException(
+                        "未找到可用的大模型配置，请先在「大模型配置」中设置并启用"));
+
+        List<FieldAnnotation> existingList = fieldAnnotationRepo.findByDatasetId(datasetId);
+        Map<String, FieldAnnotation> existing = new LinkedHashMap<>();
+        for (FieldAnnotation fa : existingList) {
+            if (fa.getColumnName() != null) {
+                existing.put(fa.getColumnName().toLowerCase(Locale.ROOT), fa);
+            }
+        }
+
+        List<String> allColumns;
+        if (requestedColumns == null || requestedColumns.isEmpty()) {
+            allColumns = resolveColumns(ds, existingList);
+        } else {
+            allColumns = new ArrayList<>();
+            for (String item : requestedColumns) {
+                if (item != null && !item.isBlank()) {
+                    allColumns.add(item.trim());
+                }
+            }
+        }
+        if (allColumns.isEmpty()) {
+            throw new IllegalStateException("该数据集没有可用字段信息，请先读取表结构");
+        }
+
+        Map<String, String> translations = loadTranslations(ds);
+        // 候选集 = 缺含义的列 + 已有人工/Excel 含义但缺角色的列（后者带上含义辅助角色判断）
+        List<String> candidates = new ArrayList<>();
+        Map<String, String> hintMeanings = new LinkedHashMap<>();
+        for (String column : allColumns) {
+            String key = column.toLowerCase(Locale.ROOT);
+            FieldAnnotation fa = existing.get(key);
+            boolean hasMeaning = fa != null && fa.getBusinessMeaning() != null
+                    && !fa.getBusinessMeaning().isBlank();
+            String translation = Objects.toString(translations.get(key), "");
+            if (!hasMeaning && translation.isBlank()) {
+                // 含义缺失：含义与角色都由 AI 建议
+                candidates.add(column);
+                continue;
+            }
+            if (hasFieldRole(fa)) {
+                continue;
+            }
+            // 含义已有人工维护，但角色为空：把现有含义交给模型判断角色
+            candidates.add(column);
+            String hint = hasMeaning ? fa.getBusinessMeaning().trim() : translation.trim();
+            if (!hint.isEmpty()) {
+                hintMeanings.put(column, hint);
+            }
+        }
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("success", true);
+        result.put("missing", candidates);
+        if (candidates.isEmpty()) {
+            result.put("items", List.of());
+            result.put("message", "没有缺失含义或角色的字段（已有人工含义/Excel 翻译与角色不会被覆盖）");
+            return result;
+        }
+
+        List<String> notes = new ArrayList<>();
+        Map<String, List<String>> sampled = sampleValues(ds, candidates, notes);
+        String cacheKey = datasetId + "|" + signature(candidates, hintMeanings, sampled);
+        CachedMeaning cached = meaningCache.get(cacheKey);
+        if (!force && cached != null && System.currentTimeMillis() - cached.at < MEANING_CACHE_TTL_MS) {
+            result.put("items", cached.items);
+            result.put("cached", true);
+            return result;
+        }
+
+        StringBuilder userPrompt = new StringBuilder();
+        userPrompt.append("数据表：").append(Objects.toString(ds.getTableName(), ""))
+                .append("（数据集：").append(Objects.toString(ds.getName(), "")).append("）\n");
+        for (String column : candidates) {
+            FieldAnnotation fa = existing.get(column.toLowerCase(Locale.ROOT));
+            userPrompt.append("- ").append(column)
+                    .append(" | 类型=").append(fa == null ? "" : Objects.toString(fa.getColumnType(), ""));
+            String hint = Objects.toString(hintMeanings.get(column), "");
+            if (!hint.isEmpty()) {
+                userPrompt.append(" | 现有含义=").append(hint);
+            }
+            List<String> values = sampled.get(column);
+            userPrompt.append(" | 真实取值=")
+                    .append(values == null || values.isEmpty() ? "（未采样到）" : String.join("、", values))
+                    .append('\n');
+        }
+        userPrompt.append("\n说明：标注\"现有含义\"的字段，含义以人工/Excel 为准，不要改写，只推断 role；")
+                .append("没有现有含义的字段请同时给出含义与角色。");
+
+        String content = llmChatClient.chat(config, MEANING_SYSTEM_PROMPT, userPrompt.toString(), true);
+        JsonNode root = parseJson(content);
+        Set<String> allowed = new java.util.HashSet<>();
+        for (String column : candidates) {
+            allowed.add(column.toLowerCase(Locale.ROOT));
+        }
+
+        List<Map<String, Object>> items = new ArrayList<>();
+        JsonNode array = root == null ? null : root.path("columns");
+        if (array != null && array.isArray()) {
+            for (JsonNode node : array) {
+                String column = node.path("columnName").asText("").trim();
+                String meaning = node.path("meaning").asText("").trim();
+                String role = node.path("role").asText("").trim().toLowerCase(Locale.ROOT);
+                if (!MEANING_ROLES.contains(role)) {
+                    role = "";
+                }
+                // 允许只返回角色（已有人工含义的列），因此不再强制 meaning 非空
+                if (column.isEmpty() || !allowed.contains(column.toLowerCase(Locale.ROOT))
+                        || (meaning.isEmpty() && role.isEmpty())) {
+                    continue;
+                }
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("columnName", column);
+                if (!meaning.isEmpty()) {
+                    item.put("meaning", meaning.length() > 40 ? meaning.substring(0, 40) : meaning);
+                }
+                if (!role.isEmpty()) {
+                    item.put("role", role);
+                }
+                item.put("confidence", node.path("confidence").asText(""));
+                item.put("reason", node.path("reason").asText(""));
+                items.add(item);
+            }
+        }
+
+        if (meaningCache.size() > MEANING_CACHE_MAX) {
+            meaningCache.clear();
+        }
+        meaningCache.put(cacheKey, new CachedMeaning(items, System.currentTimeMillis()));
+
+        result.put("items", items);
+        result.put("cached", false);
+        result.put("notes", notes);
+        return result;
+    }
+
+    /**
+     * 数据集级描述 + 语义注解建议（只读，不落库）。
+     *
+     * <p>用于注解弹窗首次打开时自动补全"数据集描述"和"数据集级语义注解"缺失项：
+     * 复用注解草稿的字段上下文与真实值采样，输出 {description, datasetSemantic}。
+     * datasetSemantic 会先过语义 schema 校验，不合法时只返回告警，不写入。</p>
+     *
+     * @param datasetId 数据集 id
+     * @return {success, description?, semanticJson?, semanticWarnings?, message?}
+     */
+    public Map<String, Object> suggestDataset(String datasetId) {
+        Dataset ds = datasetRepo.findById(datasetId)
+                .orElseThrow(() -> new IllegalStateException("数据集不存在"));
+        LlmConfig config = llmChatClient.activeConfig()
+                .orElseThrow(() -> new IllegalStateException(
+                        "未找到可用的大模型配置，请先在「大模型配置」中设置并启用"));
+        List<FieldAnnotation> existing = fieldAnnotationRepo.findByDatasetId(datasetId);
+        List<String> columns = resolveColumns(ds, existing);
+        if (columns.isEmpty()) {
+            throw new IllegalStateException("该数据集没有可用字段信息，请先读取表结构");
+        }
+        Map<String, List<String>> sampled = sampleValues(ds, columns, new ArrayList<>());
+        Map<String, String> translations = loadTranslations(ds);
+        String userPrompt = buildDatasetSuggestPrompt(ds, columns, existing, sampled, translations);
+        String content = llmChatClient.chat(config, DATASET_SUGGEST_PROMPT, userPrompt, true);
+        JsonNode root = parseJson(content);
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("success", true);
+        String desc = root == null ? "" : root.path("description").asText("").trim();
+        if (!desc.isEmpty()) {
+            // 描述做长度收敛，避免模型输出长段落
+            result.put("description", desc.length() > 120 ? desc.substring(0, 120) : desc);
+        }
+        JsonNode sem = root == null ? null : root.path("datasetSemantic");
+        if (sem != null && sem.isObject() && sem.size() > 0) {
+            Object pruned = pruneEmpty(mapper.convertValue(sem, Map.class));
+            if (pruned instanceof Map<?, ?> prunedMap && !prunedMap.isEmpty()) {
+                String json = writeJson(prunedMap);
+                List<String> errors = schemaValidator.validateDataset(json);
+                if (errors.isEmpty()) {
+                    result.put("semanticJson", json);
+                } else {
+                    result.put("semanticWarnings", errors);
+                }
+            }
+        }
+        if (!result.containsKey("description") && !result.containsKey("semanticJson")) {
+            result.put("message", "AI 未返回可用的数据集描述或语义建议");
+        }
+        return result;
+    }
+
+    /** 构造数据集级建议的输入上下文（表名 + 字段 + 含义 + 真实取值样例）。 */
+    private String buildDatasetSuggestPrompt(Dataset ds, List<String> columns,
+                                             List<FieldAnnotation> existing,
+                                             Map<String, List<String>> sampled,
+                                             Map<String, String> translations) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("数据表：").append(Objects.toString(ds.getTableName(), ""))
+                .append("（数据集：").append(Objects.toString(ds.getName(), "")).append("）\n");
+        sb.append("\n【字段】\n");
+        for (String column : columns) {
+            FieldAnnotation meta = existing.stream()
+                    .filter(item -> Objects.equals(item.getColumnName(), column))
+                    .findFirst().orElse(null);
+            String comment = meta == null ? ""
+                    : Objects.toString(meta.getBusinessMeaning(),
+                        Objects.toString(meta.getColumnComment(), ""));
+            String translation = translations == null ? ""
+                    : Objects.toString(translations.get(column.toLowerCase(Locale.ROOT)), "");
+            String meaning = !comment.isBlank() ? comment : translation;
+            List<String> values = sampled.get(column);
+            sb.append("- ").append(column)
+                    .append(" | 类型=").append(meta == null ? "" : Objects.toString(meta.getColumnType(), ""))
+                    .append(" | 含义=").append(meaning);
+            if (values != null && !values.isEmpty()) {
+                sb.append(" | 真实取值样例=").append(String.join("、", values));
+            }
+            sb.append('\n');
+        }
+        sb.append("\n请输出 JSON：{\"description\":\"...\",\"datasetSemantic\":{...}}。");
+        return sb.toString();
+    }
+
+    /** 含义建议缓存项。 */
+    private static final class CachedMeaning {
+        final List<Map<String, Object>> items;
+        final long at;
+
+        CachedMeaning(List<Map<String, Object>> items, long at) {
+            this.items = items;
+            this.at = at;
+        }
+    }
+
+    /** 候选列 + 现有含义 + 采样值的签名，用于缓存键（含义变化时缓存自动失效）。 */
+    private String signature(List<String> columns, Map<String, String> meanings,
+                             Map<String, List<String>> sampled) {
+        StringBuilder sb = new StringBuilder();
+        for (String column : columns) {
+            sb.append(column).append('|')
+                    .append(meanings.getOrDefault(column, "")).append(':')
+                    .append(sampled.getOrDefault(column, List.of())).append(';');
+        }
+        return sha256(sb.toString());
+    }
+
+    /** 字段注解里是否已配置角色（role 是字段级语义 JSON 的顶层键）。 */
+    private boolean hasFieldRole(FieldAnnotation annotation) {
+        if (annotation == null) {
+            return false;
+        }
+        JsonNode node = parseJson(annotation.getSemanticJson());
+        return node != null && !node.path("role").asText("").trim().isEmpty();
     }
 
     /** 同数据源下已生效的结构化注解，最多 fewShotDatasets 个数据集 × 每表 3 列。 */

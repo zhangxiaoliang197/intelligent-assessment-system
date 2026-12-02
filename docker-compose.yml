@@ -9,8 +9,8 @@
 #   MYSQL_PASSWORD — 元数据库密码（无默认值，必须通过 .env 或环境变量配置）
 #   DB_TYPE        — 元数据库类型（默认 mysql，可选 h2/postgresql）
 #   INTERNAL_SERVICE_TOKEN — 后端服务间凭据（至少 24 位，不得使用历史开发默认值）
-#   ADMIN_API_TOKEN        — 独立管理面凭据（至少 24 位，仅前端 nginx 与 admin 持有）
-#   ADMIN_UI_PASSWORD      — 管理页面 Basic Auth 强密码（至少 16 位；生产入口必须启用 TLS）
+#
+# 说明：管理面登录认证已按要求移除，不再需要 ADMIN_API_TOKEN / ADMIN_UI_PASSWORD。
 #
 # drivers 命名卷说明：
 #   首次启动时 Docker 会把镜像内 /app/drivers 的驱动（MySQL/PostgreSQL/
@@ -39,9 +39,7 @@ services:
     restart: always
     environment:
       # nginx entrypoint 的 envsubst 仅处理 /etc/nginx/templates/*.template。
-      # ADMIN_API_TOKEN 不会写入浏览器包，只在同一容器内注入到管理 API 反向代理请求。
-      - ADMIN_API_TOKEN=${ADMIN_API_TOKEN:?ADMIN_API_TOKEN must be configured}
-      - ADMIN_UI_PASSWORD=${ADMIN_UI_PASSWORD:?ADMIN_UI_PASSWORD must be configured}
+      # 管理面登录认证已移除，前端容器不再需要管理凭据。
       - TZ=Asia/Shanghai
       # 内网地图服务上游（只填协议+主机+端口，不能带路径、不含结尾斜杠），供 nginx 的
       # /geowebcache/、/tiles/ 反向代理使用。内网部署必须覆盖为实际地址，默认值仅供本机开发。
@@ -267,7 +265,6 @@ services:
       - MYSQL_PASSWORD=${MYSQL_PASSWORD:-}
       - SPRING_PROFILES_ACTIVE=${LOG_ENV:-prod}
       - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN must be configured}
-      - ADMIN_API_TOKEN=${ADMIN_API_TOKEN:?ADMIN_API_TOKEN must be configured}
       - IPAGE_SERVICE_URL=http://assessment-ipage:10257
       - TZ=Asia/Shanghai
       - LOG_PATH=/app/logs

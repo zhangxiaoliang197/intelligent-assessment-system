@@ -29,73 +29,30 @@
   var fallbackTileLayers = [];  // 底图瓦片不可达时的备用图层（GeoWebCache）
 
   // ────────────────────────────────────────────────────────────────
-  // 主题层：standard（项目当前风格）/ military（深色战术配色）
-  // standard 分支的取值必须与改造前逐项一致，保证默认视觉零变化。
-  // 阵营语义固定：红方=我方、蓝方=敌方（两套主题都遵守）。
+  // 专业态势配色：蓝为主，红/橙/绿/紫/青为辅（全站唯一取色口径）。
+  // 阵营语义固定：红方=我方、蓝方=敌方。
   // ────────────────────────────────────────────────────────────────
-  var THEMES = {
-    standard: {
-      pageBg: '#f4f6fa', cardBg: '#ffffff', soft: '#f8fafc', softAlt: '#fafbfc',
-      ink: '#1e293b', inkStrong: '#0f172a', muted: '#64748b',
-      border: '#e2e8f0', accent: '#1d4ed8',
-      red: '#dc2626', blue: '#1d4ed8', green: '#059669', purple: '#7c3aed', cyan: '#0891b2',
-      palette: ['#1d4ed8', '#dc2626', '#d97706', '#059669', '#7c3aed', '#0891b2', '#be185d', '#65a30d'],
-      kind: {
-        target: '#1d4ed8', threat: '#dc2626', base: '#059669', event: '#d97706', other: '#64748b',
-        strike: '#dc2626', recon: '#d97706', facility: '#7c3aed',
-      },
-      event: { event_strike: '#ea580c', event_damage: '#dc2626', event_recon: '#0891b2' },
-      badge: { light: '#f59e0b', heavy: '#ea580c', critical: '#ef4444' },
-      chartAxis: '#475569', chartGrid: '#eef2f7', chartBorder: '#e2e8f0',
-      chartAxisLine: '#cbd5e1',
-      tooltipBg: 'rgba(255,255,255,.96)', zoomFiller: 'rgba(29,78,216,.12)',
-      overlayBg: 'rgba(255,255,255,.94)', overlayInk: '#0f172a',
-      tileFilter: 'none',
-    },
-    military: {
-      pageBg: '#0A0D11', cardBg: '#10151B', soft: '#151C24', softAlt: '#131A22',
-      ink: '#D9E2EC', inkStrong: '#F2F7FB', muted: '#8494A4',
-      border: '#1E2A36', accent: '#28B3A0',
-      red: '#E2453A', blue: '#3E8FD0', green: '#4FB07B', purple: '#8B7BD8', cyan: '#4FC3D9',
-      palette: ['#28B3A0', '#E2453A', '#D9A441', '#3E8FD0', '#4FB07B', '#8B7BD8', '#8494A4', '#4FC3D9'],
-      kind: {
-        target: '#3E8FD0', threat: '#E2453A', base: '#4FB07B', event: '#D9A441', other: '#8494A4',
-        strike: '#E2453A', recon: '#D9A441', facility: '#8B7BD8',
-      },
-      event: { event_strike: '#E8954A', event_damage: '#E2453A', event_recon: '#28B3A0' },
-      badge: { light: '#F0B429', heavy: '#E8823C', critical: '#E2453A' },
-      chartAxis: '#8494A4', chartGrid: '#1E2A36', chartBorder: '#1E2A36',
-      chartAxisLine: '#2A3946',
-      tooltipBg: 'rgba(10,14,18,.95)', zoomFiller: 'rgba(40,179,160,.18)',
-      overlayBg: 'rgba(10,14,18,.92)', overlayInk: '#D9E2EC',
-      tileFilter: 'brightness(.55) saturate(.55) contrast(1.05)',
-    },
+  // 标准视觉配置：页面变量、图表坐标轴、提示框共用同一套取值
+  var THEME = {
+    pageBg: '#f4f6fa', cardBg: '#ffffff', soft: '#f8fafc',
+    ink: '#1e293b', inkStrong: '#0f172a', muted: '#64748b',
+    border: '#e2e8f0', accent: '#1d4ed8',
+    chartAxis: '#475569', chartGrid: '#eef2f7', chartBorder: '#e2e8f0', chartAxisLine: '#cbd5e1',
+    tooltipBg: 'rgba(255,255,255,.96)', zoomFiller: 'rgba(29,78,216,.12)',
+    overlayBg: 'rgba(255,255,255,.94)',
   };
-  var activeTheme = 'standard';
-  function theme() { return THEMES[activeTheme] || THEMES.standard; }
+  function theme() { return THEME; }
 
-  // 专业态势配色（随主题热切换）：蓝为主，红/橙/绿/紫/青为辅
-  var PALETTE = THEMES.standard.palette.slice();
-  var KIND_COLORS = Object.assign({}, THEMES.standard.kind);
+  var PALETTE = ['#1d4ed8', '#dc2626', '#d97706', '#059669', '#7c3aed', '#0891b2', '#be185d', '#65a30d'];
+  var KIND_COLORS = {
+    target: '#1d4ed8', threat: '#dc2626', base: '#059669', event: '#d97706', other: '#64748b',
+    strike: '#dc2626', recon: '#d97706', facility: '#7c3aed',
+  };
   var FACTION_COLORS = {
-    '蓝方': THEMES.standard.blue, '红方': THEMES.standard.red,
+    '蓝方': '#1d4ed8', '红方': '#dc2626',
     // 数据源注解把阵营值规范化为英文键时同样吃语义色（与后端 field_resolver 口径一致）
-    blue: THEMES.standard.blue, red: THEMES.standard.red,
+    blue: '#1d4ed8', red: '#dc2626',
   };
-
-  // 把当前主题的颜色写回上述可变表：调用方无需改动，切换主题即时生效
-  function applyColorTables() {
-    var t = theme();
-    PALETTE.length = 0;
-    Array.prototype.push.apply(PALETTE, t.palette);
-    Object.assign(KIND_COLORS, t.kind);
-    Object.assign(EVENT_COLORS, t.event);
-    Object.assign(BADGE_COLORS, t.badge);
-    FACTION_COLORS['红方'] = t.red;
-    FACTION_COLORS['蓝方'] = t.blue;
-    FACTION_COLORS.red = t.red;
-    FACTION_COLORS.blue = t.blue;
-  }
 
   // 页面级阵营筛选（宿主浮层下发）：空字符串 = 全部
   var activeFaction = '';
@@ -956,94 +913,19 @@
     document.head.appendChild(style);
   }
 
-  // ── 主题样式表：标准主题不产生任何覆盖；军事主题通过根属性启用深色覆盖 ──
-  var THEME_STYLE_ID = 'ipage-theme-style';
-  function ensureThemeStyle() {
-    if (document.getElementById(THEME_STYLE_ID)) return;
-    var dark = 'html[data-ipage-theme="military"]';
+  // ── 基础视觉变量：页面通过 var(--ip-*) 取标准配色，禁止写死颜色 ──
+  var BASE_VARS_STYLE_ID = 'ipage-base-vars';
+  function ensureBaseVars() {
+    if (document.getElementById(BASE_VARS_STYLE_ID)) return;
     var style = document.createElement('style');
-    style.id = THEME_STYLE_ID;
+    style.id = BASE_VARS_STYLE_ID;
     style.textContent = [
-      ':root{--ip-bg:' + THEMES.standard.pageBg + ';--ip-surface:' + THEMES.standard.cardBg,
-      ';--ip-soft:' + THEMES.standard.soft + ';--ip-ink:' + THEMES.standard.ink,
-      ';--ip-ink-strong:' + THEMES.standard.inkStrong + ';--ip-muted:' + THEMES.standard.muted,
-      ';--ip-border:' + THEMES.standard.border + ';--ip-accent:' + THEMES.standard.accent,
-      ';--ip-overlay:' + THEMES.standard.overlayBg + ';--ip-tile-filter:none;}',
-      dark + ' body{background:var(--ip-bg)!important;color:var(--ip-ink)!important}',
-      dark + ' .ip-card{background:var(--ip-surface)!important;border:1px solid var(--ip-border)!important;',
-      '  box-shadow:none!important}',
-      dark + ' .ip-title,' + dark + ' h1,' + dark + ' h2,' + dark + ' h3,' + dark + ' h4,',
-      dark + ' strong{color:var(--ip-ink-strong)!important}',
-      dark + ' .ip-kpi{background:var(--ip-soft)!important}',
-      dark + ' .ip-kpi .v{color:var(--ip-accent)!important}',
-      dark + ' .ip-kpi .l{color:var(--ip-muted)!important}',
-      dark + ' .ip-table,' + dark + ' .ip-table td{color:var(--ip-ink)!important}',
-      dark + ' .ip-table th{background:var(--ip-soft)!important;color:var(--ip-ink-strong)!important;',
-      '  border-bottom-color:var(--ip-border)!important}',
-      dark + ' .ip-table td{border-bottom-color:var(--ip-border)!important}',
-      dark + ' .ip-table tr:hover td{background:rgba(40,179,160,.06)!important}',
-      dark + ' .ip-table-wrap{border-color:var(--ip-border)!important}',
-      dark + ' .ip-pager{background:var(--ip-soft)!important;color:var(--ip-muted)!important}',
-      dark + ' .ip-pager button{background:var(--ip-surface)!important;color:var(--ip-ink)!important;',
-      '  border-color:var(--ip-border)!important}',
-      dark + ' .ip-table-empty{color:var(--ip-muted)!important}',
-      dark + ' .sit-legend{background:var(--ip-overlay)!important;border-color:var(--ip-border)!important;',
-      '  color:var(--ip-ink)!important;box-shadow:none!important}',
-      dark + ' .sit-legend-title .sit-legend-toggle{color:var(--ip-muted)!important}',
-      dark + ' .sit-legend-reset{color:var(--ip-accent)!important}',
-      dark + ' .sit-legend-group{border-top-color:var(--ip-border)!important}',
-      dark + ' .sit-legend-sub{color:var(--ip-muted)!important}',
-      dark + ' .sit-legend-cb{accent-color:var(--ip-accent)!important}',
-      dark + ' .sit-legend-subrow{color:#B9C6D3!important}',
-      dark + ' .sit-legend-caret{color:var(--ip-muted)!important}',
-      dark + ' .sit-ic-tip{background:var(--ip-overlay)!important;border-color:var(--ip-border)!important;',
-      '  color:var(--ip-ink)!important;box-shadow:none!important}',
-      dark + ' .sit-playback{background:var(--ip-overlay)!important;border-color:var(--ip-border)!important;',
-      '  color:var(--ip-ink)!important;box-shadow:none!important}',
-      dark + ' .sit-playback .sit-pb-btn{background:var(--ip-surface)!important;',
-      '  border-color:var(--ip-border)!important;color:var(--ip-ink)!important}',
-      dark + ' .sit-playback .sit-pb-btn:hover{background:#1B242E!important}',
-      dark + ' .sit-playback .sit-pb-range{accent-color:var(--ip-accent)!important}',
-      dark + ' .sit-playback .sit-pb-time{color:var(--ip-muted)!important}',
-      dark + ' .leaflet-popup-content-wrapper,' + dark + ' .leaflet-popup-tip{',
-      '  background:var(--ip-surface)!important;color:var(--ip-ink)!important;',
-      '  box-shadow:0 2px 10px rgba(0,0,0,.5)!important}',
-      dark + ' .leaflet-popup-content{color:var(--ip-ink)!important}',
-      dark + ' .leaflet-control-zoom a{background:var(--ip-surface)!important;',
-      '  color:var(--ip-ink)!important;border-color:var(--ip-border)!important}',
-      dark + ' .leaflet-control-attribution{background:rgba(10,14,18,.75)!important;',
-      '  color:var(--ip-muted)!important}',
-      dark + ' .leaflet-control-attribution a{color:var(--ip-accent)!important}',
-      dark + ' .leaflet-tile-pane{filter:var(--ip-tile-filter)}',
+      ':root{--ip-bg:' + THEME.pageBg + ';--ip-surface:' + THEME.cardBg + ';--ip-soft:' + THEME.soft,
+      ';--ip-ink:' + THEME.ink + ';--ip-ink-strong:' + THEME.inkStrong + ';--ip-muted:' + THEME.muted,
+      ';--ip-border:' + THEME.border + ';--ip-accent:' + THEME.accent,
+      ';--ip-overlay:' + THEME.overlayBg + ';}',
     ].join('');
     document.head.appendChild(style);
-  }
-
-  // 把当前主题的变量写到根节点（标准主题下这些变量也等于现值，不产生视觉变化）
-  function applyThemeVars() {
-    var t = theme();
-    var root = document.documentElement;
-    var vars = {
-      '--ip-bg': t.pageBg, '--ip-surface': t.cardBg, '--ip-soft': t.soft,
-      '--ip-ink': t.ink, '--ip-ink-strong': t.inkStrong, '--ip-muted': t.muted,
-      '--ip-border': t.border, '--ip-accent': t.accent,
-      '--ip-overlay': t.overlayBg, '--ip-tile-filter': t.tileFilter,
-    };
-    Object.keys(vars).forEach(function (k) { root.style.setProperty(k, vars[k]); });
-  }
-
-  // 切换主题：颜色表 → 兜底样式 → 图表重绘 → 地图重着色（不重置任何交互状态）
-  function setTheme(value) {
-    activeTheme = value === 'military' ? 'military' : 'standard';
-    applyColorTables();
-    ensureThemeStyle();
-    applyThemeVars();
-    document.documentElement.setAttribute('data-ipage-theme', activeTheme);
-    repaintCharts();
-    mapByEl.forEach(function (pair) {
-      var api = pair[1];
-      try { if (api._applyTheme) api._applyTheme(); } catch (e) { }
-    });
   }
 
   // SVG 内部图形（viewBox 0 0 24 24，白色绘于阵营色圆底上）
@@ -1074,6 +956,37 @@
     hex: '<path fill="none" stroke="#fff" stroke-width="1.9" stroke-linejoin="round" d="M12 3.2 19.6 7.6v8.8L12 20.8 4.4 16.4V7.6z"/>',
     boat: '<path fill="none" stroke="#fff" stroke-width="1.9" stroke-linejoin="round" d="M4.4 13.6h15.2l-2 5H6.4zM8 13.6V7h8v6.6"/>',
     source: '<g fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="2.4"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4"/></g>',
+    // ── 第 7 批：军种骨架符号（对齐 MIL-STD-2525 符号集分类，图形自绘）──
+    transport: '<path fill="#fff" d="M4 13.2h16l-1.4 2.2H5.4zM8.2 8.6h7.6v4.2H8.2zM10.6 5.2h2.8v3.4h-2.8zM11.2 16.4h1.6v2h-1.6z"/>',
+    tanker: '<path fill="#fff" d="M12 3c.7 2.4 1.3 6.2 1.7 9l6.3 3.3c.3.2 0 .8-.4.7L14 14.8v3l2.2 1.7c.3.2.1.7-.3.6L12 19l-3.9.9c-.4.1-.6-.4-.3-.6L10 17.8v-3l-5.6 1.2c-.4.1-.7-.5-.4-.7L10.3 12c.4-2.8 1-6.6 1.7-9z"/><path d="M17.6 20.2h3.2" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/><circle cx="21.4" cy="20.2" r="1" fill="#fff"/>',
+    helicopter: '<g fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M12 6v3"/><path d="M9.4 9c0 3.4 1.2 6.4 3 8.2 1.8-1.8 3-4.8 3-8.2z"/><path d="M14.2 17.2h3.4M7.6 20.4h8.8"/></g>',
+    uav: '<path fill="#fff" d="M12 5.6 21 17l-6.4-1.2L12 19.4l-2.6-3.6L3 17z"/>',
+    carrier: '<path fill="#fff" d="M3.4 15.4h17.2l-2 4H5.4zM12.6 10.6h2.6v4.4h-2.6zM6.4 12.6h6v1.6h-6z"/>',
+    destroyer: '<path fill="#fff" d="M4 15.6h16l-2 3.8H6z"/><path d="M9 15.2V11l3-1.6 2.4 2.2v3.6" fill="none" stroke="#fff" stroke-width="1.6"/><path d="M14.6 9.4 18 6.4" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>',
+    frigate: '<path fill="#fff" d="M4.4 15.8h15.2l-2 3.6H6.4z"/><circle cx="12" cy="12" r="2.6" fill="none" stroke="#fff" stroke-width="1.7"/><path d="M12 9.6V6.6" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>',
+    amphibious: '<path fill="#fff" d="M3.4 15.4h17.2l-2 4H5.4z"/><path d="M9 11.6h7v3.4H9z" fill="none" stroke="#fff" stroke-width="1.6"/><path d="M16 9.4 20.4 11.8" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>',
+    supply_ship: '<path fill="#fff" d="M4 15.6h16l-2 3.8H6z"/><rect x="7.4" y="11" width="3.2" height="3.2" fill="none" stroke="#fff" stroke-width="1.4"/><rect x="11.6" y="11" width="3.2" height="3.2" fill="none" stroke="#fff" stroke-width="1.4"/><rect x="9.5" y="8.2" width="3.2" height="2.4" fill="none" stroke="#fff" stroke-width="1.4"/>',
+    patrol_boat: '<path fill="#fff" d="M6 14.6h12l-1.8 3.6H7.8z"/><path d="M9 13V9.6h4l2 3.4" fill="none" stroke="#fff" stroke-width="1.6"/><path d="M6 20.2c1.6.8 3.2.8 4.8 0s3.2-.8 4.8 0" fill="none" stroke="#fff" stroke-width="1.4"/>',
+    submarine: '<path fill="#fff" d="M3.4 12.2c0 2 2.2 3.6 5 3.6h7.2c2.6 0 4.8-1.6 4.8-3.6z"/><path d="M9.4 12.2V8.8h3.6v3.4" fill="none" stroke="#fff" stroke-width="1.6"/><path d="M11 6.4v2.4" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>',
+    uuv: '<path fill="#fff" d="M5.2 12c1.6-2 3.8-3 6.4-3h5.6l2.6 3-2.6 3h-5.6c-2.6 0-4.8-1-6.4-3z"/><path d="M8 9.4 6 6.8M8 14.6 6 17.2" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>',
+    infantry: '<g fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round"><path d="M6 20 18 6M6 6 18 20"/><path d="M15.4 6H18v2.6M8.6 18H6v-2.6"/></g>',
+    armor: '<path fill="#fff" d="M4 15.4h16l-1.4 3.2H5.4z"/><rect x="9" y="11" width="6" height="3.6" rx="1" fill="#fff"/><path d="M15 12.2h5" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>',
+    artillery: '<path fill="#fff" d="M5 15.6h14l-1.2 3H6.2z"/><path d="M12 15.2 18.4 7" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/><circle cx="8" cy="18.6" r="1.2" fill="#fff"/>',
+    air_defense: '<path fill="#fff" d="M12 3.4 14 8v6h-4V8zM8.6 14h6.8l-1 3H9.6z"/><path d="M7 19.6a5 5 0 0 1 10 0" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>',
+    engineer: '<g fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 18h16"/><path d="M4 18 8 9l4 9 4-9 4 9"/></g>',
+    signal: '<path d="M8 20V11" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="9" r="1.8" fill="#fff"/><g fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"><path d="M11.4 7.2a4.6 4.6 0 0 1 0 3.6"/><path d="M14 5.4a8 8 0 0 1 0 7.2"/></g>',
+    logistics: '<path fill="#fff" d="M3.6 9h8.2v7.4H3.6zM12.4 11h4.2l2.8 3v2.4h-7z"/><circle cx="7" cy="18.2" r="1.6" fill="#fff"/><circle cx="16.4" cy="18.2" r="1.6" fill="#fff"/>',
+    medical: '<path d="M12 3.6 19 7v6.2c0 3.4-2.8 5.8-7 7.2-4.2-1.4-7-3.8-7-7.2V7z" fill="none" stroke="#fff" stroke-width="1.6"/><path fill="#fff" d="M10.6 8.4h2.8v3h3v2.8h-3v3h-2.8v-3h-3v-2.8h3z"/>',
+    hq: '<path d="M6.5 20.4V3.6" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/><path fill="#fff" d="M6.5 4.4h8.4l-1.6 2.6 1.6 2.6H6.5z"/><path d="M4.4 20.4h9.2" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>',
+    airbase: '<path d="M4 19.6 20 5.4" stroke="#fff" stroke-width="2" stroke-linecap="round"/><path d="M8.4 20.4h11.2" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/><path fill="#fff" d="M14 14.4h3v4h-3z"/><path d="M15.5 14.4v-2.2" stroke="#fff" stroke-width="1.4" stroke-linecap="round"/>',
+    naval_base: '<g fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="5" r="1.6"/><path d="M11 6.6V19M7.4 9h7.2M5 13.4a6 6 0 0 0 12 0M8.8 17.2 11 19l2.2-1.8"/></g><path d="M18.4 20.4h2.8" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>',
+    missile_site: '<path fill="#fff" d="M4 16.4h9.6l-1.2 3H5.2zM16.8 6 14.6 7.4l1.4 1.4z"/><path d="M8.6 15.6 16.8 6" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/><circle cx="7" cy="20.2" r="1.3" fill="#fff"/>',
+    command_post: '<path fill="none" stroke="#fff" stroke-width="1.7" stroke-linejoin="round" d="M4.6 20V9.4L12 4.6l7.4 4.8V20z"/><path d="M9.4 20v-5.2h5.2V20" fill="none" stroke="#fff" stroke-width="1.6"/><path d="M12 4.6V2.4" stroke="#fff" stroke-width="1.4" stroke-linecap="round"/>',
+    hospital: '<path fill="none" stroke="#fff" stroke-width="1.7" stroke-linejoin="round" d="M5 20V8.6L12 4.4l7 4.2V20z"/><path fill="#fff" d="M10.7 9.4h2.6v2.4h2.4v2.6h-2.4v2.4h-2.6v-2.4H8.3v-2.6h2.4z"/>',
+    satellite: '<rect x="10.2" y="9.6" width="3.6" height="4.8" rx=".6" fill="#fff"/><rect x="3.6" y="10.2" width="5.4" height="3.6" fill="none" stroke="#fff" stroke-width="1.4"/><rect x="15" y="10.2" width="5.4" height="3.6" fill="none" stroke="#fff" stroke-width="1.4"/><path d="M12 9.6V6.6M12 14.4v3" stroke="#fff" stroke-width="1.4" stroke-linecap="round"/>',
+    cyber: '<g fill="none" stroke="#fff" stroke-width="1.5"><circle cx="12" cy="12" r="7.2"/><path d="M4.8 12h14.4M12 4.8c2.4 2 2.4 12.4 0 14.4M12 4.8c-2.4 2-2.4 12.4 0 14.4"/></g><path fill="#fff" d="M12.6 7.4 9.4 12.6h2.2l-.8 4 3.4-5.4h-2.2z"/>',
+    jamming: '<g fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"><path d="M5.4 9.2a5.4 5.4 0 0 0 0 5.6M8.4 7.2a9 9 0 0 0 0 9.6"/></g><circle cx="15" cy="12" r="1.4" fill="#fff"/><path d="M17.6 9.4 20.6 14.6M20.6 9.4l-3 5.2" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>',
+    warning: '<path fill="none" stroke="#fff" stroke-width="1.8" stroke-linejoin="round" d="M12 4.4 21 19.6H3z"/><path d="M12 9.4v4.6" stroke="#fff" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="16.8" r="1.1" fill="#fff"/>',
   };
 
   var EVENT_COLORS = {
@@ -1086,25 +999,46 @@
 
   function hasText(s, kw) { return String(s || '').indexOf(kw) >= 0; }
 
-  function aircraftShapeOf(cat) {
-    if (hasText(cat, '预警')) return 'awacs';
-    if (hasText(cat, '侦察')) return 'recon';
-    if (hasText(cat, '轰炸')) return 'bomber';
-    return 'fighter';
+  // ── 关键词 → 符号提示（与 semantic-schema.json 的 symbolMeta.aliases 同源，此处为运行时兜底）──
+  // 第 7 批把原先散在 aircraftShapeOf / targetShapeOf / GENERIC_TYPE_SHAPES 的三份词表收成一处；
+  // 新增军种究竟命中哪个符号，只改这里一处。
+  var SYMBOL_HINTS = {
+    aircraft: [
+      ['预警', 'awacs'], ['侦察', 'recon'], ['轰炸', 'bomber'],
+      ['运输', 'transport'], ['加油', 'tanker'], ['直升', 'helicopter'], ['无人', 'uav'],
+    ],
+    target: [
+      ['雷达', 'radar'], ['岸舰', 'coastal'], ['防空', 'sam'], ['导弹阵地', 'missile_site'],
+      ['指挥', 'flag'], ['弹药', 'depot'], ['燃油', 'fuel'], ['油库', 'fuel'],
+      ['港', 'anchor'], ['跑道', 'runway'], ['机场', 'airbase'],
+      ['通信', 'tower'], ['中继', 'tower'], ['医院', 'hospital'],
+    ],
+    generic: [
+      ['航空母舰', 'carrier'], ['航母', 'carrier'], ['驱逐舰', 'destroyer'],
+      ['护卫舰', 'frigate'], ['登陆舰', 'amphibious'], ['两栖舰', 'amphibious'],
+      ['补给舰', 'supply_ship'], ['巡逻艇', 'patrol_boat'], ['潜艇', 'submarine'],
+      ['潜航器', 'uuv'], ['坦克', 'armor'], ['装甲', 'armor'], ['火炮', 'artillery'],
+      ['炮兵', 'artillery'], ['步兵', 'infantry'], ['人员', 'infantry'],
+      ['卫星', 'satellite'], ['网络', 'cyber'], ['干扰', 'jamming'],
+      ['无人机', 'uav'], ['飞机', 'diamond'], ['舰', 'boat'], ['艇', 'boat'],
+      ['车', 'square'], ['仓库', 'depot'], ['基地', 'base'], ['阵地', 'ring'],
+      ['雷达', 'radar'], ['告警', 'warning'], ['故障', 'boom'], ['事件', 'boom'],
+      ['任务', 'flag'], ['区域', 'ring'],
+    ],
+  };
+
+  function hintShape(scope, text, fallback) {
+    var s = String(text || '');
+    var list = SYMBOL_HINTS[scope] || [];
+    for (var i = 0; i < list.length; i++) {
+      if (s.indexOf(list[i][0]) >= 0) return list[i][1];
+    }
+    return fallback;
   }
 
-  function targetShapeOf(cat) {
-    if (hasText(cat, '雷达')) return 'radar';
-    if (hasText(cat, '岸舰')) return 'coastal';
-    if (hasText(cat, '防空') || hasText(cat, '导弹阵地')) return 'sam';
-    if (hasText(cat, '指挥')) return 'flag';
-    if (hasText(cat, '弹药')) return 'depot';
-    if (hasText(cat, '燃油') || hasText(cat, '油库')) return 'fuel';
-    if (hasText(cat, '港')) return 'anchor';
-    if (hasText(cat, '跑道') || hasText(cat, '机场')) return 'runway';
-    if (hasText(cat, '通信') || hasText(cat, '中继')) return 'tower';
-    return 'ring';
-  }
+  function aircraftShapeOf(cat) { return hintShape('aircraft', cat, 'fighter'); }
+
+  function targetShapeOf(cat) { return hintShape('target', cat, 'ring'); }
 
   // 旧 point kind（target/threat/base/event）→ unitKind 兼容映射
   function normalizeUnitKind(u) {
@@ -1113,6 +1047,8 @@
     k = String(u.kind || '').trim();
     if (k === 'event') return 'event_strike';
     if (['aircraft', 'base', 'threat', 'target', 'facility',
+         'sea_surface', 'sea_subsurface', 'land_unit', 'land_equipment',
+         'installation', 'space', 'sensor',
          'event_strike', 'event_damage', 'event_recon'].indexOf(k) >= 0) return k;
     return 'other';
   }
@@ -1127,26 +1063,38 @@
     platform_sea: 'boat', unit: 'square', person: 'dot', organization: 'hex',
     facility: 'base', event: 'boom', task: 'flag', area: 'ring',
     resource: 'square', sensor: 'source', other: 'ring',
+    // 第 7 批：2525 符号集对应的军种大类（有专属字形，不再只靠首字兜底）
+    sea_surface: 'boat', sea_subsurface: 'submarine',
+    land_unit: 'infantry', land_equipment: 'armor',
+    installation: 'base', space: 'satellite',
+    ground_facility: 'base',
   };
-  var GENERIC_TYPE_SHAPES = [
-    ['飞机', 'diamond'], ['无人机', 'diamond'], ['舰', 'boat'], ['艇', 'boat'],
-    ['车', 'square'], ['坦克', 'square'], ['装甲', 'square'], ['人员', 'dot'],
-    ['仓库', 'base'], ['基地', 'base'], ['阵地', 'ring'], ['雷达', 'source'],
-    ['告警', 'boom'], ['故障', 'boom'], ['事件', 'boom'], ['任务', 'flag'], ['区域', 'ring'],
-  ];
+  // 图例分组：按军种/要素类型聚合，避免"其它要素"一个长列表
+  var KIND_GROUPS = {
+    aircraft: '空中', base: '设施', facility: '设施', ground_facility: '设施',
+    installation: '设施', threat: '设施', target: '设施', sensor: '设施',
+    sea_surface: '水面', sea_subsurface: '水下',
+    land_unit: '陆上', land_equipment: '陆上', unit: '陆上',
+    space: '太空',
+    event_strike: '事件', event_damage: '事件', event_recon: '事件', event: '事件',
+    person: '人员', organization: '组织', task: '任务', area: '区域',
+    resource: '资源', other: '其它',
+  };
+  // 已有专属字形的大类不再叠加类别首字，避免图形内文字与图标重叠
+  var NO_SHORT_LABEL_KINDS = {
+    sea_surface: 1, sea_subsurface: 1, land_unit: 1, land_equipment: 1,
+    installation: 1, space: 1, sensor: 1,
+  };
   function genericShapeOf(kind, type) {
     if (GENERIC_KIND_SHAPES[kind]) return GENERIC_KIND_SHAPES[kind];
-    var text = String(type || '');
-    for (var i = 0; i < GENERIC_TYPE_SHAPES.length; i++) {
-      if (text.indexOf(GENERIC_TYPE_SHAPES[i][0]) >= 0) return GENERIC_TYPE_SHAPES[i][1];
-    }
-    return 'ring';
+    return hintShape('generic', type, 'ring');
   }
   function genericUnitVisual(kind, type) {
     return {
       shape: genericShapeOf(kind, type),
       label: type || kind || '其它单位',
       color: kindColor(kind, type || kind) || '#64748b',
+      group: KIND_GROUPS[kind] || '其它',
     };
   }
   function shortLabelOf(text) {
@@ -1180,7 +1128,7 @@
     var type = String(u.type || '');
     var faction = String(u.faction || '').trim();
     var status = String(u.status || '').trim();
-    var customColor = String(u.factionColor || '').trim();
+    var customColor = String(u.factionColor || u.groupColor || '').trim();
     var factionColorValue = factionColor(faction, '');
     var shape, color, label;
     var shortLabel = '';
@@ -1224,7 +1172,7 @@
       shape = generic.shape;
       label = generic.label;
       color = customColor || factionColorValue || generic.color;
-      shortLabel = type ? shortLabelOf(type) : '';
+      shortLabel = (type && !NO_SHORT_LABEL_KINDS[kind]) ? shortLabelOf(type) : '';
     }
 
     // 注解指定的象形符号直驱（须在注册表内，否则继续用上面的推断结果）；
@@ -1238,7 +1186,9 @@
     // 状态叠加：摧毁 → 灰底+叉；受损/压制/维修 → 角标
     // 图例按类别合并，不应用状态变色
     var badge = null, overlayCross = false, dim = false;
-    var statusStyle = u.statusKey ? STATUS_STYLES[String(u.statusKey).trim()] : null;
+    var statusStyle = (u.statusStyle && typeof u.statusStyle === 'object')
+      ? u.statusStyle
+      : (u.statusKey ? STATUS_STYLES[String(u.statusKey).trim()] : null);
     var styleApplies = !!statusStyle
       && (!statusStyle.kinds || statusStyle.kinds.indexOf(kind) >= 0);
     if (forLegend) {
@@ -1259,6 +1209,7 @@
     else if (statusToneOf(status) === 'warn') badge = BADGE_COLORS.light;
 
     return { kind: kind, shape: shape, color: color, label: label, shortLabel: shortLabel,
+             group: KIND_GROUPS[kind] || '其它',
              badge: badge, overlayCross: overlayCross, dim: dim };
   }
 
@@ -1282,15 +1233,6 @@
       html: unitIconHtml(v, size, heading),
       iconSize: [size, size], iconAnchor: [size / 2, size / 2],
     });
-  }
-
-  // 换主题时只改 divIcon 内部圆底颜色，不重建 marker（避免闪烁与 tooltip 丢失）
-  function recolorUnitMarker(marker, color) {
-    try {
-      var el = marker && marker.getElement ? marker.getElement() : null;
-      var ic = el && el.querySelector ? el.querySelector('.sit-ic') : null;
-      if (ic && color) ic.style.background = color;
-    } catch (e) { }
   }
 
   function unitPopupHtml(u, v) {
@@ -1440,12 +1382,28 @@
         + '</div>';
     }).join('');
 
-    var unitRows = model.units.map(function (u) {
-      return '<div class="sit-legend-row"><label>'
-        + cb('unit', u.key, '', state.units[u.key] !== false)
-        + unitSw(u.visual) + '<span>' + esc(u.label) + '</span>'
-        + '</label></div>';
-    }).join('');
+    // 图例按军种/要素类型分组展示（空中/水面/水下/陆上/设施/太空/事件…）
+    var GROUP_ORDER = ['空中', '水面', '水下', '陆上', '设施', '太空', '事件',
+                       '人员', '组织', '任务', '区域', '资源', '其它'];
+    var unitGroups = {};
+    model.units.forEach(function (u) {
+      var g = (u.visual && u.visual.group) || '其它';
+      (unitGroups[g] = unitGroups[g] || []).push(u);
+    });
+    var unitRows = GROUP_ORDER.filter(function (g) { return !!unitGroups[g]; })
+      .concat(Object.keys(unitGroups).filter(function (g) {
+        return GROUP_ORDER.indexOf(g) < 0;
+      }))
+      .map(function (g) {
+        var rows = unitGroups[g].map(function (u) {
+          return '<div class="sit-legend-row"><label>'
+            + cb('unit', u.key, '', state.units[u.key] !== false)
+            + unitSw(u.visual) + '<span>' + esc(u.label) + '</span>'
+            + '</label></div>';
+        }).join('');
+        return '<div class="sit-legend-group"><div class="sit-legend-sub">'
+          + esc(g) + '</div>' + rows + '</div>';
+      }).join('');
 
     var circleRows = model.circles.map(function (c) {
       return '<div class="sit-legend-row"><label>'
@@ -1466,7 +1424,7 @@
           + '<div class="sit-legend-body">'
           + (groupRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">图层开关</div>' + groupRows + '</div>' : '')
           + (airRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">飞机（逐架次）</div>' + airRows + '</div>' : '')
-          + (unitRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">其它要素</div>' + unitRows + '</div>' : '')
+          + (unitRows ? unitRows : '')
           + (circleRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">范围圈</div>' + circleRows + '</div>' : '')
           + '</div>';
         var bodyEl = box.querySelector('.sit-legend-body');
@@ -2112,27 +2070,8 @@
       emit();
     }
 
-    // 换主题后就地重着色：飞机图标改圆底、能力圈/扫掠带改描边与填充
-    function restyle() {
-      items.forEach(function (it) {
-        recolorUnitMarker(it.vis.plane, trackColorOf(it.track));
-        it.defs.forEach(function (def, i) {
-          var slot = it.slots[i];
-          if (!slot) return;
-          var c = rangeColor(it.track, def.kind);
-          if (slot.circle) {
-            try { slot.circle.setStyle({ color: c, fillColor: c }); } catch (e) { }
-          }
-          if (slot.trail) {
-            try { slot.trail.setStyle({ fillColor: c }); } catch (e) { }
-          }
-        });
-      });
-    }
-
     var playback = {
       play: play, pause: pause, reset: reset, seek: seek,
-      restyle: restyle,
       toggle: function () { if (playing) pause(); else play(); },
       isPlaying: function () { return playing; },
       total: total,
@@ -2569,28 +2508,6 @@
           } catch (e) { }
         });
         if (api.playback) { try { api.playback.refresh(); } catch (e) { } }
-      };
-
-      // 主题切换后就地重着色（不重建图层、不重置视野与开关）
-      api._applyTheme = function () {
-        refs.tracks.forEach(function (ref) {
-          var color = ref.track.factionColor || FACTION_COLORS[ref.track.faction]
-            || hashColor(ref.track.name);
-          try { ref.line.setStyle({ color: color }); } catch (e) { }
-          try { ref.startMarker.setStyle({ fillColor: color }); } catch (e) { }
-          recolorUnitMarker(ref.endMarker, color);
-        });
-        refs.units.forEach(function (ref) {
-          var visual = resolveUnitVisual(ref.unit || {});
-          recolorUnitMarker(ref.layer, visual.color);
-        });
-        refs.circles.forEach(function (ref) {
-          var meta = circleMetaOf(ref.data || {});
-          try { ref.layer.setStyle({ color: meta.color, fillColor: meta.color }); } catch (e) { }
-        });
-        if (api.playback && api.playback.restyle) {
-          try { api.playback.restyle(); } catch (e) { }
-        }
       };
 
       // ── 时间轴回放（内置播放器 + 动态能力圈 + 扫掠留痕 + 事件点按时刻显隐）──
@@ -3074,7 +2991,6 @@
     if (msg.type === 'ipage:viewport') { applyViewportHeight(msg.height); return; }
     if (msg.type === 'ipage:timeline-cmd') { applyTimelineCommand(msg); return; }
     if (msg.type === 'ipage:faction') { applyFaction(msg.value); return; }
-    if (msg.type === 'ipage:theme') { setTheme(msg.value); return; }
     if (msg.type !== 'ipage:data' || !msg.payload) return;
     state = msg.payload;
     tileLayers = state.tileLayers || [];
@@ -3091,8 +3007,8 @@
   Object.defineProperty(window, 'SitUtil', { value: SitUtil, writable: false, configurable: false });
   Object.defineProperty(window, 'SitTable', { value: SitTable, writable: false, configurable: false });
 
-  // 初始主题：标准（与改造前完全一致）；宿主就绪后会按页面记忆重放
-  setTheme('standard');
+  // 注入标准视觉变量，供业务页面通过 var(--ip-*) 取色
+  ensureBaseVars();
 
   if (document.readyState !== 'loading') sendReady();
   else document.addEventListener('DOMContentLoaded', sendReady);

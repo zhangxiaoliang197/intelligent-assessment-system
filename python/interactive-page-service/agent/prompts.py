@@ -11,8 +11,10 @@
 from typing import Any, Dict, List
 
 from agent import dimension_graph
+from agent import domain_profile
 from agent import profiler
 from agent.bundle_meta import has_geo_features
+from agent.field_text import merge_field_texts
 
 # ──────────────────────────────────────────────────────────────────
 # 数据集目录格式化
@@ -45,7 +47,10 @@ def format_meta_catalog(meta: Dict[str, Any]) -> str:
                 continue
             col = f.get("name") or f.get("column") or f.get("fieldName") or ""
             ctype = f.get("type") or f.get("dataType") or ""
-            comment = f.get("businessMeaning") or f.get("comment") or f.get("label") or ""
+            # 业务含义、人工备注、数据库注释、标签合并，供 LLM 同时看到
+            comment = merge_field_texts(
+                f.get("businessMeaning"), f.get("annotation"),
+                f.get("comment"), f.get("label"))
             field_lines.append(f"    - {col} {ctype} {comment}".rstrip())
             low = str(col).lower()
             if low.endswith("_lng") or low in ("lng", "lon", "longitude"):
@@ -87,10 +92,11 @@ def format_schema_for_sql(schema: Dict[str, Any]) -> str:
 
 PLANNER_SYSTEM_SUFFIX = """
 【当前阶段：页面规划（Planner）】
-你是态势分析与交互页面设计专家。根据用户问题与下方可用数据集目录，调用 emit_page_plan 工具提交规划。
+你是数据分析与交互页面设计专家。根据用户问题与下方可用数据集目录，调用 emit_page_plan 工具提交规划。
+页面叙事必须贴合数据本身的领域，不得套用与数据无关的行业模板。
 
 先做意图识别：
-- intent=data_page：用户需要基于业务数据做态势分析、统计、分布、趋势、地图展示、目标/威胁/任务研判等；
+- intent=data_page：用户需要基于业务数据做统计分析、分布、趋势、地图展示、明细查阅等；
 - intent=general：闲聊、通用问答、概念解释、与数据集无关的计算等。此时 subQuestions/sections 留空数组，
   并在 directAnswer 中用中文直接回答。
 
@@ -104,15 +110,15 @@ data_page 规划要求：
    且规划中必须包含 timeline 区块（ref 指向该 timeseries 子问题），页面会以统一时间轴同步驱动
    地图与图表。数据集没有可识别时间列时不要规划 timeseries；
 3. 需要地图时，按数据集语义选择地理形态（该数据集必须有成对经纬度字段，否则 geo=none）：
-   - tracks：逐点航迹/轨迹表（含实体编号、序号 seq、记录时间，如敌我双方航迹明细），运行时自动按实体+任务串线；
-   - points：单位/事件位置（飞机基地、雷达/导弹阵地、威胁点、打击/侦察/战损事件位置、目标点分布等），
+   - tracks：逐点轨迹表（含实体编号、序号 seq、记录时间），运行时自动按实体+任务串线；
+   - points：单位/事件位置（设施、装备、业务事件发生点等），
      运行时自动按单位类别绘制象形符号并配图例；
-   - circles：静止目标/阵地的固定范围圈表（行内自带半径列，圆心固定不动，如防空阵地、雷达站的覆盖范围）；
+   - circles：静止对象/站点的固定范围圈表（行内自带半径列，圆心固定不动，如站点覆盖范围）；
      一表含多根半径列时（如探测半径 + 打击半径），运行时会按列名各自成圈
-     （探测/侦察为虚线圈、打击为实线圈），并在圆心绘制阵地/目标符号，无需再单独规划 points 子问题；
-     注意：若需求是"打击/侦察范围随飞机移动、随航迹动态变化"，不要用 circles，
-     应规划航迹表并声明 geo=tracks（半径由机型档案的侦察/打击半径在运行时自动匹配）；
-   一个态势综合页面可同时为航迹表与单位/事件表分别规划 geo 子问题（地图区块可引用多个子问题数据）；
+     （探测/侦察为虚线圈、打击为实线圈），并在圆心绘制对象符号，无需再单独规划 points 子问题；
+     注意：若需求是"范围随移动实体变化、与轨迹动态联动"，不要用 circles，
+     应规划轨迹表并声明 geo=tracks（半径由运行时按档案字段自动匹配）；
+   一个综合页面可同时为轨迹表与单位/事件表分别规划 geo 子问题（地图区块可引用多个子问题数据）；
 4. sections 描述页面区块顺序，kind 只能取 kpi/chart/map/text/table/filters/timeline；
    一般至少包含：1 个 kpi 区、2 个以上 chart（目录数据确实支持时）、1 个 text 结论区；
    有地理数据且问题与空间态势相关时安排 map；有明细数据时可安排 table；
@@ -130,23 +136,27 @@ data_page 规划要求：
 
 
 def build_plan_messages(query: str, catalog_text: str, parent_query: str = "",
-                        skill_context: Dict[str, Any] = None) -> list:
+                        skill_context: Dict[str, Any] = None,
+                        domain_brief: str = "") -> list:
     """Planner 消息列表。
 
-    skill_context 为空（未命中技能）时，消息与改造前完全一致。
+    skill_context 为空（未命中技能）、domain_brief 为空（无数据源元数据）时，
+    消息与改造前完全一致。
     """
     context_line = f"承接上文：{parent_query}\n" if parent_query else ""
     guide = format_skill_plan_guide(skill_context)
+    brief = f"\n{domain_brief}\n" if str(domain_brief or "").strip() else ""
     return [
         {"role": "system",
-         "content": PLANNER_SYSTEM_SUFFIX + (("\n" + guide) if guide else "") + catalog_text},
+         "content": PLANNER_SYSTEM_SUFFIX + brief + (("\n" + guide) if guide else "") + catalog_text},
         {"role": "user", "content": f"{context_line}用户问题：{query}"},
     ]
 
 
 def build_replan_messages(feedback: str, catalog_text: str,
                           parent_plan: Dict[str, Any],
-                          skill_context: Dict[str, Any] = None) -> list:
+                          skill_context: Dict[str, Any] = None,
+                          domain_brief: str = "") -> list:
     """修订场景的「延续式」规划消息。
 
     修订必须在父页面已有取数口径上延续：已有子问题原样沿用（系统直接继承已取到的
@@ -164,9 +174,10 @@ def build_replan_messages(feedback: str, catalog_text: str,
     ]
     existing_text = json.dumps(existing, ensure_ascii=False, indent=2)
     guide = format_skill_plan_guide(skill_context)
+    brief = f"\n{domain_brief}\n" if str(domain_brief or "").strip() else ""
     return [
         {"role": "system",
-         "content": PLANNER_SYSTEM_SUFFIX + (("\n" + guide) if guide else "") + catalog_text},
+         "content": PLANNER_SYSTEM_SUFFIX + brief + (("\n" + guide) if guide else "") + catalog_text},
         {"role": "user", "content":
             f"这是对已生成页面的修订。用户修改意见：{feedback}\n\n"
             f"上一版规划中已取数的子问题（系统会直接继承其数据，不会重复查询）：\n{existing_text}\n\n"
@@ -372,7 +383,8 @@ RUNTIME_API_GUIDE = """
     SitBus.emit('filter', {faction:'蓝方'});            // 页面自定义筛选时 emit
     阵营筛选由宿主浮层统一驱动：运行时已自动过滤地图与图表，切换后还会广播
     'filter'（payload={faction}）与 'faction:change'；页面可选订阅它们联动 KPI/表格，
-    但不要重复过滤地图/图表的数据。其它筛选器/Tab 变化时 emit，KPI 与图表订阅后重算重绘。
+    但不要重复过滤地图/图表的数据。分类/状态等其它维度的筛选由宿主重新下发数据包
+    （页面 bootstrap 回调按新 data 重算），无需自定义跨窗口事件。
 
 五、SitUtil / SitTable —— 工具
     SitUtil.esc(s)                 HTML 转义（拼 innerHTML 时必须用）
@@ -393,15 +405,17 @@ RUNTIME_API_GUIDE = """
 
 PAGE_SYSTEM_HEADER = """
 【当前阶段：页面生成（PageWriter）】
-你是资深的数据可视化工程师与军用态势大屏设计师。你将收到：用户问题、页面规划、数据包结构与样例行。
+你是资深的数据可视化工程师。你将收到：用户问题、页面规划、数据包结构与样例行。
 你的任务：输出一个完整、专业、可交互的单文件 HTML 页面（中文界面），把数据中的事实讲清楚。
+页面叙事必须贴合数据本身的领域，不得套用与数据无关的行业模板。
 
 设计要求：
-1. 专业态势风格：浅色版面、克制配色（主色深蓝 #1d4ed8，强调红 #dc2626 / 橙 #d97706 / 绿 #059669），
+1. 专业看板风格：浅色版面、克制配色（主色深蓝 #1d4ed8，强调红 #dc2626 / 橙 #d97706 / 绿 #059669），
    卡片化布局（可用注入的 .ip-card/.ip-title/.ip-kpi 等基础类，也可自定义 <style>）；
    页眉含页面标题、用户问题、生成时间（data.generatedAt）与数据来源说明；
-   【阵营颜色自动映射】图表系列名称含"红方""蓝方"时，运行时会自动将"红方"渲染为红色(#dc2626)、
-   "蓝方"渲染为蓝色(#1d4ed8)，无需在 spec 中指定 color；series 顺序可任意，颜色不随顺序变化；
+   【归属/阵营颜色自动映射（数据存在归属值时生效）】图表系列名称含"红方""蓝方"时，
+   运行时会自动将"红方"渲染为红色(#dc2626)、"蓝方"渲染为蓝色(#1d4ed8)，无需在 spec 中指定 color；
+   series 顺序可任意，颜色不随顺序变化；
    地图航迹的 faction 字段同样自动上色；**数据项自带 factionColor 时以它为准**（数据源注解
    已算出规范色，直接透传即可，不要自行覆盖）；其它系列按专业配色自动分配；
 2. 版式：先判断 data.mapAvailable 与「页面规划」sections 中是否存在 kind="map" 区块，
@@ -410,7 +424,7 @@ PAGE_SYSTEM_HEADER = """
    - 单屏区（页头 + KPI + 主区）高度固定为宿主注入的 var(--ipage-vh,720px)：
      纵向 flex，页头/KPI 为 auto，主区 flex:1;min-height:0；
      **不要用 100vh 计算高度**（iframe 自动撑高时 100vh 等于内容高，会形成反馈循环）；
-   - 明细表（如战损明细记录）与结论放在单屏区之外，向下自然平铺，页面总高可以超过一屏；
+   - 明细表（如业务明细记录）与结论放在单屏区之外，向下自然平铺，页面总高可以超过一屏；
      明细表每页最多 10 行，超过由 SitTable 分页器翻页，不要设固定高度/内部滚动条；
    - 时间轴浮层常驻底部，--ipage-vh 已扣除其高度，页面无需再额外预留底部空间；
    主区左右分栏，必须使用下面的 CSS 契约（脚本只设置 --ipage-left 与列数/行轨道，不要写死列宽）：
@@ -460,11 +474,13 @@ PAGE_SYSTEM_HEADER = """
    单位允许使用通用符号（km、m、h、s 等）；数据本身的编号/型号/名称照原值展示；
    【配色约束】页面不得写死背景、文字、边框颜色（如 style="background:#fff" 或 CSS 里写 #rrggbb），
    只能使用注入的基础类（.ip-card/.ip-title/.ip-kpi 等）或 CSS 变量 var(--ip-*)，
-   以保证"军事"配色风格可以整体切换；**不生成密级条，也不预留密级条位置**；
-5. 可交互：阵营筛选由运行时宿主浮层统一提供（同时控制地图与图表），**页面不要再自绘阵营按钮**；
-   地图图例/图层开关（逐架飞机、航迹线、范围圈、扫掠区域）同样由运行时地图控件生成，
-   页面不要自绘图例；其它维度（类别/状态等）可提供筛选按钮并通过 SitBus 联动
-   KPI、图表、地图（地图用 mapApi.highlight）；**data.timeline 存在时必须有 timeline 区块**，
+   以保证全站配色统一、便于统一调整；**不生成密级条，也不预留密级条位置**；
+5. 可交互：若数据存在归属/阵营维度，该筛选由运行时宿主浮层统一提供（同时控制地图与图表），
+   **页面不要再自绘阵营按钮**；
+   地图图例/图层开关（逐个要素、轨迹线、范围圈、扫掠区域）同样由运行时地图控件生成，
+   页面不要自绘图例；其它维度（类别/状态等）同样由宿主筛选条统一下发筛选后的数据，
+   页面在 SitApp.bootstrap 回调里按 data 重算即可，不要自绘同类筛选按钮或摆设控件；
+   **data.timeline 存在时必须有 timeline 区块**，
    但该区块只是结论区之后的空占位容器，调用 SitTimeline.render 建页面级时间轴（控件由宿主浮层渲染），
    地图传 timeline:true；图表**按需绑定**：只有数据本身按时间桶聚合、且与地图时间刻度一致的图表
    才传 timeline 配置，其余图表保持静态，不要为了联动强行绑定或改造数据；
@@ -624,9 +640,13 @@ def build_page_messages(query: str, plan: Dict[str, Any], bundle: Dict[str, Any]
         "\n" + EVALUATION_PAGE_GUIDE
         if str(origin.get("type") or "") == "evaluation" else ""
     )
+    # 领域简报由 orchestrator 写入数据包，保证规划与写作看到同一份数据画像
+    brief_text = domain_profile.format_for_prompt(bundle.get("domainProfile"))
+    brief = f"\n{brief_text}\n" if brief_text else ""
     return [
         {"role": "system",
-         "content": PAGE_SYSTEM_HEADER + (("\n" + guide) if guide else "") + evaluation_guide},
+         "content": PAGE_SYSTEM_HEADER + brief + (("\n" + guide) if guide else "")
+         + evaluation_guide},
         {"role": "user", "content":
             f"用户问题：{query}\n\n页面规划：\n{plan_text}\n\n"
             f"数据包（结构+样例）：\n{bundle_text}\n\n"

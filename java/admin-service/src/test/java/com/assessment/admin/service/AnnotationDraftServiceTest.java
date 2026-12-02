@@ -24,7 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AnnotationDraftServiceTest {
 
     private final AnnotationDraftService service =
-            new AnnotationDraftService(null, null, null, null, null, null, null, null);
+            new AnnotationDraftService(null, null, null, null, null, null, null, null, null);
 
     /** 采样上限为 30（application.yml 默认），达到即视为可能被截断。 */
     private static List<String> sampleOf(int size) {

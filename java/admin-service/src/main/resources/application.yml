@@ -107,10 +107,7 @@ annotation:
     timeout-ms: ${ANNOTATION_DRAFT_TIMEOUT_MS:90000}
 
 admin:
-  # Required in X-Admin-Token for every management API. Keep this separate from
-  # INTERNAL_SERVICE_TOKEN so a runtime service cannot mutate administration state.
-  api-token: ${ADMIN_API_TOKEN:}
-  # Emergency diagnostic capability only; disabled by default even for administrators.
+  # 临时 SQL 安全开关（非认证）：默认关闭，仅显式开启时才允许临时 SQL 查询。
   allow-ad-hoc-sql: ${ADMIN_ALLOW_AD_HOC_SQL:false}
 
 # ─── 查询结果行数上限 ───

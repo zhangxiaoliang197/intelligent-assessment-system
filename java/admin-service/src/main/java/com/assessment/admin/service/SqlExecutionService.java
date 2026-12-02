@@ -15,6 +15,7 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.sql.*;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /**
  * SQL 执行服务
@@ -34,6 +35,16 @@ public class SqlExecutionService {
 
     @Autowired
     private DriverJarResolver driverJarResolver;
+
+    /**
+     * 安全标识符：字母/数字/下划线/$/中文（与 Python 侧维度图同口径）。
+     * 中文列名在国产库与 mock 库中都存在，若不放开会导致整表回退直接失败。
+     */
+    private static final String SAFE_IDENT =
+            "[A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_$\\u4e00-\\u9fa5]*";
+    private static final Pattern SAFE_TABLE =
+            Pattern.compile(SAFE_IDENT + "(\\." + SAFE_IDENT + "){0,2}");
+    private static final Pattern SAFE_COLUMN = Pattern.compile(SAFE_IDENT);
 
     /**
      * 单次查询返回的最大行数（含截断保护），通过 ADMIN_MAX_RESULT_ROWS 环境变量覆盖。
@@ -151,7 +162,7 @@ public class SqlExecutionService {
         if (optDs.isEmpty()) return errorMap("数据集不存在");
         Dataset ds = optDs.get();
         String tableName = ds.getTableName() == null ? "" : ds.getTableName().trim();
-        if (!tableName.matches("[A-Za-z_][A-Za-z0-9_$]*(\\.[A-Za-z_][A-Za-z0-9_$]*){0,2}")) {
+        if (!SAFE_TABLE.matcher(tableName).matches()) {
             return errorMap("数据集未绑定安全的物理表");
         }
         if (!identifiersValid(ds.getAllowedColumns())) {
@@ -160,6 +171,12 @@ public class SqlExecutionService {
         if (!identifiersValid(ds.getSensitiveColumns())) {
             return errorMap("数据集敏感字段配置包含非法标识符");
         }
+        if (ds.getDatabaseId() == null || ds.getDatabaseId().isBlank()) {
+            return errorMap("数据集未关联数据库");
+        }
+        Optional<DatabaseConfig> optDb = dbConfigRepo.findById(ds.getDatabaseId());
+        if (optDb.isEmpty()) return errorMap("数据库配置不存在");
+        DatabaseConfig dbConfig = optDb.get();
         List<String> allowed = safeIdentifiers(ds.getAllowedColumns());
         if (allowed.isEmpty()) {
             return errorMap("数据集未配置允许读取的字段，已拒绝默认全字段查询");
@@ -172,10 +189,13 @@ public class SqlExecutionService {
         if (allowed.isEmpty()) {
             return errorMap("移除敏感字段后没有可读取字段");
         }
-        String projection = String.join(", ", allowed);
+        // 标识符按数据源方言引用：未引用的混合大小写/保留字/中文列名在非 MySQL 库上会直接报错
+        String quoteStyle = quoteStyle(dbConfig);
+        String projection = String.join(", ", allowed.stream()
+                .map(item -> quoteIdentifier(quoteStyle, item)).toList());
         // 全量展示语义下不再随机采样：ORDER BY RAND() 在大表上排序开销大且无稳定语义，
         // 改为普通 SELECT，行数由 maxResultRows 上限与 requestedLimit 共同控制。
-        String sql = "SELECT " + projection + " FROM " + tableName;
+        String sql = "SELECT " + projection + " FROM " + quoteQualified(quoteStyle, tableName);
         Map<String, Object> result = executeSql(datasetId, sql);
         int limit = Math.max(1, Math.min(requestedLimit, effectiveMaxRows()));
         Object rowsValue = result.get("rows");
@@ -194,7 +214,7 @@ public class SqlExecutionService {
         Map<String, String> result = new LinkedHashMap<>();
         for (String item : csv.split(",")) {
             String value = item.trim();
-            if (value.matches("[A-Za-z_][A-Za-z0-9_$]*")) {
+            if (SAFE_COLUMN.matcher(value).matches()) {
                 result.putIfAbsent(value.toLowerCase(Locale.ROOT), value);
             }
         }
@@ -205,9 +225,43 @@ public class SqlExecutionService {
         if (csv == null || csv.isBlank()) return true;
         for (String item : csv.split(",", -1)) {
             String value = item.trim();
-            if (!value.matches("[A-Za-z_][A-Za-z0-9_$]*")) return false;
+            if (!SAFE_COLUMN.matcher(value).matches()) return false;
         }
         return true;
+    }
+
+    /**
+     * 引用风格：MySQL/MariaDB 用反引号；SQL Server 用方括号；
+     * 其余（PostgreSQL/Oracle/达梦/H2/人大金仓等）用 SQL 标准双引号。
+     */
+    private String quoteStyle(DatabaseConfig dbConfig) {
+        Driver driver = findDriver(dbConfig.getType());
+        String key = (Objects.toString(dbConfig.getType(), "") + " "
+                + (driver == null ? "" : Objects.toString(driver.getUrlTemplate(), "")))
+                .toLowerCase(Locale.ROOT);
+        if (key.contains("mysql") || key.contains("mariadb")) return "`";
+        if (key.contains("sqlserver") || key.contains("mssql") || key.contains("sql server")) {
+            return "[]";
+        }
+        return "\"";
+    }
+
+    /** 引用单个标识符（调用方已通过 SAFE_COLUMN/SAFE_TABLE 校验）。 */
+    private String quoteIdentifier(String style, String identifier) {
+        if ("`".equals(style)) return "`" + identifier.replace("`", "``") + "`";
+        if ("[]".equals(style)) return "[" + identifier.replace("]", "]]") + "]";
+        return "\"" + identifier.replace("\"", "\"\"") + "\"";
+    }
+
+    /** 引用可带 schema 的限定名（schema.table / db.schema.table）。 */
+    private String quoteQualified(String style, String name) {
+        String[] parts = name.split("\\.");
+        StringBuilder buffer = new StringBuilder();
+        for (String part : parts) {
+            if (buffer.length() > 0) buffer.append('.');
+            buffer.append(quoteIdentifier(style, part));
+        }
+        return buffer.toString();
     }
 
     /**
@@ -304,35 +358,12 @@ public class SqlExecutionService {
             String url = buildJdbcUrl(driver, dbConfig);
             try (Connection conn = getConnection(
                     driver, url, dbConfig.getUsername(), dbConfig.getPassword())) {
-                DatabaseMetaData meta = conn.getMetaData();
-                LinkedHashSet<String> columns = new LinkedHashSet<>();
-                readColumnNames(meta, safeCatalog(conn), safeSchema(conn), tableName, columns);
-                if (columns.isEmpty()) {
-                    readColumnNames(meta, null, null, tableName, columns);
-                }
-                return new ArrayList<>(columns);
+                // 统一走表结构读取器：大小写/schema/视图/空结果集兜底，避免达梦小写表名取不到列
+                return TableStructureReader.readColumnNames(conn, tableName);
             }
         } catch (Exception e) {
             return List.of();
         }
-    }
-
-    private void readColumnNames(DatabaseMetaData meta, String catalog, String schema,
-                                 String tableName, Set<String> columns) throws SQLException {
-        try (ResultSet rs = meta.getColumns(catalog, schema, tableName, "%")) {
-            while (rs.next()) {
-                String name = rs.getString("COLUMN_NAME");
-                if (name != null && !name.isBlank()) columns.add(name);
-            }
-        }
-    }
-
-    private String safeCatalog(Connection conn) {
-        try { return conn.getCatalog(); } catch (SQLException ignored) { return null; }
-    }
-
-    private String safeSchema(Connection conn) {
-        try { return conn.getSchema(); } catch (SQLException ignored) { return null; }
     }
 
     // ====== 内部辅助 ======

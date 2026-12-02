@@ -15,10 +15,34 @@ import config
 from llm_client import call_llm_with_tools
 from agent import prompts
 from agent import dimension_graph
+from agent import domain_profile
 from agent import profiler
 from agent.field_resolver import find_time_field
 
 logger = logging.getLogger("ipage-service")
+
+# 技能需求 entityKind → profiler 画像实体大类（注解缺失时的二级来源）
+# 只做"能不能用"的保守映射：画像给的 facility 可当 base/ground_facility，反之不成立。
+_NEED_PROFILE_KINDS: Dict[str, frozenset] = {
+    "air": frozenset({"platform_air", "platform"}),
+    "ground_facility": frozenset({"facility", "platform_ground"}),
+    "base": frozenset({"facility"}),
+    "unit": frozenset({"unit"}),
+    "person": frozenset({"person"}),
+    "organization": frozenset({"organization"}),
+    "task": frozenset({"task"}),
+    "area": frozenset({"area"}),
+    "resource": frozenset({"resource"}),
+    # 第 7 批：对齐 2525 符号集的实体大类（画像侧仍用内部大类，仅做保守映射）
+    "sea_surface": frozenset({"platform_sea"}),
+    "sea_subsurface": frozenset({"platform_sea"}),
+    "land_unit": frozenset({"unit", "platform_ground"}),
+    "land_equipment": frozenset({"platform_ground", "facility"}),
+    "installation": frozenset({"facility"}),
+    "space": frozenset({"platform"}),
+    "sensor": frozenset({"sensor", "facility"}),
+    "event": frozenset({"event"}),
+}
 
 EMIT_PAGE_PLAN_TOOL = {
     "type": "function",
@@ -231,7 +255,14 @@ def resolve_skill_datasets(meta: Dict[str, Any], skill: Any) -> tuple:
     schemas = []
     if isinstance(meta, dict) and meta.get("success"):
         schemas = (meta.get("data", {}) or {}).get("schemas", []) or []
+        # 画像优先复用入口已构建的结果；未构建时只做零查询的静态画像（失败不阻断）
+        try:
+            profiler.ensure_profiles(meta)
+        except Exception as exc:
+            logger.warning("技能需求解析：能力画像构建失败，仅按注解匹配: %s", exc)
 
+    profiles = ((meta.get("_profiles") or {}).get("byId") or {}) \
+        if isinstance(meta, dict) else {}
     catalog = []
     for schema in schemas:
         if not isinstance(schema, dict):
@@ -240,10 +271,14 @@ def resolve_skill_datasets(meta: Dict[str, Any], skill: Any) -> tuple:
         if not ds_id:
             continue
         semantic = dimension_graph.parse_semantic(schema.get("semanticJson"))
+        profile = profiles.get(ds_id) if isinstance(profiles.get(ds_id), dict) else {}
         catalog.append({
             "datasetId": ds_id,
             "datasetName": str(schema.get("name") or schema.get("tableName") or ds_id),
             "entityKind": str(semantic.get("entityKind") or ""),
+            # 画像实体大类：注解缺失时作为需求匹配的二级来源
+            "profileKind": str(((profile.get("capabilities") or {}).get("entity") or {})
+                               .get("kind") or ""),
             "geoCapable": _dataset_geo_capable(schema),
             "roles": _dataset_roles(schema),
         })
@@ -257,11 +292,17 @@ def resolve_skill_datasets(meta: Dict[str, Any], skill: Any) -> tuple:
                 "resolved": False, "reason": "未限定实体语义，按目录选表",
             })
             continue
-        candidates = [
-            item for item in catalog
-            if item["entityKind"] == need.entity_kind
-            and (need.geo == "none" or item["geoCapable"])
-        ]
+        # 一级：注解精确命中；二级：注解缺失/为 other 时按画像实体大类兜底
+        match_source = "annotation"
+        candidates = [item for item in catalog if item["entityKind"] == need.entity_kind]
+        if not candidates and need.entity_kind in _NEED_PROFILE_KINDS:
+            allowed_kinds = _NEED_PROFILE_KINDS[need.entity_kind]
+            candidates = [item for item in catalog
+                          if item["entityKind"] in ("", "other")
+                          and item["profileKind"] in allowed_kinds]
+            match_source = "profile"
+        candidates = [item for item in candidates
+                      if need.geo == "none" or item["geoCapable"]]
         if not candidates:
             reason = (f"entityKind={need.entity_kind}"
                       + (f" 且需具备坐标（geo={need.geo}）" if need.geo != "none" else "")
@@ -287,7 +328,8 @@ def resolve_skill_datasets(meta: Dict[str, Any], skill: Any) -> tuple:
             "datasetId": chosen["datasetId"],
             "datasetName": chosen["datasetName"],
             "resolved": True,
-            "reason": "",
+            "reason": "按能力画像匹配" if match_source == "profile" else "",
+            "matchSource": match_source,
         })
     return needs, unresolved
 
@@ -465,12 +507,16 @@ class Planner:
                                 "无法生成交互页面。请先在基础管理系统中注册数据集后再试。",
             }
         catalog = prompts.format_meta_catalog(self.meta)
+        # 领域简报：让规划叙事跟随数据源领域（非军事库不再被要求硬凑阵营）
+        domain_brief = domain_profile.build_brief(self.meta, query)
         if isinstance(parent_plan, dict) and (parent_plan.get("subQuestions")):
             messages = prompts.build_replan_messages(query, catalog, parent_plan,
-                                                      self.skill_context)
+                                                      self.skill_context,
+                                                      domain_brief=domain_brief)
         else:
             messages = prompts.build_plan_messages(query, catalog, parent_query,
-                                                   self.skill_context)
+                                                   self.skill_context,
+                                                   domain_brief=domain_brief)
         last_error = ""
         for attempt in range(1, 4):
             try:

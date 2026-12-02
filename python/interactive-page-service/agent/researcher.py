@@ -9,6 +9,7 @@
 5. 确定性统计摘要，供 PageWriter 理解数据形态
 """
 import datetime as dt
+import json
 import logging
 import math
 import re
@@ -19,7 +20,9 @@ import cache_registry
 from llm_client import call_llm_json
 from agent import prompts
 from agent import field_resolver
+from agent import path_sniff
 from agent import profiler
+from agent import sql_dialect
 from agent.dimension_graph import DimensionGraph
 from agent.field_resolver import FieldResolver, build_resolver
 from store import admin_client
@@ -37,10 +40,73 @@ _find_coord_pairs = field_resolver.find_coord_pairs
 _find_field = field_resolver.find_field
 _find_time_field = field_resolver.find_time_field
 _radius_kind = field_resolver.radius_kind
-_UNIT_KIND_BY_TABLE = field_resolver.UNIT_KIND_BY_TABLE
 
-# 机型/飞机档案索引缓存（key=数据源标识）：跨子问题复用，避免重复拉取小档案表
-_aircraft_index_cache: Dict[str, Dict[str, Any]] = {}
+# ──────────────────────────────────────────────────────────────────
+# 筛选维度：随数据包下发的"可筛选列"（解 P18，前端不再猜列名）
+# ──────────────────────────────────────────────────────────────────
+
+def _filter_columns(resolver: Optional[FieldResolver]) -> Dict[str, List[str]]:
+    """识别本次结果集中可作为筛选条的列：归属/类别/状态。
+
+    取值顺序与其它语义判定一致：字段注解角色 → 能力画像 → 列名启发式；
+    只保留本次结果集中真实存在的列，避免前端出现"筛选后一片空白"。
+    """
+    if resolver is None:
+        return {}
+    columns = list(resolver.columns or [])
+    if not columns:
+        return {}
+    out: Dict[str, List[str]] = {}
+
+    faction = resolver.faction_column()
+    if faction and faction in columns:
+        out["faction"] = [faction]
+
+    category = resolver.column_by_role("dimension")
+    if not category:
+        profiled = resolver.profile_category_columns()
+        category = profiled[0] if profiled else None
+    if not category:
+        category = field_resolver.find_field(
+            columns, ("category", "type", "kind", "分类", "类别", "类型"))
+    if category and category in columns and category not in out.get("faction", []):
+        out["category"] = [category]
+
+    status = resolver.status_column(
+        fallback=field_resolver.find_field(columns, ("status", "状态", "health")))
+    if status and status in columns and status != category \
+            and status not in out.get("faction", []):
+        out["status"] = [status]
+    return out
+
+
+def _filter_value_labels(resolver: Optional[FieldResolver],
+                         filter_columns: Dict[str, List[str]],
+                         rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, str]]:
+    """原始值 → 规范值映射（只保留确有变化的项，供前端展示规范值）。"""
+    labels: Dict[str, Dict[str, str]] = {}
+    if resolver is None or not filter_columns or not rows:
+        return labels
+    for cols in filter_columns.values():
+        for column in cols:
+            mapping: Dict[str, str] = {}
+            seen: set = set()
+            for row in rows:
+                raw = row.get(column)
+                if raw is None:
+                    continue
+                key = str(raw).strip()
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                canonical = resolver.canonical_value(column, raw)
+                if canonical and canonical != key:
+                    mapping[key] = canonical
+                if len(seen) >= 20:
+                    break
+            if mapping:
+                labels[column] = mapping
+    return labels
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -55,23 +121,30 @@ def _is_sensitive(column: str, dataset_sensitive: set) -> bool:
     return any(token in normalized for token in config.IPAGE_SENSITIVE_COLUMNS)
 
 
-def _safe_scalar(value: Any) -> Any:
-    """清洗单元格值：标量保留，长文本截断，复合结构转 JSON 字符串后截断。"""
+def _safe_scalar(value: Any, keep_full: bool = False) -> Any:
+    """清洗单元格值：标量保留，长文本截断，复合结构转 JSON 字符串后截断。
+
+    keep_full=True 时不做截断（轨迹几何列必须保留完整 WKT/JSON，否则无法解析）。
+    """
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, (dt.datetime, dt.date)):
         return value.isoformat(sep=" ")
     text = str(value)
+    if keep_full:
+        return text
     return text[:_MAX_TEXT_LEN] + ("…" if len(text) > _MAX_TEXT_LEN else "")
 
 
 def _sanitize_rows(rows: List[Dict[str, Any]], columns: List[str],
-                   dataset_sensitive: set) -> List[Dict[str, Any]]:
-    """剔除敏感列并清洗单元格。"""
+                   dataset_sensitive: set,
+                   keep_full_columns: set = None) -> List[Dict[str, Any]]:
+    """剔除敏感列并清洗单元格；轨迹几何列不截断。"""
     keep = [c for c in columns if not _is_sensitive(c, dataset_sensitive)]
+    full = {str(c) for c in (keep_full_columns or set())}
     cleaned = []
     for row in rows:
-        cleaned.append({c: _safe_scalar(row.get(c)) for c in keep})
+        cleaned.append({c: _safe_scalar(row.get(c), c in full) for c in keep})
     return cleaned
 
 
@@ -179,72 +252,8 @@ def _find_dataset_id(meta: Dict[str, Any], table_name: str) -> str:
     return ""
 
 
-def load_aircraft_index(meta: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """拉取飞机档案 + 机型档案，构建 aircraftId → 阵营/机型类别/定值半径索引。
-
-    侦察/打击半径是机型固有定值（不随时间变化），航迹位置移动牵动覆盖范围，
-    因此航迹整形时通过本索引补全 faction/category/strikeRadiusKm/reconRadiusKm。
-    该函数仅作为「通用维度 enrich」不可用时的兜底路径，表名不通用。
-    """
-    cache_key = _meta_database_key(meta)
-    if cache_key in _aircraft_index_cache:
-        return _aircraft_index_cache[cache_key]
-
-    index: Dict[str, Dict[str, Any]] = {}
-    try:
-        ac_ds = _find_dataset_id(meta, "mock_aircraft")
-        type_ds = _find_dataset_id(meta, "mock_aircraft_type")
-        if not ac_ds:
-            _aircraft_index_cache[cache_key] = index
-            return index
-
-        ac_payload = admin_client.query_dataset_full(ac_ds, 500)
-        _, ac_rows = _extract_rows_columns(ac_payload) if ac_payload.get("success") else ([], [])
-        type_map: Dict[str, Dict[str, Any]] = {}
-        if type_ds:
-            tp = admin_client.query_dataset_full(type_ds, 200)
-            _, type_rows = _extract_rows_columns(tp) if tp.get("success") else ([], [])
-            for t in type_rows:
-                type_map[str(t.get("type_id") or "")] = t
-
-        for r in ac_rows:
-            acid = str(r.get("aircraft_id") or "")
-            if not acid:
-                continue
-            t = type_map.get(str(r.get("type_id") or ""), {})
-            index[acid] = {
-                "faction": str(r.get("faction") or t.get("faction") or ""),
-                "category": str(t.get("category") or ""),
-                "typeId": str(r.get("type_id") or ""),
-                "strikeRadiusKm": _to_float(t.get("strike_radius_km")),
-                "reconRadiusKm": _to_float(t.get("recon_radius_km")),
-                "callsign": str(r.get("callsign") or ""),
-            }
-    except Exception as exc:  # 档案 enrich 为增强能力，失败不阻断取数
-        logger.warning("机型档案索引构建失败，航迹使用兜底语义: %s", exc)
-
-    _aircraft_index_cache[cache_key] = index
-    return index
-
-
 # 通用维度 enrich 缓存：key=(数据源标识, 事实表名)
 _entity_enrich_cache: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = {}
-
-
-def clear_aircraft_index(database_id: Optional[str] = None,
-                         tables: Optional[List[str]] = None) -> int:
-    """清理机型/飞机档案索引。
-
-    该索引按数据源整体缓存（键只有数据源标识），无法按表精确清理，
-    因此按数据源整体失效；重建代价仅两张小档案表的查询。
-    """
-    removed = 0
-    for key in list(_aircraft_index_cache):
-        if database_id and key != database_id:
-            continue
-        _aircraft_index_cache.pop(key, None)
-        removed += 1
-    return removed
 
 
 def clear_entity_enrich(database_id: Optional[str] = None,
@@ -263,12 +272,16 @@ def clear_entity_enrich(database_id: Optional[str] = None,
     return removed
 
 
-cache_registry.register_cache("researcher.aircraft_index", clear_aircraft_index)
 cache_registry.register_cache("researcher.entity_enrich", clear_entity_enrich)
 
 # 语义字段识别用的元结构词（描述列用途，不是业务词）
 _ENRICH_CATEGORY_TOKENS = ("类别", "类型", "分类", "种类")
 _ENRICH_FACTION_TOKENS = ("阵营",)
+# 实体型外键关键词：档案 enrich 只沿实体外键发现，排除 mission/type 等非实体维表
+_ENTITY_FK_TOKENS = ("aircraft_id", "entity_id", "object_id", "unit_id", "equipment_id",
+                     "platform_id", "sensor_id", "target_id", "threat_id", "damage_id",
+                     "recon_id", "vehicle_id", "ship_id", "person_id", "device_id",
+                     "asset_id", "编号")
 
 
 def _is_number_text(text: str) -> bool:
@@ -284,7 +297,7 @@ def _semantic_index_entry(graph: DimensionGraph, own_table: str,
                           flat_row: Dict[str, Any]) -> Dict[str, Any]:
     """从合并后的关联行中按字段语义抽取标准索引项。
 
-    输出形状与 load_aircraft_index 单项对齐：
+    输出统一的档案索引项：
     {faction, category, typeId, strikeRadiusKm, reconRadiusKm, callsign}。
     二跳表字段在 flat_row 中以 "表名.列名" 存储，一跳表字段为裸列名。
     半径按字段语义分流：打击半径（strike_radius）与侦察半径（recon_radius/detect_radius）；
@@ -303,9 +316,11 @@ def _semantic_index_entry(graph: DimensionGraph, own_table: str,
         spec = graph.tables.get(src_table)
         meaning = ""
         role = ""
+        col_semantic: Dict[str, Any] = {}
         if spec and col in spec.columns:
             meaning = str(spec.columns[col].get("meaning") or "")
-            role = str((spec.columns[col].get("semantic") or {}).get("role") or "").strip()
+            col_semantic = spec.columns[col].get("semantic") or {}
+            role = str(col_semantic.get("role") or "").strip()
         low = str(col).lower()
         text = str(val).strip()
         if not text:
@@ -316,18 +331,24 @@ def _semantic_index_entry(graph: DimensionGraph, own_table: str,
         ):
             entry["category"] = text
         if not entry["faction"] and (
-            any(tok in meaning for tok in _ENRICH_FACTION_TOKENS)
+            role == "faction"
+            or any(tok in meaning for tok in _ENRICH_FACTION_TOKENS)
             or low in ("faction", "camp", "side")
         ):
             entry["faction"] = text
         if not entry["typeId"] and low == "type_id":
             entry["typeId"] = text
-        # 半径语义：列名线索 或 注解角色/业务含义（中文"打击半径"可命中）
+        # 半径语义：注解 radiusKind 优先；其次列名/业务含义（中文"打击半径"可命中）
         radius_like = ("radius" in low or role == "radius" or "半径" in meaning)
         if radius_like:
-            is_strike = ("strike" in low or "打击" in meaning or "攻击" in meaning)
-            is_recon = ("recon" in low or "detect" in low or "scout" in low or "search" in low
-                        or "侦察" in meaning or "探测" in meaning or "搜索" in meaning)
+            annotated_kind = str(col_semantic.get("radiusKind") or "").strip().lower()
+            if annotated_kind in ("strike", "recon"):
+                is_strike = annotated_kind == "strike"
+                is_recon = annotated_kind == "recon"
+            else:
+                is_strike = ("strike" in low or "打击" in meaning or "攻击" in meaning)
+                is_recon = ("recon" in low or "detect" in low or "scout" in low or "search" in low
+                            or "侦察" in meaning or "探测" in meaning or "搜索" in meaning)
             if is_strike and entry["strikeRadiusKm"] is None:
                 entry["strikeRadiusKm"] = _to_float(val)
             elif is_recon and entry["reconRadiusKm"] is None:
@@ -350,9 +371,11 @@ def load_entity_enrich_index(meta: Dict[str, Any], fact_table: str) -> Dict[str,
 
     沿事实表的外键边自动预加载 1-2 跳关联档案表（如 航迹→实体档案→类型档案），
     合并后按字段语义（businessMeaning/列名）抽取阵营/类别/定值半径/名称，
-    产出与 load_aircraft_index 相同形状的索引供地图符号与图例使用。
+    产出航迹整形所需的档案索引（faction/category/radii/callsign）。
 
-    无外键关系、无元数据或加载失败时返回 {}，由调用方回退专用索引。
+    只沿"实体型外键"发现档案（aircraft_id/device_id 等，或该列 role=id），
+    排除 mission_id/type_id 等非实体维表，避免索引混入任务噪声。
+    无外键关系、无元数据或加载失败时返回 {}（不再有硬编码表名兜底）。
     """
     cache_key = (_meta_database_key(meta), str(fact_table or ""))
     if cache_key in _entity_enrich_cache:
@@ -362,7 +385,20 @@ def load_entity_enrich_index(meta: Dict[str, Any], fact_table: str) -> Dict[str,
     try:
         graph = DimensionGraph.build(meta)
         if graph is not None and fact_table in graph.tables:
-            for fk_col, (ref_t, ref_c) in (graph.edges.get(fact_table) or {}).items():
+            edges = graph.edges.get(fact_table) or {}
+            # 仅沿"实体型"外键发现档案（role=id 或实体列名），排除任务/类型等噪声维表
+            fact_spec = graph.tables.get(fact_table)
+            entity_edges = {}
+            for fk_col, ref in edges.items():
+                role = ""
+                if fact_spec and fk_col in (fact_spec.columns or {}):
+                    role = str(((fact_spec.columns[fk_col].get("semantic") or {})
+                                .get("role") or "")).strip()
+                low_fk = str(fk_col).lower()
+                if role == "id" or any(tok in low_fk for tok in _ENTITY_FK_TOKENS):
+                    entity_edges[fk_col] = ref
+            # 若没有任何可识别实体外键，退回全部外键，保持通用发现能力
+            for fk_col, (ref_t, ref_c) in (entity_edges or edges).items():
                 spec1 = graph.tables.get(ref_t)
                 if spec1 is None:
                     continue
@@ -398,10 +434,158 @@ def load_entity_enrich_index(meta: Dict[str, Any], fact_table: str) -> Dict[str,
     return index
 
 
+# ── 轨迹几何解析：一行 = 一条轨迹（JSON 数组 / WKT / GeoJSON / 起终点）──
+# 键名一律小写比较：换库后 Longitude/LON/Gd_lng 等写法都要能识别
+_PATH_LNG_KEYS = ("lng", "lon", "longitude", "long", "x", "经度", "东经")
+_PATH_LAT_KEYS = ("lat", "latitude", "y", "纬度", "北纬")
+_JSON_WRAPPER_KEYS = ("coordinates", "points", "waypoints", "route", "track", "path",
+                      "data", "list", "items")
+
+
+def _first_present(item: Dict[str, Any], keys) -> Any:
+    """按键名大小写不敏感取值（显式 pointKeys 优先，其次常见别名）。"""
+    low = {str(key).lower(): value for key, value in item.items()}
+    for key in keys:
+        if not key:
+            continue
+        value = low.get(str(key).lower())
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _json_path_points(raw: Any, point_keys: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """解析「一行含 JSON 点数组」的轨迹：支持点对象/坐标数组/包装对象。"""
+    obj = raw
+    if isinstance(raw, str):
+        try:
+            obj = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+    if isinstance(obj, dict):
+        low = {str(key).lower(): value for key, value in obj.items()}
+        if isinstance(low.get("coordinates"), list):
+            return _geojson_coords(low.get("coordinates"))
+        # 包装键大小写不敏感（Waypoints/Route/Track 等写法都能识别）
+        for key in _JSON_WRAPPER_KEYS:
+            if isinstance(low.get(key), list):
+                obj = low.get(key)
+                break
+    if not isinstance(obj, list):
+        return []
+    keys = point_keys if isinstance(point_keys, dict) else {}
+    lng_keys = ([keys.get("lng")] if keys.get("lng") else []) + list(_PATH_LNG_KEYS)
+    lat_keys = ([keys.get("lat")] if keys.get("lat") else []) + list(_PATH_LAT_KEYS)
+    seq_keys = ([keys.get("seq")] if keys.get("seq") else []) + ["seq", "index", "no"]
+    time_keys = ([keys.get("time")] if keys.get("time") else []) + ["time", "timestamp", "ts"]
+    label_key = keys.get("label") or ""
+    out: List[Dict[str, Any]] = []
+    for item in obj:
+        if isinstance(item, dict):
+            lng = _first_present(item, lng_keys)
+            lat = _first_present(item, lat_keys)
+            seq = _first_present(item, seq_keys)
+            tm = _first_present(item, time_keys)
+            label = _first_present(item, (label_key,)) if label_key else None
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            lng, lat, seq, tm, label = item[0], item[1], None, None, None
+        else:
+            continue
+        lngf, latf = _to_float(lng), _to_float(lat)
+        if lngf is None or latf is None:
+            continue
+        out.append({"lng": lngf, "lat": latf, "seq": seq, "time": tm, "label": label})
+    return out
+
+
+def _geojson_coords(coords: Any) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if not isinstance(coords, list):
+        return out
+    for c in coords:
+        if isinstance(c, (list, tuple)) and len(c) >= 2:
+            lngf, latf = _to_float(c[0]), _to_float(c[1])
+            if lngf is not None and latf is not None:
+                out.append({"lng": lngf, "lat": latf, "seq": None, "time": None, "label": None})
+    return out
+
+
+def _wkt_path_points(raw: Any) -> List[Dict[str, Any]]:
+    """解析 WKT LINESTRING / LINESTRING Z 坐标串。"""
+    if not isinstance(raw, str):
+        return []
+    m = re.search(r"LINESTRING\s*(?:ZM|Z|M)?\s*\(([^)]*)\)", raw, re.I)
+    if not m:
+        return []
+    out: List[Dict[str, Any]] = []
+    for pair in m.group(1).split(","):
+        parts = pair.strip().split()
+        if len(parts) < 2:
+            continue
+        lngf, latf = _to_float(parts[0]), _to_float(parts[1])
+        if lngf is None or latf is None:
+            continue
+        out.append({"lng": lngf, "lat": latf, "seq": None, "time": None, "label": None})
+    return out
+
+
+def _geojson_path_points(raw: Any) -> List[Dict[str, Any]]:
+    """解析 GeoJSON LineString / MultiLineString / Feature / FeatureCollection。"""
+    obj = raw
+    if isinstance(raw, str):
+        try:
+            obj = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(obj, dict):
+        return []
+    if obj.get("type") == "Feature" and isinstance(obj.get("geometry"), dict):
+        return _geojson_path_points(obj["geometry"])
+    if obj.get("type") == "FeatureCollection":
+        for f in obj.get("features") or []:
+            pts = _geojson_path_points(f)
+            if len(pts) >= 2:
+                return pts
+        return []
+    if obj.get("type") == "GeometryCollection":
+        for g in obj.get("geometries") or []:
+            pts = _geojson_path_points(g)
+            if len(pts) >= 2:
+                return pts
+        return []
+    if obj.get("type") in ("LineString", "MultiLineString"):
+        coords = obj.get("coordinates")
+        if obj.get("type") == "MultiLineString" and isinstance(coords, list) and coords:
+            coords = coords[0]
+        return _geojson_coords(coords)
+    return []
+
+
+def _from_to_points(row: Dict[str, Any], pairs: List[Tuple[str, str, str]],
+                    spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """用多组坐标生成两点线段（from→to）。"""
+    try:
+        fi = int(spec.get("fromPairIndex", 0))
+        ti = int(spec.get("toPairIndex", 1))
+    except (TypeError, ValueError):
+        fi, ti = 0, 1
+    if fi >= len(pairs) or ti >= len(pairs):
+        return []
+    out: List[Dict[str, Any]] = []
+    for idx, pi in enumerate((fi, ti)):
+        _, lng_col, lat_col = pairs[pi]
+        lngf, latf = _to_float(row.get(lng_col)), _to_float(row.get(lat_col))
+        if lngf is None or latf is None:
+            return []
+        out.append({"lng": lngf, "lat": latf, "seq": idx, "time": None, "label": None})
+    return out
+
+
 def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                        geo_kind_hint: str, table_name: str = "",
                        aircraft_index: Optional[Dict[str, Dict[str, Any]]] = None,
-                       resolver: Optional[FieldResolver] = None) -> Dict[str, Any]:
+                       resolver: Optional[FieldResolver] = None,
+                       path_spec_hint: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """把明细行预整形为 SitMap 直接消费的地理特征。
 
     resolver 为字段解析器（注解优先、业务含义文本次之、列名启发式兜底）。
@@ -412,7 +596,17 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
     """
     table = str(table_name or "").lower()
     resolver = resolver or FieldResolver(None, columns, table_name)
+    # 显式轨迹几何声明（pathSpec）：即使没有 lng/lat 坐标对，也可能从 JSON/WKT/GeoJSON 展开轨迹
+    annotated_spec = resolver.path_spec()
+    path_spec = path_spec_hint or annotated_spec
+    path_source = "annotation" if annotated_spec else ("sniff" if path_spec_hint else "")
     table_unit_kind = resolver.unit_kind()
+
+    def done(payload: Dict[str, Any]) -> Dict[str, Any]:
+        """附带轨迹来源信息（调用方用于 warnings/sql_log，随后从数据包条目中剥离）。"""
+        payload["_pathSource"] = path_source
+        payload["_pathColumn"] = str((path_spec or {}).get("column") or "")
+        return payload
     aircraft_index = aircraft_index or {}
     # 呼号反向索引：明细 SQL 未投影实体编号时，分组键会退化成任务号/名称，
     # 此时按呼号仍能补全机型类别与侦察/打击半径，避免动态能力圈与扫掠带整体缺失。
@@ -434,16 +628,25 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
     empty = {"kind": "none", "tracks": [], "points": [], "circles": [], "units": []}
     # 坐标：注解优先 → 能力画像 → 列名启发式；画像命中时整体替换候选，
     # 避免误配到同表的其它坐标前缀（如 JD/WD 这类拼音缩写列）
+    annotated_pairs = resolver.coord_pairs()
     annotated_pair = resolver.annotated_coord_pair()
-    profile_pair = None if annotated_pair else resolver.profile_geo_pair()
-    if annotated_pair:
+    profile_pair = None if (annotated_pairs or annotated_pair) else resolver.profile_geo_pair()
+    if annotated_pairs:
+        pairs = annotated_pairs
+    elif annotated_pair:
         pairs = [("", annotated_pair[0], annotated_pair[1])]
     elif profile_pair:
         pairs = [("", profile_pair[0], profile_pair[1])]
     else:
         pairs = _find_coord_pairs(columns)
-    if not pairs:
-        return empty
+    # 没有注解 pathSpec、也没有坐标对时，才按真实取值嗅探轨迹几何列（宁可空白，不画错）
+    if not pairs and not path_spec:
+        sniffed = path_sniff.detect_path_spec(rows, columns)
+        if sniffed:
+            path_spec = sniffed
+            path_source = "sniff"
+    if not pairs and not path_spec:
+        return done(empty)
 
     seq_field = resolver.seq_column()
     time_field = resolver.event_time_column()
@@ -457,9 +660,10 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                for tok in ("name", "callsign", "aircraft", "目标", "名称", "呼号"))
     ]
     # 敌机编号优先于通用 aircraft_id，避免分组落到错误列；中文编号词最后兜底
+    # 业务词表只在命中时才用；否则用精确键识别（避免 valid_from/paid_at 含 "id" 被误选）
     id_field = (_find_field(columns, ("enemy_aircraft_id", "aircraft_id", "target_id",
-                                      "threat_id", "range_id", "id",
-                                      "编号", "标识", "编码"))
+                                      "threat_id", "range_id"))
+                or resolver.key_column()
                 or resolver.profile_entity_key())
     name_field = (_find_field(columns, ("enemy_aircraft_name", "aircraft_name", "callsign",
                                         "threat_name", "target_name", "base_name", "name",
@@ -497,12 +701,110 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
         return item
 
     def attach_status_key(item: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
-        """写入状态规范键（仅注解值映射命中运行时段时出现）。"""
+        """写入状态规范键与可选的注解样式（statusStyle），供前端优先使用。"""
         if status_field:
             key = resolver.status_key(status_field, row.get(status_field))
             if key:
                 item["statusKey"] = key
+                styles = resolver.value_styles().get("status")
+                if isinstance(styles, dict):
+                    style = styles.get(key)
+                    if isinstance(style, dict):
+                        item["statusStyle"] = style
         return item
+
+    def build_path_tracks(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """按数据集 pathSpec 把"一行一条轨迹"展开为标准 tracks（JSON/WKT/GeoJSON/起终点）。"""
+        mode = spec["mode"]
+        col = str(spec.get("column") or "")
+        keys = spec.get("pointKeys") if isinstance(spec.get("pointKeys"), dict) else {}
+        pairs = _find_coord_pairs(columns)
+        path_id_field = (_find_field(columns, ("track_id", "route_id", "path_id",
+                                               "segment_id", "trip_id", "id")) or id_field)
+        path_name_field = (_find_field(columns, ("track_name", "route_name",
+                                                 "path_name", "name", "名称")) or name_field)
+        point_budget = config.IPAGE_MAP_POINT_LIMIT
+        out: List[Dict[str, Any]] = []
+        total = 0
+        for idx, row in enumerate(rows):
+            if mode == "from_to":
+                pts = _from_to_points(row, pairs, spec)
+            else:
+                raw = row.get(col)
+                if mode == "json_array":
+                    pts = _json_path_points(raw, keys)
+                elif mode == "wkt":
+                    pts = _wkt_path_points(raw)
+                elif mode == "geojson":
+                    pts = _geojson_path_points(raw)
+                else:
+                    pts = []
+            if len(pts) < 2:
+                continue
+            if any(p.get("seq") is not None for p in pts):
+                pts.sort(key=lambda p: _ordered_key(p.get("seq")))
+            if len(pts) > _MAX_POINTS_PER_TRACK:
+                pts = [pts[i] for i in _thin_indices(len(pts), _MAX_POINTS_PER_TRACK)]
+            acid = str(row.get(path_id_field) or "") if path_id_field else ""
+            if not acid:
+                acid = f"path-{idx + 1}"
+            name = str(row.get(path_name_field) or "") if path_name_field else ""
+            if not name:
+                name = acid
+            props = {k: v for k, v in row.items() if k not in (col, "")}
+            track = {
+                "id": acid, "name": name, "category": "", "missionId": "",
+                "points": [{
+                    "lng": p["lng"], "lat": p["lat"],
+                    "seq": p.get("seq"),
+                    "time": str(p["time"]) if p.get("time") is not None else None,
+                    "alt": None, "speed": None, "heading": None,
+                    "props": {**props, **({"label": p["label"]} if p.get("label") else {})},
+                } for p in pts],
+            }
+            attach_symbol(track)
+            attach_faction(track, row, acid)
+            attach_status_key(track, row)
+            out.append(track)
+            total += len(pts)
+            if total >= point_budget:
+                break
+        return out
+
+    # 显式轨迹几何声明优先于逐点长表/散点
+    if path_spec:
+        path_tracks = build_path_tracks(path_spec)
+        if path_tracks:
+            return done({"kind": "tracks", "tracks": path_tracks, "points": [],
+                         "units": [], "circles": []})
+
+    # 多坐标组 + 规划为航迹：把首两组坐标连成起终点线段（无轨迹几何列时的通用兜底）
+    if geo_kind_hint == "tracks" and len(pairs) >= 2:
+        pair_a, pair_b = pairs[0], pairs[1]
+        ft_tracks = []
+        for idx, row in enumerate(rows):
+            lng1, lat1 = _to_float(row.get(pair_a[1])), _to_float(row.get(pair_a[2]))
+            lng2, lat2 = _to_float(row.get(pair_b[1])), _to_float(row.get(pair_b[2]))
+            if None in (lng1, lat1, lng2, lat2):
+                continue
+            acid = str(row.get(id_field) or "") if id_field else ""
+            if not acid:
+                acid = f"path-{idx + 1}"
+            name = str(row.get(name_field) or "") if name_field else ""
+            if not name:
+                name = acid
+            track = {"id": acid, "name": name, "category": "", "missionId": "",
+                     "points": [{"lng": lng1, "lat": lat1, "seq": 0, "time": None},
+                                {"lng": lng2, "lat": lat2, "seq": 1, "time": None}]}
+            attach_symbol(track)
+            attach_faction(track, row, acid)
+            attach_status_key(track, row)
+            ft_tracks.append(track)
+            if len(ft_tracks) >= config.IPAGE_MAP_POINT_LIMIT:
+                break
+        if ft_tracks:
+            return done({"kind": "tracks", "tracks": ft_tracks, "points": [],
+                         "units": [], "circles": []})
 
     hint = geo_kind_hint if geo_kind_hint in ("tracks", "points", "circles") else "points"
 
@@ -561,8 +863,8 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                 circle_units.append(unit)
         if circles:
             limit = config.IPAGE_MAP_POINT_LIMIT
-            return {"kind": "circles", "tracks": [], "points": [],
-                    "units": circle_units[:limit], "circles": circles[:limit]}
+            return done({"kind": "circles", "tracks": [], "points": [],
+                         "units": circle_units[:limit], "circles": circles[:limit]})
 
     # ── 航迹：按(实体,任务)分组 + seq/time 排序 + 每航迹抽稀 ──
     # 同一飞机多个任务必须按 mission 拆成独立航迹，否则跨任务点会交叉连线
@@ -652,8 +954,55 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                 if total_points >= point_budget:
                     break
             if tracks:
-                return {"kind": "tracks", "tracks": tracks, "points": lone_points,
-                        "units": lone_points, "circles": []}
+                return done({"kind": "tracks", "tracks": tracks, "points": lone_points,
+                             "units": lone_points, "circles": []})
+
+    # ── 多坐标组：每组各出一批点（组名 + 组色区分，单组时不进入）──
+    if len(pairs) > 1:
+        multi_units: List[Dict[str, Any]] = []
+        group_colors = list(field_resolver.FACTION_PALETTE)
+        seen_multi = set()
+        for row in rows:
+            for gi, (group_name, lng_field, lat_field) in enumerate(pairs):
+                lng, lat = _to_float(row.get(lng_field)), _to_float(row.get(lat_field))
+                if lng is None or lat is None:
+                    continue
+                if table_unit_kind == "base":
+                    dk = (round(lng, 4), round(lat, 4))
+                    if dk in seen_multi:
+                        continue
+                name = ""
+                for nf in name_fields[:2]:
+                    if row.get(nf):
+                        name = str(row.get(nf))
+                        break
+                props = {k: v for k, v in row.items() if k not in (lng_field, lat_field)}
+                type_val = str(row.get(type_field)) if type_field and row.get(type_field) is not None else ""
+                kind = table_unit_kind or type_val or "other"
+                acid = str(row.get(id_field) or "") if id_field else ""
+                unit = {
+                    "lng": lng, "lat": lat, "name": name[:40], "kind": kind,
+                    "unitKind": table_unit_kind or "other", "id": acid, "type": type_val,
+                    "status": str(row.get(status_field)) if status_field and row.get(status_field) is not None else "",
+                    "time": None, "props": props,
+                    "group": group_name or f"组{gi + 1}",
+                    "groupColor": group_colors[gi % len(group_colors)],
+                }
+                if not unit["type"]:
+                    unit["type"] = unit["group"]
+                attach_symbol(unit)
+                attach_faction(unit, row, acid)
+                attach_status_key(unit, row)
+                if table_unit_kind == "base":
+                    seen_multi.add((round(lng, 4), round(lat, 4)))
+                multi_units.append(unit)
+                if len(multi_units) >= config.IPAGE_MAP_POINT_LIMIT:
+                    break
+            if len(multi_units) >= config.IPAGE_MAP_POINT_LIMIT:
+                break
+        if multi_units:
+            return done({"kind": "points", "tracks": [], "points": multi_units,
+                         "units": multi_units, "circles": []})
 
     # ── 单位点标注（tracks 条件不满足时也回落到此）──
     pair = _pick_coord_pair(pairs, ("event", "home", ""))
@@ -709,7 +1058,8 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
         points.append(unit)
     indices = _thin_indices(len(points), config.IPAGE_MAP_POINT_LIMIT)
     units = [points[i] for i in indices]
-    return {"kind": "points", "tracks": [], "points": units, "units": units, "circles": []}
+    return done({"kind": "points", "tracks": [], "points": units,
+                 "units": units, "circles": []})
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -817,29 +1167,13 @@ def build_summary(columns: List[str], rows: List[Dict[str, Any]]) -> str:
 # 单个子问题取数
 # ──────────────────────────────────────────────────────────────────
 
-def _append_limit(sql: str, limit: int, dialect: str = "mysql") -> str:
-    """detail 查询安全追加行数限制（按数据库方言，SQL 中未显式指定时）。"""
-    if re_search_limit(sql, dialect):
-        return sql
-    statement = sql.rstrip(";").rstrip()
-    rows = limit + 1
-    if dialect == "oracle":
-        # 外层 ROWNUM 在内层排序完成后生效，兼容 11g/12c
-        return f"SELECT * FROM ({statement}) WHERE ROWNUM <= {rows}"
-    if dialect == "sqlserver":
-        if re.search(r"\border\s+by\b", statement, re.IGNORECASE):
-            return f"{statement} OFFSET 0 ROWS FETCH NEXT {rows} ROWS ONLY"
-        return f"SELECT TOP ({rows}) * FROM ({statement}) AS _limited"
-    return f"{statement} LIMIT {rows}"
+def _limit_sql(sql: str, limit: int, dialect: str = "") -> Tuple[str, bool]:
+    """追加行数限制（+1 用于探测截断），返回 (sql, 是否生效)。
 
-
-def re_search_limit(sql: str, dialect: str = "mysql") -> bool:
-    """判断 SQL 是否已有行数限制，避免重复追加。"""
-    if dialect == "oracle":
-        return bool(re.search(r"\bROWNUM\b|\bFETCH\s+(FIRST|NEXT)\b", sql, re.IGNORECASE))
-    if dialect == "sqlserver":
-        return bool(re.search(r"\bTOP\s*\(?\s*\d+|\bFETCH\s+NEXT\b", sql, re.IGNORECASE))
-    return bool(re.search(r"\blimit\s+\d+", sql, re.IGNORECASE))
+    方言能力由 sql_dialect 统一决定；未知方言不追加并返回 False，
+    调用方写入 sql_log 告警，避免"静默按 MySQL 生成"。
+    """
+    return sql_dialect.get(dialect).wrap_limit(sql, int(limit) + 1)
 
 
 def _dataset_name_map(meta: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -897,22 +1231,23 @@ def _mask_sql_literals(sql: str) -> str:
     return "".join(out)
 
 
-def _inject_scope_where(sql: str, scope: Dict[str, set]) -> str:
+def _inject_scope_where(sql: str, scope: Dict[str, set], dialect: str = "") -> str:
     """向单表 SELECT 确定性注入实体白名单 WHERE 条件。
 
     聚合 SQL 的结果列通常不含外键列，行级过滤无从生效，因此在 SQL 执行前
-    直接注入 WHERE。列名来自维度图（标识符正则白名单）并用反引号包裹，
+    直接注入 WHERE。列名来自维度图（标识符正则白名单），按数据源方言引用，
     值全部参数化为转义字面量；重复注入（LLM 已写同名列条件）仅冗余不改变语义。
     """
     if not sql or not scope:
         return sql
+    spec = sql_dialect.get(dialect)
     conds: List[str] = []
     for col, ids in scope.items():
         values = sorted(ids)
         if not values or len(values) > _SCOPE_SQL_IN_LIMIT:
             continue
         literals = ", ".join("'" + str(v).replace("'", "''") + "'" for v in values)
-        conds.append(f"`{col.replace('`', '``')}` IN ({literals})")
+        conds.append(f"{spec.quote(col)} IN ({literals})")
     if not conds:
         return sql
     extra = " AND ".join(conds)
@@ -921,7 +1256,7 @@ def _inject_scope_where(sql: str, scope: Dict[str, set]) -> str:
     if m:
         return sql[:m.end()] + " " + extra + " AND " + sql[m.end():]
     # 无 WHERE：插在第一个分组/排序/限流子句之前；都没有则追加到末尾
-    anchor = re.search(r"\b(GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT)\b",
+    anchor = re.search(r"\b(GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|FETCH\s+(?:FIRST|NEXT))\b",
                        masked, re.IGNORECASE)
     if anchor:
         return sql[:anchor.start()] + f" WHERE {extra} " + sql[anchor.start():]
@@ -1003,69 +1338,14 @@ def page_frame_step(span_seconds: float, target_frames: int) -> int:
     return _PAGE_FRAME_STEPS[-1]
 
 
-def _quote_ident(dialect: str, name: str) -> str:
-    """按方言引用标识符（列名可能是中文，必须加引号）。"""
-    n = str(name or "").replace('"', '""').replace("`", "``")
-    if dialect in ("postgresql", "h2", "dm", "oracle", "sqlserver"):
-        return f'"{n}"'
-    return f"`{n}`"
-
-
 def bucket_expr(dialect: str, column: str, step_seconds: int) -> str:
-    """生成时间桶表达式（字符串形式的桶起点，统一 YYYY-MM-DD HH:MM:SS）。
+    """生成时间桶表达式（字符串桶起点，统一 YYYY-MM-DD HH:MM:SS）。
 
-    mysql=DATE_FORMAT；postgresql=to_char；h2=FORMATDATETIME；
-    达梦/Oracle 用 TO_CHAR + TRUNC（分钟档位按分钟截断，不精确对齐 5/15 分钟）。
-    5/15 分钟档位通过"减去分钟余数"对齐到整 5/15 分钟。
+    具体语法由 ``sql_dialect`` 的方言规格决定；未知方言返回空串，
+    调用方据此把时序子问题降级为普通聚合。
     """
-    col = _quote_ident(dialect, column)
-    step = int(step_seconds)
-    if dialect == "sqlserver":
-        # 统一输出字符串桶起点，格式与其它方言一致
-        if step >= 86400:
-            return f"CONVERT(varchar(10), {col}, 120) + ' 00:00:00'"
-        if step >= 3600:
-            return f"CONVERT(varchar(13), {col}, 120) + ':00:00'"
-        return f"CONVERT(varchar(16), {col}, 120) + ':00'"
-    if dialect in ("dm", "oracle"):
-        if step >= 86400:
-            return f"TO_CHAR(TRUNC({col}), 'YYYY-MM-DD 00:00:00')"
-        if step >= 3600:
-            return f"TO_CHAR(TRUNC({col}, 'HH24'), 'YYYY-MM-DD HH24:00:00')"
-        return f"TO_CHAR(TRUNC({col}, 'MI'), 'YYYY-MM-DD HH24:MI:00')"
-    if dialect == "postgresql":
-        if step < 3600:
-            base = f"date_trunc('hour', {col}) + (floor(extract(minute from {col})/{step // 60}) * interval '{step // 60} minute')"
-            return f"to_char({base}, 'YYYY-MM-DD HH24:MI:00')"
-        if step == 3600:
-            return f"to_char({col}, 'YYYY-MM-DD HH24:00:00')"
-        if step >= 86400:
-            return f"to_char({col}, 'YYYY-MM-DD 00:00:00')"
-        h = step // 3600
-        base = f"date_trunc('day', {col}) + (floor(extract(hour from {col})/{h}) * interval '{h} hour')"
-        return f"to_char({base}, 'YYYY-MM-DD HH24:MI:00')"
-    if dialect == "h2":
-        if step < 3600:
-            base = f"DATEADD(MINUTE, -(EXTRACT(MINUTE FROM {col}) % {step // 60}), {col})"
-            return f"FORMATDATETIME({base}, 'yyyy-MM-dd HH:mm:00')"
-        if step == 3600:
-            return f"FORMATDATETIME({col}, 'yyyy-MM-dd HH:00:00')"
-        if step >= 86400:
-            return f"FORMATDATETIME({col}, 'yyyy-MM-dd 00:00:00')"
-        h = step // 3600
-        base = f"DATEADD(HOUR, -(EXTRACT(HOUR FROM {col}) % {h}), {col})"
-        return f"FORMATDATETIME({base}, 'yyyy-MM-dd HH:mm:00')"
-    # mysql（默认）
-    if step < 3600:
-        expr = f"DATE_ADD({col}, INTERVAL -(MINUTE({col}) % {step // 60}) MINUTE)"
-        return f"DATE_FORMAT({expr}, '%Y-%m-%d %H:%i:00')"
-    if step == 3600:
-        return f"DATE_FORMAT({col}, '%Y-%m-%d %H:00:00')"
-    if step >= 86400:
-        return f"DATE_FORMAT({col}, '%Y-%m-%d 00:00:00')"
-    h = step // 3600
-    expr = f"DATE_ADD({col}, INTERVAL -(HOUR({col}) % {h}) HOUR)"
-    return f"DATE_FORMAT({expr}, '%Y-%m-%d %H:%i:00')"
+    spec = sql_dialect.get(dialect)
+    return spec.bucket_expr(spec.quote(column), int(step_seconds)) or ""
 
 
 def _sql_literal(value: Any) -> str:
@@ -1081,25 +1361,31 @@ def build_timeseries_sql(dialect: str, table_name: str, columns: List[str],
     """确定性生成"桶 × 分组"聚合 SQL（不依赖 LLM，避免方言/别名差异）。
 
     输出列固定为：bucketKey（桶起点字符串）、分组列、value（聚合值）。
+    返回空串表示该方言无法生成时间桶表达式（未知方言），调用方应降级为 aggregate。
     """
+    spec = sql_dialect.get(dialect)
+    bucket = spec.bucket_expr(spec.quote(time_column), int(step_seconds))
+    if not bucket:
+        return ""
     group_columns = [c for c in group_columns if c in columns]
     agg = str((metric or {}).get("agg") or "count").lower()
     agg_col = str((metric or {}).get("column") or "")
     if agg in ("sum", "avg", "max", "min") and agg_col in columns:
-        value_expr = f"{agg.upper()}({_quote_ident(dialect, agg_col)})"
+        value_expr = f"{agg.upper()}({spec.quote(agg_col)})"
     else:
         value_expr = "COUNT(*)"
 
-    select_parts = [f"{bucket_expr(dialect, time_column, step_seconds)} AS bucketKey"]
+    # 别名同样引用：保证各库返回的键名严格是 bucketKey/value（Oracle 未引用会大写）
+    select_parts = [f"{bucket} AS {spec.quote('bucketKey')}"]
     for c in group_columns:
-        select_parts.append(_quote_ident(dialect, c))
-    select_parts.append(f"{value_expr} AS value")
+        select_parts.append(spec.quote(c))
+    select_parts.append(f"{value_expr} AS {spec.quote('value')}")
 
     where_parts: List[str] = []
     for col, val in (filters or {}).items():
         if col not in columns:
             continue
-        col_sql = _quote_ident(dialect, col)
+        col_sql = spec.quote(col)
         if isinstance(val, dict):
             if val.get("gte") is not None:
                 where_parts.append(f"{col_sql} >= {_sql_literal(val.get('gte'))}")
@@ -1112,12 +1398,13 @@ def build_timeseries_sql(dialect: str, table_name: str, columns: List[str],
         elif val is not None:
             where_parts.append(f"{col_sql} = {_sql_literal(val)}")
 
-    # GROUP BY 用序号，规避 PostgreSQL 不允许按列别名分组的问题
-    group_positions = ", ".join(str(i + 1) for i in range(1 + len(group_columns)))
-    sql = f"SELECT {', '.join(select_parts)} FROM {table_name}"
+    # GROUP BY 用显式表达式（不用序号）：SQL Server 不接受 "GROUP BY 1"，
+    # 而显式表达式在 MySQL/PostgreSQL/Oracle/达梦/H2 上同样合法。
+    group_exprs = [bucket] + [spec.quote(c) for c in group_columns]
+    sql = f"SELECT {', '.join(select_parts)} FROM {spec.quote(table_name)}"
     if where_parts:
         sql += " WHERE " + " AND ".join(where_parts)
-    sql += f" GROUP BY {group_positions} ORDER BY 1"
+    sql += f" GROUP BY {', '.join(group_exprs)} ORDER BY 1"
     return sql
 
 
@@ -1279,13 +1566,15 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
 
     structure = admin_client.fetch_dataset_structure(dataset_id)
     fields = structure.get("fields") or []
+    # SQL 方言在 timeseries / detail / aggregate 各分支都要用，必须在分支前初始化；
+    # 否则 detail 分支引用未赋值的局部变量会抛 UnboundLocalError，导致地图子问题全部失败。
+    dialect = profiler.dialect_for(meta, dataset_id)
     payload: Dict[str, Any] = {}
     ts_meta: Dict[str, Any] = {}
 
     if mode == "timeseries" and fields:
         # 时间桶聚合：确定性 SQL（不依赖 LLM），时间列由注解/列名解析
         all_columns = [str((f or {}).get("column") or "") for f in fields]
-        dialect = profiler.dialect_for(meta, dataset_id)
         resolver = build_resolver(meta, table_name, all_columns)
         time_col = str(sq.get("timeField") or "").strip()
         if time_col not in all_columns:
@@ -1298,10 +1587,11 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
                            "hour": 3600, "day": 86400}.get(
                                str(sq.get("bucket") or "").strip().lower(), None)
             span_seconds = 0.0
+            spec = sql_dialect.get(dialect)
             if bucket_hint is None:
                 # auto：先用一次 MIN/MAX 轻量探测时间跨度，再收敛桶宽（避免行数爆炸）
-                probe_sql = (f"SELECT MIN({_quote_ident(dialect, time_col)}) AS mn, "
-                             f"MAX({_quote_ident(dialect, time_col)}) AS mx FROM {table_name}")
+                probe_sql = (f"SELECT MIN({spec.quote(time_col)}) AS mn, "
+                             f"MAX({spec.quote(time_col)}) AS mx FROM {spec.quote(table_name)}")
                 probe = admin_client.execute_dataset_sql(dataset_id, probe_sql)
                 if probe.get("success"):
                     _, probe_rows = _extract_rows_columns(probe)
@@ -1317,14 +1607,21 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
             sql = build_timeseries_sql(dialect, table_name, all_columns, time_col, step,
                                        group_cols, sq.get("metric") or {},
                                        sq.get("filters") or {})
-            if scope:
-                sql = _inject_scope_where(sql, scope)
-                sql_log["scopeInjected"] = True
-            sql = _append_limit(sql, config.IPAGE_TIMESERIES_ROW_LIMIT, dialect)
-            sql_log["sql"] = sql
-            payload = admin_client.execute_dataset_sql(dataset_id, sql)
-            sql_log["viaSql"] = bool(payload.get("success"))
-            if payload.get("success"):
+            if not sql:
+                # 未知方言没有可用的时间桶函数：不猜语法，显式降级
+                warnings.append("数据源类型未识别或不支持时间桶表达式，时序数据集降级为普通聚合")
+                mode = "aggregate"
+            else:
+                if scope:
+                    sql = _inject_scope_where(sql, scope, dialect)
+                    sql_log["scopeInjected"] = True
+                sql, limited = _limit_sql(sql, config.IPAGE_TIMESERIES_ROW_LIMIT, dialect)
+                if not limited:
+                    sql_log["limitApplied"] = False
+                sql_log["sql"] = sql
+                payload = admin_client.execute_dataset_sql(dataset_id, sql)
+                sql_log["viaSql"] = bool(payload.get("success"))
+            if sql and payload.get("success"):
                 ts_columns, ts_rows = _extract_rows_columns(payload)
                 low_cols = [str(c).lower() for c in ts_columns]
                 if "bucketkey" not in low_cols or "value" not in low_cols or not ts_rows:
@@ -1333,7 +1630,7 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
                 else:
                     ts_meta = {"bucketSeconds": step, "valueField": "value",
                                "timeField": time_col, "groupBy": group_cols}
-            else:
+            elif sql:
                 warnings.append(
                     f"时序聚合 SQL 执行失败，降级为普通聚合: {str(payload.get('message'))[:120]}")
                 payload = {}
@@ -1356,10 +1653,12 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
         if sql:
             # 确定性兜底：无论 LLM 是否遵守 scope_hint，都强制注入白名单 WHERE
             if scope:
-                sql = _inject_scope_where(sql, scope)
+                sql = _inject_scope_where(sql, scope, dialect)
                 sql_log["scopeInjected"] = True
             if mode == "detail":
-                sql = _append_limit(sql, config.IPAGE_DETAIL_ROW_LIMIT, dialect)
+                sql, limited = _limit_sql(sql, config.IPAGE_DETAIL_ROW_LIMIT, dialect)
+                if not limited:
+                    sql_log["limitApplied"] = False
             sql_log["sql"] = sql
             payload = admin_client.execute_dataset_sql(dataset_id, sql)
             sql_log["viaSql"] = bool(payload.get("success"))
@@ -1393,7 +1692,27 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
     raw_rows, applied_scope = _apply_entity_scope(raw_rows, columns, scope)
     if applied_scope:
         sql_log["entityFilter"] = applied_scope
-    rows = _sanitize_rows(raw_rows, columns, dataset_sensitive)
+    # 轨迹列必须用完整原文解析：先识别（注解优先、其次嗅探），再脱敏/截断并豁免该列
+    safe_columns = [c for c in columns if not _is_sensitive(c, dataset_sensitive)]
+    geo_resolver = None
+    path_hint: Optional[Dict[str, Any]] = None
+    keep_full_columns = set()
+    if mode == "detail" and geo_hint != "none":
+        geo_resolver = build_resolver(meta, table_name, safe_columns)
+        annotated_spec = geo_resolver.path_spec()
+        if annotated_spec.get("column"):
+            keep_full_columns.add(str(annotated_spec["column"]))
+        else:
+            has_pairs = bool(
+                geo_resolver.coord_pairs() or geo_resolver.annotated_coord_pair()
+                or geo_resolver.profile_geo_pair() or _find_coord_pairs(safe_columns)
+            )
+            if not has_pairs:
+                sniffed = path_sniff.detect_path_spec(raw_rows, safe_columns)
+                if sniffed and sniffed.get("column"):
+                    path_hint = sniffed
+                    keep_full_columns.add(str(sniffed["column"]))
+    rows = _sanitize_rows(raw_rows, columns, dataset_sensitive, keep_full_columns)
     columns = [c for c in columns if not _is_sensitive(c, dataset_sensitive)]
 
     # 实体过滤后为空：给出明确中文提示并保留空态（不再二次回退全量）
@@ -1417,19 +1736,26 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
         truncated = True
 
     geo = {"kind": "none", "tracks": [], "points": [], "circles": [], "units": []}
+    detail_resolver: Optional[FieldResolver] = None
     if mode == "detail" and geo_hint != "none":
         # 字段解析器：注解优先（坐标/事件时间/拆分键/半径/单位大类/符号/阵营值映射），
         # 列名启发式兜底；数据源无注解时输出与改造前逐字一致
-        resolver = build_resolver(meta, table_name, columns)
-        # 航迹档案补全：优先通用维度 enrich（自动发现外键档案，适配任意领域），
-        # 通用索引为空时回退飞机档案专用索引，保证现有地图符号不退化
+        resolver = geo_resolver or build_resolver(meta, table_name, columns)
+        detail_resolver = resolver
+        # 航迹档案补全：统一走通用维度 enrich（自动发现外键档案，不硬编码任何业务表名）
         aircraft_index = {}
         if geo_hint == "tracks":
             aircraft_index = load_entity_enrich_index(meta, table_name)
-            if not aircraft_index:
-                aircraft_index = load_aircraft_index(meta)
         geo = build_geo_features(rows, columns, geo_hint, table_name=table_name,
-                                 aircraft_index=aircraft_index, resolver=resolver)
+                                 aircraft_index=aircraft_index, resolver=resolver,
+                                 path_spec_hint=path_hint)
+        path_source = str(geo.pop("_pathSource", "") or "")
+        path_column = str(geo.pop("_pathColumn", "") or "")
+        if path_source:
+            sql_log["pathSource"] = path_source
+            sql_log["pathColumn"] = path_column
+        if path_source == "sniff" and path_column:
+            warnings.append(f"未配置轨迹注解，已按取值自动识别轨迹列 {path_column}")
         if geo["kind"] == "none":
             warnings.append(f"规划的地理形态 {geo_hint} 未在字段中找到可用坐标")
         # 注解问题如实上报，不阻断生成：
@@ -1441,6 +1767,12 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
             notes += resolver.value_domain_notes()
         for note in dict.fromkeys(notes):
             warnings.append(note)
+
+    # 筛选维度元数据化：把本次结果集中真实存在的归属/类别/状态列随数据包下发，
+    # 前端据此渲染筛选条（历史数据包没有该字段时仍走前端旧逻辑）。
+    filter_resolver = detail_resolver or build_resolver(meta, table_name, columns)
+    filter_columns = _filter_columns(filter_resolver)
+    filter_labels = _filter_value_labels(filter_resolver, filter_columns, rows)
 
     entry = {
         "id": qid,
@@ -1459,6 +1791,10 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
         "warnings": warnings,
         "_sqlLog": sql_log,
     }
+    if filter_columns:
+        entry["filterColumns"] = filter_columns
+    if filter_labels:
+        entry["filterValueLabels"] = filter_labels
     if mode == "timeseries" and ts_meta:
         # 前端按 bucketSeconds 把页面 tick 归属到数据桶，valueField 指示聚合值列
         entry.update({

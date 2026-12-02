@@ -9,7 +9,9 @@
 返回问题列表（空列表表示通过）。
 """
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Set
+
+import config
 
 
 def _bundle_has_geo_features(bundle: Any) -> bool:
@@ -93,8 +95,77 @@ def _visible_text(html: str) -> str:
     return text
 
 
-def _english_words(html: str) -> List[str]:
-    """找出可见文本中的英文单词（单位与含数字的编号/型号放行）。"""
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+
+
+def _collect_tokens(raw: Any, words: Set[str]) -> None:
+    """把一段文本里的英文标识符切词后加入白名单（含下划线/连字符/驼峰）。"""
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9_\-]*", str(raw or "")):
+        for part in re.split(r"[_\-]+", token):
+            if len(part) >= 2:
+                words.add(part.lower())
+        for part in _CAMEL_SPLIT_RE.findall(token):
+            if len(part) >= 2:
+                words.add(part.lower())
+
+
+def _english_allowlist(bundle: Any) -> Set[str]:
+    """数据包自身的英文词白名单：数据集名/列名/样例行/地理要素 + 人工扩展词。
+
+    换库后页面文案里出现数据自带的英文名称是正常现象，不应判定为"界面不中文"；
+    白名单只来自数据本身，不覆盖无关英文（例如 THREAT OVERVIEW 仍会被拦截）。
+    """
+    words: Set[str] = set(config.IPAGE_GUARD_ALLOWED_WORDS)
+    if not isinstance(bundle, dict):
+        return words
+    for ds in bundle.get("datasets") or []:
+        if not isinstance(ds, dict):
+            continue
+        for key in ("id", "datasetId", "name", "tableName", "purpose"):
+            _collect_tokens(ds.get(key), words)
+        for column in ds.get("columns") or []:
+            _collect_tokens(column, words)
+        for row in (ds.get("rows") or [])[:50]:
+            if not isinstance(row, dict):
+                continue
+            for key, value in row.items():
+                _collect_tokens(key, words)
+                _collect_tokens(value, words)
+        geo = ds.get("geoFeatures") if isinstance(ds.get("geoFeatures"), dict) else {}
+        for group in ("tracks", "points", "units", "circles"):
+            for item in (geo.get(group) or [])[:50]:
+                if not isinstance(item, dict):
+                    continue
+                for key in ("name", "unitKind", "category", "faction"):
+                    _collect_tokens(item.get(key), words)
+    return words
+
+
+def _word_allowed(word: str, allowed: Set[str]) -> bool:
+    """单词本身或其拆分后的各段都在白名单/单位表内，则放行。
+
+    数据名称常是 `olist_orders`、`orderStatus` 这类复合词：
+    只把整词加入白名单会漏掉"整词出现在文案、但白名单里只有拆分段"的情况。
+    """
+    low = word.lower()
+    if low in _ALLOWED_UNIT_WORDS or low in allowed:
+        return True
+    parts = [p for p in re.split(r"[_\-]+", word) if p]
+    expanded: List[str] = []
+    for part in parts:
+        expanded.extend(_CAMEL_SPLIT_RE.findall(part) or [part])
+    segments = [p for p in expanded if p]
+    if not segments:
+        return False
+    return all(
+        p.lower() in _ALLOWED_UNIT_WORDS or p.lower() in allowed
+        or any(ch.isdigit() for ch in p)
+        for p in segments
+    )
+
+
+def _english_words(html: str, allowed: Set[str] = frozenset()) -> List[str]:
+    """找出可见文本中"不在数据白名单内"的英文单词（单位与含数字编号/型号放行）。"""
     found: List[str] = []
     for match in re.finditer(r"[A-Za-z][A-Za-z0-9_\-]*", _visible_text(html)):
         word = match.group(0)
@@ -102,7 +173,7 @@ def _english_words(html: str) -> List[str]:
             continue
         if any(ch.isdigit() for ch in word):
             continue
-        if word.lower() in _ALLOWED_UNIT_WORDS:
+        if _word_allowed(word, allowed):
             continue
         found.append(word)
     return list(dict.fromkeys(found))
@@ -218,8 +289,8 @@ def validate_page(html: str, bundle: Dict[str, Any]) -> List[str]:
         if re.search(pattern, text, re.IGNORECASE):
             issues.append(f"存在未替换的占位内容：{pattern}")
 
-    # 界面语言：可见文案必须为中文（单位与含数字的编号/型号放行）
-    english = _english_words(text)
+    # 界面语言：可见文案必须为中文（单位、含数字编号/型号、数据自带的英文名称放行）
+    english = _english_words(text, _english_allowlist(bundle))
     if english:
         issues.append("页面可见文字必须为中文，检测到英文：" + "、".join(english[:8]))
 

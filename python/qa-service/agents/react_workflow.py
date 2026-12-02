@@ -56,6 +56,7 @@ from langgraph.graph import StateGraph, END
 from langchain_core.runnables import RunnableConfig
 
 from .state import EvaluationState
+from .field_text import merge_field_texts
 
 logger = logging.getLogger("evaluation.react")
 
@@ -511,9 +512,8 @@ def _build_tools(db_id: str) -> dict:
                     col_info.append({
                         "name": c.get("columnName", ""),
                         "type": c.get("dataType", ""),
-                        "comment": (c.get("annotation", "")
-                                   or c.get("businessMeaning", "")
-                                   or c.get("comment", "")),
+                        "comment": merge_field_texts(
+                            c.get("businessMeaning"), c.get("annotation"), c.get("comment")),
                         "isPrimaryKey": c.get("isPrimaryKey", False),
                         "category": c.get("dataCategory", ""),
                     })
@@ -645,9 +645,8 @@ def _build_exploration_tools(db_id: str) -> dict:
                     col_info.append({
                         "name": c.get("columnName", ""),
                         "type": c.get("dataType", ""),
-                        "comment": (c.get("annotation", "")
-                                   or c.get("businessMeaning", "")
-                                   or c.get("comment", "")),
+                        "comment": merge_field_texts(
+                            c.get("businessMeaning"), c.get("annotation"), c.get("comment")),
                         "isPrimaryKey": c.get("isPrimaryKey", False),
                         "category": c.get("dataCategory", ""),
                     })

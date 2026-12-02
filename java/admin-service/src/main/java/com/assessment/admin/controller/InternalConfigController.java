@@ -2,7 +2,7 @@ package com.assessment.admin.controller;
 
 import com.assessment.admin.model.LlmConfig;
 import com.assessment.admin.repository.LlmConfigRepository;
-import com.assessment.admin.security.TrustedRequestAuthorizer;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -10,6 +10,8 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -19,18 +21,19 @@ import java.util.Map;
 public class InternalConfigController {
 
     private final LlmConfigRepository llmConfigRepository;
-    private final TrustedRequestAuthorizer authorizer;
 
-    public InternalConfigController(LlmConfigRepository llmConfigRepository,
-                                    TrustedRequestAuthorizer authorizer) {
+    /** 服务间凭据：该接口会返回大模型密钥，仍只允许持有 INTERNAL_SERVICE_TOKEN 的后端服务访问。 */
+    @Value("${internal.service-token:}")
+    private String serviceToken;
+
+    public InternalConfigController(LlmConfigRepository llmConfigRepository) {
         this.llmConfigRepository = llmConfigRepository;
-        this.authorizer = authorizer;
     }
 
     @GetMapping("/llm/active")
     public ResponseEntity<Map<String, Object>> getActiveLlmConfig(
-            @RequestHeader(value = "X-Service-Token", required = false) String serviceToken) {
-        if (!authorizer.isTrustedService(serviceToken)) {
+            @RequestHeader(value = "X-Service-Token", required = false) String suppliedToken) {
+        if (!isTrustedService(suppliedToken)) {
             return ResponseEntity.status(401)
                     .cacheControl(CacheControl.noStore())
                     .body(Map.of("success", false, "message", "服务身份校验失败"));
@@ -67,5 +70,16 @@ public class InternalConfigController {
         data.put("maxTokens", 2000);
         data.put("topP", 0.9);
         return data;
+    }
+
+    /** 服务间凭据校验：仍要求至少 24 位且与请求头常量时间比较，避免密钥接口被匿名读取。 */
+    private boolean isTrustedService(String supplied) {
+        String expected = serviceToken == null ? "" : serviceToken.trim();
+        if (expected.length() < 24 || "local-development-token".equals(expected)) {
+            return false;
+        }
+        String actual = supplied == null ? "" : supplied.trim();
+        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
+                actual.getBytes(StandardCharsets.UTF_8));
     }
 }

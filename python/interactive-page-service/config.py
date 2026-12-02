@@ -7,6 +7,8 @@ Docker 部署时由 start-docker-run.sh 的 -e 覆盖为容器名。
 - admin-service（LLM 配置、数据集元数据、只读 SQL 执行）；
 - knowledge-service（技能语义匹配所需的文本向量；不可用时自动降级为不套用技能）。
 """
+import json as _json
+import logging
 import os
 
 # 自举加载 .env：任何入口（含测试）先 import config 也能拿到环境变量。
@@ -83,6 +85,11 @@ IPAGE_TIMESERIES_ROW_LIMIT = max(50, min(int(os.getenv("IPAGE_TIMESERIES_ROW_LIM
 IPAGE_TIMESERIES_MAX_GROUPS = max(2, min(int(os.getenv("IPAGE_TIMESERIES_MAX_GROUPS", "12")), 50))
 
 # ── Agent 行为开关 ──
+# 领域简报（页面叙事跟随数据源领域）是否用 LLM 增强：
+# 关闭时只用元数据确定性简报（零额外调用、结果可复现）；
+# 开启后每个数据源指纹首次生成会多一次轻量调用，失败自动回退确定性简报。
+IPAGE_DOMAIN_PROFILE_LLM = os.getenv(
+    "IPAGE_DOMAIN_PROFILE_LLM", "false").strip().lower() in {"1", "true", "yes", "on"}
 # Guard 校验失败后的 LLM 重写次数（0=不重写直接模板兜底）
 IPAGE_REPAIR_MAX_ROUNDS = max(0, min(int(os.getenv("IPAGE_REPAIR_MAX_ROUNDS", "1")), 2))
 # LLM 不可用/余额不足时是否允许确定性模板兜底（默认开启，保证不白屏）
@@ -118,6 +125,10 @@ IPAGE_SKILL_DEFAULT_MODE = (
 # 调用向量接口的超时（秒）与单次最大文本条数
 IPAGE_SKILL_EMBED_TIMEOUT = max(1, int(os.getenv("IPAGE_SKILL_EMBED_TIMEOUT", "10")))
 IPAGE_SKILL_EMBED_MAX_TEXTS = max(1, int(os.getenv("IPAGE_SKILL_EMBED_MAX_TEXTS", "64")))
+# 向量服务不可用时的关键词兜底：只返回候选项，不自动套用（避免 2-gram 误判）
+IPAGE_SKILL_KEYWORD_FALLBACK = os.getenv(
+    "IPAGE_SKILL_KEYWORD_FALLBACK", "true").strip().lower() in {"1", "true", "yes", "on"}
+IPAGE_SKILL_KEYWORD_LOW = float(os.getenv("IPAGE_SKILL_KEYWORD_LOW", "0.15"))
 
 # ── 数据能力画像（profiler）──
 # 是否允许用统计 SQL 校正静态画像（关闭后只按注解/列名推断，零查询）
@@ -143,6 +154,12 @@ IPAGE_SENSITIVE_COLUMNS = tuple(
     ).split(",")
     if item.strip()
 )
+# Guard 英文白名单的额外人工词（数据自身的名称/列名/取值会自动进入白名单）
+IPAGE_GUARD_ALLOWED_WORDS = tuple(
+    item.strip().lower()
+    for item in os.getenv("IPAGE_GUARD_ALLOWED_WORDS", "").split(",")
+    if item.strip()
+)
 
 # ── CORS（直连浏览器开发来源；生产走 nginx 同源）──
 IPAGE_CORS_ORIGINS = tuple(
@@ -159,6 +176,35 @@ IPAGE_DB = os.getenv(
     "IPAGE_DB",
     os.path.join(_SERVICE_DIR, "data", "ipage_pages.sqlite3"),
 )
+
+# ── SQL 方言适配 ──
+# 新数据库类型的方言别名：JSON 对象，键=admin 中配置的驱动/类型名，值=mysql/postgresql/
+# h2/dm/oracle/sqlserver。用于内网特殊驱动（如 kingbase8/opengauss）零改码适配。
+def _parse_dialect_aliases(raw: str) -> dict:
+    """解析方言别名字典；非法配置只告警并忽略，不影响服务启动。"""
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    try:
+        data = _json.loads(text)
+    except ValueError:
+        logging.getLogger("ipage-service").warning(
+            "IPAGE_DIALECT_ALIASES 不是合法 JSON，已忽略")
+        return {}
+    if not isinstance(data, dict):
+        logging.getLogger("ipage-service").warning(
+            "IPAGE_DIALECT_ALIASES 必须是 JSON 对象，已忽略")
+        return {}
+    aliases = {}
+    for key, value in data.items():
+        k = str(key or "").strip().lower().replace("_", " ")
+        v = str(value or "").strip().lower().replace("_", " ")
+        if k and v:
+            aliases[k] = v
+    return aliases
+
+
+IPAGE_DIALECT_ALIASES = _parse_dialect_aliases(os.getenv("IPAGE_DIALECT_ALIASES", ""))
 
 # ── HTTP 超时 ──
 HTTP_TIMEOUT = int(os.getenv("HTTP_TIMEOUT", "20"))

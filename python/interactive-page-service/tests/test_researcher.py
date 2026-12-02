@@ -567,5 +567,60 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(researcher.build_summary(["id"], []), "（无数据）")
 
 
+class PathGeometryTest(unittest.TestCase):
+    """第 5 批：轨迹列嗅探、键名大小写、长串不截断、注解优先。"""
+
+    JSON_PATH = ('{"Waypoints":[{"Longitude":120.0,"Latitude":30.0},'
+                 '{"Longitude":121.0,"Latitude":31.0}]}')
+
+    def test_case_insensitive_keys_and_wrapper(self):
+        rows = [{"route_json": self.JSON_PATH}]
+        geo = researcher.build_geo_features(rows, ["route_json"], "tracks", table_name="t")
+        self.assertEqual("tracks", geo["kind"])
+        points = geo["tracks"][0]["points"]
+        self.assertEqual([120.0, 121.0], [p["lng"] for p in points])
+        self.assertEqual("sniff", geo["_pathSource"])
+
+    def test_long_wkt_not_truncated(self):
+        coords = ",".join(f"{120 + i * 0.001:.3f} {30 + i * 0.001:.3f}" for i in range(200))
+        wkt = f"LINESTRING({coords})"
+        self.assertGreater(len(wkt), 200)
+        rows = [{"geom": wkt}] * 3
+        sanitized = researcher._sanitize_rows(rows, ["geom"], set(), {"geom"})
+        self.assertEqual(len(wkt), len(sanitized[0]["geom"]))
+        geo = researcher.build_geo_features(rows, ["geom"], "tracks", table_name="t")
+        self.assertEqual("tracks", geo["kind"])
+        self.assertGreater(len(geo["tracks"][0]["points"]), 2)
+
+    def test_annotation_takes_precedence_over_sniff(self):
+        spec = _spec("t", {"geom_a": ("text", "", None), "geom_b": ("text", "", None)})
+        spec.semantic = {"pathSpec": {"mode": "json_array", "column": "geom_a"}}
+        resolver = FieldResolver(spec, ["geom_a", "geom_b"], "t")
+        rows = [{
+            "geom_a": '[{"lng":120,"lat":30},{"lng":121,"lat":31}]',
+            "geom_b": '[{"lng":10,"lat":20},{"lng":11,"lat":21}]',
+        }]
+        geo = researcher.build_geo_features(rows, ["geom_a", "geom_b"], "tracks",
+                                            table_name="t", resolver=resolver)
+        self.assertEqual("annotation", geo["_pathSource"])
+        self.assertEqual(120.0, geo["tracks"][0]["points"][0]["lng"])
+
+
+class KeyFieldSelectionTest(unittest.TestCase):
+    """P11：含 "id" 的普通列（valid_from/paid_at）不得被当实体编号。"""
+
+    def test_track_groups_by_real_key(self):
+        columns = ["valid_from", "paid_at", "order_id", "seq", "track_lng", "track_lat"]
+        rows = [
+            {"valid_from": "2026-01-01 08:00:00", "paid_at": "2026-01-02 09:00:00",
+             "order_id": "O1", "seq": 0, "track_lng": 120.0, "track_lat": 30.0},
+            {"valid_from": "2026-01-01 08:00:00", "paid_at": "2026-01-02 10:00:00",
+             "order_id": "O1", "seq": 1, "track_lng": 121.0, "track_lat": 31.0},
+        ]
+        geo = researcher.build_geo_features(rows, columns, "tracks", table_name="orders")
+        self.assertEqual("tracks", geo["kind"])
+        self.assertEqual(["O1"], [track["id"] for track in geo["tracks"]])
+
+
 if __name__ == "__main__":
     unittest.main()

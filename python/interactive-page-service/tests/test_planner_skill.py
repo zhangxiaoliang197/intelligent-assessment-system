@@ -199,5 +199,35 @@ class SkillConstraintValidationTest(unittest.TestCase):
         self.assertIn("未声明 geo", err)
 
 
+class ProfileFallbackTest(unittest.TestCase):
+    """注解缺失时，用 profiler 画像实体大类兜底解析技能需求。"""
+
+    def test_resolves_via_profile_when_annotation_absent(self):
+        meta = _meta(_schema("ds_air_prof", "机型", "", roles=("seq", "time")))
+        skill = _skill([{"entity_kind": "air", "mode": "detail", "geo": "tracks",
+                         "question": "航迹明细"}])
+        needs, unresolved = planner.resolve_skill_datasets(meta, skill)
+        self.assertEqual([], unresolved)
+        self.assertTrue(needs[0]["resolved"])
+        self.assertEqual("ds_air_prof", needs[0]["datasetId"])
+        self.assertEqual("profile", needs[0]["matchSource"])
+
+    def test_annotation_takes_precedence(self):
+        meta = _meta(_schema("ds_air_ann", "机型", "air", roles=("seq", "time")))
+        skill = _skill([{"entity_kind": "air", "mode": "detail", "geo": "tracks",
+                         "question": "航迹明细"}])
+        needs, _ = planner.resolve_skill_datasets(meta, skill)
+        self.assertEqual("annotation", needs[0]["matchSource"])
+
+    def test_profile_fallback_requires_geo_capability(self):
+        meta = _meta(_schema("ds_air_nogeo", "机型", "", coords=False,
+                             roles=("seq", "time")))
+        skill = _skill([{"entity_kind": "air", "mode": "detail", "geo": "tracks",
+                         "question": "航迹明细"}])
+        needs, unresolved = planner.resolve_skill_datasets(meta, skill)
+        self.assertFalse(needs[0]["resolved"])
+        self.assertEqual(1, len(unresolved))
+
+
 if __name__ == "__main__":
     unittest.main()

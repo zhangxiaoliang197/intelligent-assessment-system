@@ -38,6 +38,13 @@ public class FieldAnnotation {
     @Column(name = "business_meaning", columnDefinition = "text")
     private String businessMeaning;
 
+    /**
+     * 字段含义的来源标记：manual（人工编辑）/ excel（翻译表导入）/ ai（大模型补充）/ 空（未知）。
+     * 仅用于界面展示与审计，不参与运行期语义判定。
+     */
+    @Column(name = "meaning_source", length = 16)
+    private String meaningSource;
+
     @Column(name = "data_category", length = 100)
     private String dataCategory;
 
@@ -89,6 +96,8 @@ public class FieldAnnotation {
     public void setAnnotation(String annotation) { this.annotation = annotation; }
     public String getBusinessMeaning() { return businessMeaning; }
     public void setBusinessMeaning(String businessMeaning) { this.businessMeaning = businessMeaning; }
+    public String getMeaningSource() { return meaningSource; }
+    public void setMeaningSource(String meaningSource) { this.meaningSource = meaningSource; }
     public String getDataCategory() { return dataCategory; }
     public void setDataCategory(String dataCategory) { this.dataCategory = dataCategory; }
     public String getSemanticJson() { return semanticJson; }

@@ -42,16 +42,18 @@ public class AnnotationValidator {
     public static final Set<String> STATUS_KEYS =
             Set.of("destroyed", "miss", "critical", "heavy", "light");
 
-    /** 有确定性消费者的字段角色：同一张表重复声明会让后者静默失效。 */
+    /**
+     * 必须唯一的字段角色：同一张表重复声明会让后者静默失效。
+     *
+     * <p>time 与 radius 刻意不在其中：一张表有多个时间列（发布时间、结束时间、报告时间）
+     * 或多个半径列（探测半径、打击半径）是正常建模，运行期按列顺序取第一个作为事件时间，
+     * 半径则全部参与绘制。</p>
+     */
     private static final List<String> STRICT_ROLES = List.of(
-            "lng", "lat", "seq", "time", "radius", "altitude", "speed", "heading", "status");
+            "lng", "lat", "seq", "altitude", "speed", "heading", "status");
 
     /** 阵营规范值：命中这些值才吃语义色，其余由调色板稳定分配。 */
     private static final Set<String> FACTION_CANONICAL = Set.of("蓝方", "红方", "blue", "red");
-
-    /** 地面设施类符号：与 entityKind=air 同时出现属语义可疑。 */
-    private static final Set<String> GROUND_SYMBOLS = Set.of(
-            "sam", "radar", "coastal", "depot", "fuel", "anchor", "runway", "tower", "ring");
 
     /** 单次保存最多采样的列数（对齐 DataHub 的 sample-values 上限思路）。 */
     private static final int MAX_SAMPLE_COLUMNS = 20;
@@ -325,12 +327,16 @@ public class AnnotationValidator {
                         + "两处口径不一致（运行期以 geometry 为准）");
             }
         }
-        // W5：entityKind=air 配地面设施类符号
+        // W5：符号与实体大类语义一致性（符号适用范围来自 semantic-schema.json 的 symbolMeta，
+        // 不再在代码里维护"地面符号清单"；通用形状 entityKinds 为空表示不限制）
         String entityKind = node.path("entityKind").asText("");
         String symbolDefault = node.path("symbolDefault").asText("");
-        if ("air".equals(entityKind) && GROUND_SYMBOLS.contains(symbolDefault)) {
-            result.warnings.add("entityKind=air 与 symbolDefault=" + symbolDefault
-                    + " 语义不匹配，空中平台通常使用 fighter/awacs/recon/bomber");
+        if (!entityKind.isEmpty() && !symbolDefault.isEmpty()) {
+            Set<String> allowedKinds = SymbolCatalog.entityKindsOf(symbolDefault);
+            if (!allowedKinds.isEmpty() && !allowedKinds.contains(entityKind)) {
+                result.warnings.add("entityKind=" + entityKind + " 与 symbolDefault=" + symbolDefault
+                        + " 语义不匹配，该符号适用于 " + String.join("/", allowedKinds));
+            }
         }
     }
 

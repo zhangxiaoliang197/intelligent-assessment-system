@@ -24,6 +24,7 @@ import yaml
 
 import cache_registry
 import config
+from agent.semantic_vocab import ENTITY_KINDS
 
 logger = logging.getLogger("ipage-service")
 
@@ -34,7 +35,8 @@ SKILL_CACHE_NAME = "ipage_skills"
 ALLOWED_CHART_TYPES = ("bar", "line", "pie", "radar", "scatter")
 ALLOWED_MAP_MODES = ("none", "points", "tracks", "circles")
 ALLOWED_SECTION_KINDS = ("kpi", "chart", "map", "text", "table", "filters", "timeline")
-ALLOWED_ENTITY_KINDS = ("air", "ground_facility", "base", "other")
+# 与 semantic-schema.json 的 entityKind 枚举保持一致（唯一来源见 semantic_vocab）
+ALLOWED_ENTITY_KINDS = ENTITY_KINDS
 ALLOWED_SUB_QUESTION_MODES = ("aggregate", "detail")
 
 # 正文必备四节（缺节视为技能未写完，加载失败）

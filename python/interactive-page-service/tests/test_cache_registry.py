@@ -60,7 +60,6 @@ class CacheRegistrationTest(unittest.TestCase):
     def test_expected_caches_registered(self):
         names = cache_registry.registered_caches()
         for expected in ("dimension_graph.graph",
-                         "researcher.aircraft_index",
                          "researcher.entity_enrich"):
             self.assertIn(expected, names)
 
@@ -141,7 +140,6 @@ class DimensionGraphInvalidationTest(unittest.TestCase):
 class ResearcherCacheInvalidationTest(unittest.TestCase):
 
     def setUp(self):
-        researcher._aircraft_index_cache.clear()
         researcher._entity_enrich_cache.clear()
 
     def test_entity_enrich_cleared_precisely_by_table(self):
@@ -153,15 +151,6 @@ class ResearcherCacheInvalidationTest(unittest.TestCase):
         self.assertEqual(1, cleared["researcher.entity_enrich"])
         self.assertIn(("db_test", "t_b"), researcher._entity_enrich_cache)
         self.assertIn(("db_other", "t_a"), researcher._entity_enrich_cache)
-
-    def test_aircraft_index_cleared_by_database(self):
-        researcher._aircraft_index_cache["db_test"] = {"AC-1": {}}
-        researcher._aircraft_index_cache["db_other"] = {"AC-2": {}}
-
-        cleared = cache_registry.invalidate("db_test", ["t_a"])
-        self.assertEqual(1, cleared["researcher.aircraft_index"])
-        self.assertNotIn("db_test", researcher._aircraft_index_cache)
-        self.assertIn("db_other", researcher._aircraft_index_cache)
 
 
 class InvalidateEndpointTest(unittest.TestCase):

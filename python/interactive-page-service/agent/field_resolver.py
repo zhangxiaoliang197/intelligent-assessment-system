@@ -17,10 +17,15 @@
 本模块零 IO、零 LLM：只读 ``dimension_graph`` 已解析进内存的表结构，可纯单测。
 """
 import hashlib
+import json
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import cache_registry
+from agent import identifiers
+from agent import semantic_vocab
 from agent.dimension_graph import TableSpec
 
 logger = logging.getLogger("ipage-service")
@@ -37,6 +42,16 @@ ENTITY_KIND_TO_UNIT: Dict[str, str] = {
     "task": "task",
     "area": "area",
     "resource": "resource",
+    # 第 7 批：对齐 MIL-STD-2525 符号集（海面/水下/陆上/设施/太空/传感器/事件）
+    "sea_surface": "sea_surface",
+    "sea_subsurface": "sea_subsurface",
+    "land_unit": "land_unit",
+    "land_equipment": "land_equipment",
+    "installation": "installation",
+    "space": "space",
+    "sensor": "sensor",
+    # event 沿用存量口径：默认按"打击事件"绘制，具体子类由 symbol 注解指定
+    "event": "event_strike",
     "other": "other",
 }
 
@@ -59,22 +74,63 @@ _CN_NAME_TOKENS = ("名称", "呼号", "姓名")
 _CN_SEQ_TOKENS = ("序号", "顺序", "点号")
 _CN_RADIUS_TOKENS = ("半径", "作用范围", "覆盖范围")
 
-# 物理表名 → 地图单位语义（③ 层兜底；注解缺失时保持历史行为，不删除）
-UNIT_KIND_BY_TABLE: Dict[str, str] = {
-    "mock_enemy_threat": "threat",
-    "mock_target": "target",
-    "mock_aircraft": "base",
-    "mock_strike_event": "event_strike",
-    "mock_battle_damage": "event_damage",
-    "mock_recon_event": "event_recon",
-}
+# 物理表名 → 地图单位语义（③ 层兜底）：默认来自可替换的数据文件，
+# 换库时改配置即可，无需改代码（解 P09）；文件缺失/非法时退化为空映射并告警。
+_UNIT_KIND_MAP_DEFAULT = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "config", "unit_kind_map.json",
+)
+_UNIT_KIND_MAP_CACHE: Optional[Dict[str, str]] = None
 
-# 象形符号注册表键（与 page-kit.js 的 SIT_SHAPES、semantic-schema.json 的 enum 三方对齐）
-SYMBOL_KEYS: frozenset = frozenset({
-    "fighter", "awacs", "recon", "bomber", "base", "sam", "radar",
-    "coastal", "flag", "depot", "fuel", "anchor", "runway", "tower",
-    "boom", "cross", "magnifier", "ring", "dot",
-})
+
+def unit_kind_map() -> Dict[str, str]:
+    """读取"表名包含词 → 单位语义"映射（带进程内缓存）。
+
+    ``IPAGE_UNIT_KIND_MAP`` 可指向另一个 JSON 文件，或直接写成内联 JSON 对象。
+    文件缺失、JSON 非法或结构不是对象时，只告警并返回空映射 —— 单位语义退化为
+    "注解/画像未命中即空"，不影响取数与页面生成。
+    """
+    global _UNIT_KIND_MAP_CACHE
+    if _UNIT_KIND_MAP_CACHE is not None:
+        return _UNIT_KIND_MAP_CACHE
+
+    raw = str(os.getenv("IPAGE_UNIT_KIND_MAP", "") or "").strip() or _UNIT_KIND_MAP_DEFAULT
+    mapping: Dict[str, str] = {}
+    try:
+        if raw.startswith("{"):
+            data = json.loads(raw)
+        else:
+            with open(raw or "", "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+        if isinstance(data, dict):
+            mapping = {
+                str(key).strip().lower(): str(value).strip()
+                for key, value in data.items()
+                if str(key).strip() and str(value).strip()
+            }
+        else:
+            logger.warning("单位语义映射必须是 JSON 对象，已忽略: %s", raw)
+    except FileNotFoundError:
+        logger.warning("单位语义映射文件不存在，已退化为空映射: %s", raw)
+    except (ValueError, OSError) as exc:
+        logger.warning("单位语义映射不可用（%s），已退化为空映射: %s", exc, raw)
+
+    _UNIT_KIND_MAP_CACHE = mapping
+    return mapping
+
+
+def reload_unit_kind_map() -> int:
+    """清空映射缓存（注解变更回调/测试用）；返回被清理的缓存条目数。"""
+    global _UNIT_KIND_MAP_CACHE
+    had = _UNIT_KIND_MAP_CACHE is not None
+    _UNIT_KIND_MAP_CACHE = None
+    return 1 if had else 0
+
+
+cache_registry.register_cache("unit_kind_map", lambda db, tables: reload_unit_kind_map())
+
+# 象形符号注册表键：唯一来源在 semantic_vocab（与 semantic-schema.json、page-kit.js 三方对齐）
+SYMBOL_KEYS: frozenset = frozenset(semantic_vocab.SYMBOL_KEYS)
 
 # 阵营规范值 → 语义色（其余规范值由 PALETTE 稳定分配，见 faction_color）
 FACTION_SEMANTIC_COLORS: Dict[str, str] = {
@@ -437,6 +493,25 @@ class FieldResolver:
         """航迹点排序字段：seq 列 → 事件时间列。"""
         return self.seq_column() or self.event_time_column()
 
+    def key_column(self, exclude: Tuple[str, ...] = ()) -> Optional[str]:
+        """实体/引用键列：注解 role=id → 归一化后的 id / *_id / 中文键后缀。
+
+        用精确后缀判断而不是子串包含，避免 ``valid_from``、``paid_at`` 这类列
+        因含 "id" 被误当实体编号（换库后航迹会被拆错组）。
+        """
+        role_col = self.column_by_role("id")
+        if role_col:
+            return role_col
+        excluded = {identifiers.normalize_ident(item) for item in exclude}
+        for column in self.columns:
+            norm = identifiers.normalize_ident(column)
+            if norm in excluded:
+                continue
+            if norm == "id" or norm.endswith("_id") or norm.endswith(
+                    ("编号", "编码", "代码", "标识")):
+                return column
+        return None
+
     def type_column(self, fallback: Optional[str] = None) -> Optional[str]:
         """类型/类别列：含义文本 → 画像类别列 → 传入的列名启发式结果。"""
         profiled = self.profile_category_columns()
@@ -476,6 +551,14 @@ class FieldResolver:
             resolved = [self._existing(col) for col in annotated]
             if all(resolved):
                 return [col for col in resolved if col]
+        # 字段级 role=id/name 兜底：只标了角色、没填数据集级 trackGroupKey 时也能串航迹
+        role_id = self.column_by_role("id")
+        role_name = self.column_by_role("name")
+        if role_id or role_name:
+            group = [role_id or role_name]
+            if mission_field and mission_field not in group:
+                group.append(mission_field)
+            return group
         # 画像兜底：注解未声明拆分键时，用画像识别的实体键/名称列
         id_field = id_field or self.profile_entity_key()
         name_field = name_field or self.profile_name_column()
@@ -509,7 +592,10 @@ class FieldResolver:
         return result
 
     def radius_kind_of(self, column: str) -> str:
-        """半径列 → 圈类型：列名线索 → 含义文本线索（② 层，闸门开启时）→ 空串。"""
+        """半径列 → 圈类型：注解 radiusKind → 列名 → 含义文本（② 层，闸门开启时）→ 空串。"""
+        annotated = str(self._semantic_of(column).get("radiusKind") or "").strip().lower()
+        if annotated in ("strike", "recon"):
+            return annotated
         kind = radius_kind(column)
         if kind:
             return kind
@@ -524,8 +610,54 @@ class FieldResolver:
 
     # ── 单位语义与符号 ───────────────────────────────────────────
 
+    # ── 轨迹几何（pathSpec）──────────────────────────────────────
+
+    def coord_pairs(self) -> List[Tuple[str, str, str]]:
+        """数据集级多坐标组声明：返回 [(名称, lng列, lat列)]。
+
+        缺省返回空（调用方回退列名启发式）；声明了但列不存在则忽略该组，避免半生效。
+        """
+        raw = self.dataset_semantic.get("coordPairs")
+        if not isinstance(raw, list):
+            return []
+        out: List[Tuple[str, str, str]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            lng = self._existing(item.get("lngColumn"))
+            lat = self._existing(item.get("latColumn"))
+            if lng and lat:
+                out.append((str(item.get("name") or "").strip(), lng, lat))
+        return out
+
+    def path_spec(self) -> Dict[str, Any]:
+        """数据集级轨迹几何声明：{mode, column, pointKeys, fromPairIndex, toPairIndex}。
+
+        mode ∈ json_array|wkt|geojson|from_to。column 缺省时用字段角色 role=path 兜底；
+        声明了但列不存在 → 返回空（回落逐点长表逻辑），避免半生效。
+        """
+        raw = self.dataset_semantic.get("pathSpec")
+        if not isinstance(raw, dict):
+            return {}
+        mode = str(raw.get("mode") or "").strip().lower()
+        if mode not in ("json_array", "wkt", "geojson", "from_to"):
+            return {}
+        spec: Dict[str, Any] = dict(raw)
+        spec["mode"] = mode
+        column = str(raw.get("column") or "").strip()
+        if not column and mode != "from_to":
+            column = self.column_by_role("path") or ""
+        if column:
+            resolved = self._existing(column)
+            if not resolved:
+                return {}
+            spec["column"] = resolved
+        elif mode != "from_to":
+            return {}
+        return spec
+
     def unit_kind(self) -> str:
-        """数据集单位大类：注解 entityKind → 画像实体类型 → 表名映射 → ''。"""
+        """数据集单位大类：注解 entityKind → 画像实体类型 → 映射文件 → ''。"""
         entity_kind = str(self.dataset_semantic.get("entityKind") or "").strip()
         if entity_kind in ENTITY_KIND_TO_UNIT:
             return ENTITY_KIND_TO_UNIT[entity_kind]
@@ -534,8 +666,8 @@ class FieldResolver:
         profiled = self.profile_unit_kind()
         if profiled:
             return profiled
-        table = self.table_name.lower()
-        return next((kind for token, kind in UNIT_KIND_BY_TABLE.items()
+        table = str(self.table_name or "").lower()
+        return next((kind for token, kind in unit_kind_map().items()
                      if token in table), "")
 
     def symbol(self, column: str = "") -> str:
@@ -596,6 +728,22 @@ class FieldResolver:
                 return str(mapping[text])
         return text
 
+    def value_styles(self) -> Dict[str, Any]:
+        """数据集级值样式：{"status": {规范值: 样式}, "faction": {规范值: 样式}}。
+
+        样式可含 color/badge/overlayCross/dim/label；未声明时返回空，回落内置样式。
+        """
+        raw = self.dataset_semantic.get("valueStyles")
+        return raw if isinstance(raw, dict) else {}
+
+    def _faction_style(self, value: str) -> Dict[str, Any]:
+        styles = self.value_styles().get("faction")
+        if isinstance(styles, dict):
+            style = styles.get(value)
+            if isinstance(style, dict):
+                return style
+        return {}
+
     def status_column(self, fallback: Optional[str] = None) -> Optional[str]:
         """状态列：role=status → 含义文本 → 画像状态列 → 传入的列名启发式结果。"""
         profiled = self.profile_status_columns()
@@ -605,11 +753,14 @@ class FieldResolver:
                 or fallback)
 
     def status_key(self, column: str, raw: Any) -> str:
-        """原始状态值 → 运行时状态键；未命中注册表返回 ''（回落中文词匹配）。"""
+        """原始状态值 → 运行时状态键；命中内置键或注解 valueStyles 即返回，否则 ''。"""
         if raw is None or not column:
             return ""
         canonical = self.canonical_value(column, raw)
         if canonical in STATUS_KEYS:
+            return canonical
+        styles = self.value_styles().get("status")
+        if isinstance(styles, dict) and canonical in styles:
             return canonical
         semantic = self._semantic_of(column)
         if canonical and isinstance(semantic.get("values"), dict):
@@ -635,8 +786,10 @@ class FieldResolver:
                 raw = row.get(column)
                 raw_text = "" if raw is None else str(raw).strip()
                 canonical = self.canonical_value(column, raw)
-                if canonical and canonical != raw_text:
-                    return canonical, faction_color(canonical)
+                style = self._faction_style(canonical) if canonical else {}
+                if canonical and (canonical != raw_text or style):
+                    color = str(style.get("color") or "") if style else faction_color(canonical)
+                    return canonical, color
 
         # ③ 列名启发式 / 画像 / 档案索引 / 表名兜底
         # 已知阵营值保持旧口径；未知归属值（如"我方/敌我/番号"）在无档案兜底时原样保留，
@@ -646,13 +799,18 @@ class FieldResolver:
             raw = row.get(column)
             raw_text = "" if raw is None else str(raw).strip()
         val = raw_text or str(row.get("faction") or "").strip()
+        style = self._faction_style(val) if val else {}
+        style_color = str(style.get("color") or "") if style else ""
         if val in ("蓝方", "红方"):
-            return val, ""
+            return val, style_color
+        if val and style_color:
+            return val, style_color
         index = aircraft_index or {}
         if track_id and track_id in index:
             indexed = str(index[track_id].get("faction") or "")
             if indexed in ("蓝方", "红方"):
-                return indexed, ""
+                idx_style = self._faction_style(indexed)
+                return indexed, (str(idx_style.get("color") or "") if idx_style else "")
         if fallback_unit:
             return fallback_unit, ""
         # 只有画像确认该数据集存在归属列时，才保留红蓝之外的任意归属值；
@@ -662,7 +820,12 @@ class FieldResolver:
         return "", ""
 
     def faction_column(self) -> Optional[str]:
-        """阵营列：注解 → 画像归属列 → 列名 faction/camp/side → 中文归属词。"""
+        """阵营列：role=faction 注解 → 带值映射的阵营列 → 画像归属列 → 列名/中文归属词。"""
+        # 显式角色最可靠：任意命名（party/甲方）只要标了 role=faction 就能命中
+        explicit = next((c for c in self.columns
+                         if str(self._semantic_of(c).get("role") or "") == "faction"), None)
+        if explicit:
+            return explicit
         for column in self.columns:
             semantic = self._semantic_of(column)
             if semantic.get("values") or semantic.get("synonyms"):

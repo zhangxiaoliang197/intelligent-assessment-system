@@ -147,6 +147,25 @@ class GuardTest(unittest.TestCase):
             "<body><p>打击半径 120km，侦察时长 2h，机型 BT-03，任务 M-BL-0001</p>", 1)
         self.assertEqual(validate_page(html, BUNDLE), [])
 
+    def test_metadata_english_names_are_allowed(self):
+        """数据自带的英文名称/列名/取值出现在文案里属于正常现象，不应判违规。"""
+        bundle = {
+            "datasets": [{
+                "id": "q1",
+                "name": "olist_orders",
+                "columns": ["order_id", "order_status"],
+                "rows": [{"order_status": "shipped"}],
+                "geoFeatures": {"tracks": [], "points": [{"lng": 120, "lat": 30,
+                                                          "name": "点位"}],
+                                "units": [], "circles": []},
+            }]
+        }
+        html = VALID_HTML.replace(
+            "<body>",
+            "<body><h1>olist_orders 订单分布</h1><p>已发货（shipped）记录</p>", 1)
+        issues = validate_page(html, bundle)
+        self.assertFalse(any("中文" in i for i in issues), issues)
+
 
 class LayoutGuardTest(unittest.TestCase):
     """无地理数据时的版式校验：禁止左右分栏、内部滚动与固定一屏高度。"""

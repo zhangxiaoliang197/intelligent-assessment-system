@@ -123,9 +123,13 @@ def execute_dataset_sql(dataset_id: str, sql: str) -> dict:
 
 
 def query_dataset_full(dataset_id: str, row_limit: int = None) -> dict:
-    """整表只读查询兜底（数据集预定义 SQL 或 SELECT *，admin 侧二次校验）。"""
+    """整表只读查询兜底（数据集预定义 SQL 或 SELECT *，admin 侧二次校验）。
+
+    行数上限只有 ``IPAGE_DATA_ROW_LIMIT`` 一个来源（admin 侧
+    ``assessment.max-result-rows`` 是最终护栏，在自己的层内截断）。
+    """
     safe_id = urllib.parse.quote(str(dataset_id), safe="")
-    limit = min(int(row_limit or config.IPAGE_DATA_ROW_LIMIT), 1000)
+    limit = max(1, int(row_limit or config.IPAGE_DATA_ROW_LIMIT))
     return _request(
         "POST",
         f"{config.ADMIN_SERVICE_URL}/api/admin/dataset/{safe_id}/query",

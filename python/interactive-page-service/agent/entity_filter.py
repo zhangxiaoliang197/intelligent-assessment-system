@@ -13,6 +13,7 @@ import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from store import admin_client
+from agent import sql_dialect
 from agent.dimension_graph import (
     DimensionGraph,
     parse_alias_map,
@@ -159,12 +160,15 @@ def _distinct_values(graph: DimensionGraph, table: str, select_col: str,
     if spec is None or not ids:
         return set()
     result: Set[str] = set()
+    dialect = sql_dialect.get(spec.dialect)
+    out_alias = dialect.quote("out_value")
     ids_list = list(ids)
     for start in range(0, len(ids_list), _IN_BATCH):
         batch = ids_list[start:start + _IN_BATCH]
         in_clause = ",".join(_sql_literal(v) for v in batch)
-        sql = (f"SELECT DISTINCT {select_col} AS out_value "
-               f"FROM {table} WHERE {where_col} IN ({in_clause})")
+        sql = (f"SELECT DISTINCT {dialect.quote(select_col)} AS {out_alias} "
+               f"FROM {dialect.quote(table)} "
+               f"WHERE {dialect.quote(where_col)} IN ({in_clause})")
         try:
             payload = admin_client.execute_dataset_sql(spec.dataset_id, sql)
         except Exception as exc:
@@ -173,6 +177,10 @@ def _distinct_values(graph: DimensionGraph, table: str, select_col: str,
         if not isinstance(payload, dict) or not payload.get("success"):
             logger.warning("外键链解析失败 %s: %s", table, str(payload.get("message"))[:160])
             return set()
+        if payload.get("truncated"):
+            # 结果被 admin 行数上限截断时链路 ID 可能不完整，必须留痕（否则过滤会静默变窄）
+            logger.warning("外键链解析结果被截断 table=%s column=%s，过滤范围可能不完整",
+                           table, where_col)
         for row in payload.get("rows") or []:
             if isinstance(row, dict) and row.get("out_value") not in (None, ""):
                 result.add(str(row.get("out_value")))

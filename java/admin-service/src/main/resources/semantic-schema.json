@@ -5,17 +5,97 @@
   "description": "领域语义注解的格式规范：admin-service 保存时校验，interactive-page-service 解析前校验；两端共用本文件（由 /api/admin/export/for-llm 随元数据下发给 Python 侧），保证判定一致。",
   "$defs": {
     "entityKind": {
-      "description": "实体大类，决定地图符号与生命周期口径",
+      "description": "实体大类，决定地图符号与生命周期口径（前 10 个为存量值，后 8 个对齐 MIL-STD-2525 符号集）",
       "enum": ["air", "ground_facility", "base", "unit", "person", "organization",
-               "task", "area", "resource", "other"]
+               "task", "area", "resource", "other",
+               "sea_surface", "sea_subsurface", "land_unit", "land_equipment",
+               "installation", "space", "sensor", "event"]
     },
     "symbol": {
       "description": "象形符号键，必须落在 page-kit.js 的 SIT_SHAPES 注册表内（未命中的键会导致静默回退成圆点）",
       "enum": [
         "fighter", "awacs", "recon", "bomber", "base", "sam", "radar",
         "coastal", "flag", "depot", "fuel", "anchor", "runway", "tower",
-        "boom", "cross", "magnifier", "ring", "dot"
+        "boom", "cross", "magnifier", "ring", "dot",
+        "square", "diamond", "triangle", "hex", "boat", "source",
+        "transport", "tanker", "helicopter", "uav",
+        "carrier", "destroyer", "frigate", "amphibious", "supply_ship", "patrol_boat",
+        "submarine", "uuv",
+        "infantry", "armor", "artillery", "air_defense", "engineer", "signal",
+        "logistics", "medical", "hq",
+        "airbase", "naval_base", "missile_site", "command_post", "hospital",
+        "satellite", "cyber", "jamming", "warning"
       ]
+    },
+    "symbolMeta": {
+      "description": "符号元数据（不参与校验）：分组中文名、展示名、适用实体大类与中文别名。Python 的 semantic_vocab 与前端注解下拉都以此为准，禁止另写一份。",
+      "groups": {
+        "air": "空中",
+        "sea_surface": "水面",
+        "sea_subsurface": "水下",
+        "land": "陆上",
+        "installation": "设施",
+        "space": "太空",
+        "event": "事件",
+        "generic": "通用"
+      },
+      "symbols": {
+        "fighter": { "group": "air", "label": "战斗机", "entityKinds": ["air"], "aliases": ["战斗机", "歼击机", "fighter"] },
+        "awacs": { "group": "air", "label": "预警机", "entityKinds": ["air"], "aliases": ["预警", "awacs"] },
+        "recon": { "group": "air", "label": "侦察机", "entityKinds": ["air"], "aliases": ["侦察", "recon"] },
+        "bomber": { "group": "air", "label": "轰炸机", "entityKinds": ["air"], "aliases": ["轰炸", "bomber"] },
+        "transport": { "group": "air", "label": "运输机", "entityKinds": ["air"], "aliases": ["运输机", "运输", "transport"] },
+        "tanker": { "group": "air", "label": "加油机", "entityKinds": ["air"], "aliases": ["加油机", "加油", "tanker"] },
+        "helicopter": { "group": "air", "label": "直升机", "entityKinds": ["air"], "aliases": ["直升机", "直升", "helicopter"] },
+        "uav": { "group": "air", "label": "无人机", "entityKinds": ["air"], "aliases": ["无人机", "无人", "uav"] },
+        "carrier": { "group": "sea_surface", "label": "航空母舰", "entityKinds": ["sea_surface"], "aliases": ["航母", "航空母舰", "carrier"] },
+        "destroyer": { "group": "sea_surface", "label": "驱逐舰", "entityKinds": ["sea_surface"], "aliases": ["驱逐舰", "destroyer"] },
+        "frigate": { "group": "sea_surface", "label": "护卫舰", "entityKinds": ["sea_surface"], "aliases": ["护卫舰", "frigate"] },
+        "amphibious": { "group": "sea_surface", "label": "两栖舰", "entityKinds": ["sea_surface"], "aliases": ["两栖舰", "登陆舰", "amphibious"] },
+        "supply_ship": { "group": "sea_surface", "label": "补给舰", "entityKinds": ["sea_surface"], "aliases": ["补给舰", "supply ship"] },
+        "patrol_boat": { "group": "sea_surface", "label": "巡逻艇", "entityKinds": ["sea_surface"], "aliases": ["巡逻艇", "patrol boat"] },
+        "submarine": { "group": "sea_subsurface", "label": "潜艇", "entityKinds": ["sea_subsurface"], "aliases": ["潜艇", "submarine"] },
+        "uuv": { "group": "sea_subsurface", "label": "无人潜航器", "entityKinds": ["sea_subsurface"], "aliases": ["无人潜航器", "uuv"] },
+        "infantry": { "group": "land", "label": "步兵", "entityKinds": ["land_unit"], "aliases": ["步兵", "infantry"] },
+        "armor": { "group": "land", "label": "装甲兵", "entityKinds": ["land_unit", "land_equipment"], "aliases": ["装甲", "坦克", "armor"] },
+        "artillery": { "group": "land", "label": "炮兵", "entityKinds": ["land_unit", "land_equipment"], "aliases": ["炮兵", "火炮", "artillery"] },
+        "air_defense": { "group": "land", "label": "防空兵", "entityKinds": ["land_unit", "land_equipment"], "aliases": ["防空兵", "防空连", "air defense"] },
+        "engineer": { "group": "land", "label": "工兵", "entityKinds": ["land_unit"], "aliases": ["工兵", "engineer"] },
+        "signal": { "group": "land", "label": "通信兵", "entityKinds": ["land_unit"], "aliases": ["通信兵", "signal"] },
+        "logistics": { "group": "land", "label": "后勤", "entityKinds": ["land_unit"], "aliases": ["后勤", "logistics"] },
+        "medical": { "group": "land", "label": "医疗", "entityKinds": ["land_unit"], "aliases": ["医疗", "卫生", "medical"] },
+        "hq": { "group": "land", "label": "指挥机构", "entityKinds": ["land_unit", "organization"], "aliases": ["指挥机构", "指挥部", "hq"] },
+        "base": { "group": "installation", "label": "基地", "entityKinds": ["base", "installation", "ground_facility"], "aliases": ["基地", "base"] },
+        "sam": { "group": "installation", "label": "防空导弹阵地", "entityKinds": ["installation", "ground_facility"], "aliases": ["防空", "防空阵地", "sam"] },
+        "radar": { "group": "installation", "label": "雷达站", "entityKinds": ["installation", "sensor", "ground_facility"], "aliases": ["雷达", "radar"] },
+        "coastal": { "group": "installation", "label": "岸舰导弹阵地", "entityKinds": ["installation", "ground_facility"], "aliases": ["岸舰", "coastal"] },
+        "flag": { "group": "installation", "label": "指挥所", "entityKinds": ["installation", "organization", "ground_facility"], "aliases": ["指挥", "flag"] },
+        "depot": { "group": "installation", "label": "仓库", "entityKinds": ["installation", "ground_facility"], "aliases": ["弹药", "仓库", "depot"] },
+        "fuel": { "group": "installation", "label": "油库", "entityKinds": ["installation", "ground_facility"], "aliases": ["燃油", "油库", "fuel"] },
+        "anchor": { "group": "installation", "label": "港口", "entityKinds": ["installation", "sea_surface"], "aliases": ["港口", "港", "anchor"] },
+        "runway": { "group": "installation", "label": "机场跑道", "entityKinds": ["installation", "base"], "aliases": ["跑道", "runway"] },
+        "tower": { "group": "installation", "label": "通信塔", "entityKinds": ["installation", "sensor"], "aliases": ["通信", "中继", "tower"] },
+        "airbase": { "group": "installation", "label": "机场", "entityKinds": ["installation", "base"], "aliases": ["机场", "airbase"] },
+        "naval_base": { "group": "installation", "label": "海军基地", "entityKinds": ["installation", "base"], "aliases": ["海军基地", "军港", "naval base"] },
+        "missile_site": { "group": "installation", "label": "导弹阵地", "entityKinds": ["installation", "ground_facility"], "aliases": ["导弹阵地", "发射阵地", "missile site"] },
+        "command_post": { "group": "installation", "label": "指挥所", "entityKinds": ["installation", "organization"], "aliases": ["指挥所", "command post"] },
+        "hospital": { "group": "installation", "label": "医院", "entityKinds": ["installation", "ground_facility"], "aliases": ["医院", "hospital"] },
+        "satellite": { "group": "space", "label": "卫星", "entityKinds": ["space"], "aliases": ["卫星", "satellite"] },
+        "boom": { "group": "event", "label": "打击事件", "entityKinds": ["event", "task"], "aliases": ["打击", "boom"] },
+        "cross": { "group": "event", "label": "摧毁/坠毁", "entityKinds": ["event"], "aliases": ["摧毁", "坠毁", "cross"] },
+        "magnifier": { "group": "event", "label": "侦察发现", "entityKinds": ["event"], "aliases": ["侦察发现", "magnifier"] },
+        "cyber": { "group": "event", "label": "网络事件", "entityKinds": ["event"], "aliases": ["网络", "cyber"] },
+        "jamming": { "group": "event", "label": "干扰事件", "entityKinds": ["event"], "aliases": ["干扰", "jamming"] },
+        "warning": { "group": "event", "label": "告警事件", "entityKinds": ["event"], "aliases": ["告警", "预警事件", "warning"] },
+        "ring": { "group": "generic", "label": "范围", "entityKinds": [], "aliases": ["范围", "区域", "ring"] },
+        "dot": { "group": "generic", "label": "圆点", "entityKinds": [], "aliases": ["圆点", "dot"] },
+        "square": { "group": "generic", "label": "方框", "entityKinds": [], "aliases": ["方框", "square"] },
+        "diamond": { "group": "generic", "label": "菱形", "entityKinds": [], "aliases": ["菱形", "diamond"] },
+        "triangle": { "group": "generic", "label": "三角", "entityKinds": [], "aliases": ["三角", "triangle"] },
+        "hex": { "group": "generic", "label": "六边形", "entityKinds": [], "aliases": ["六边形", "hex"] },
+        "boat": { "group": "generic", "label": "船形", "entityKinds": [], "aliases": ["船形", "boat"] },
+        "source": { "group": "generic", "label": "信号源", "entityKinds": [], "aliases": ["信号源", "source"] }
+      }
     },
     "valueMap": {
       "description": "值映射：原始值 → 规范值（规范值可继续作为阵营色等下游判定的键）",
@@ -25,6 +105,18 @@
         "type": "string",
         "minLength": 1,
         "maxLength": 64
+      }
+    },
+    "valueStyle": {
+      "description": "单个规范值的视觉样式（颜色/角标/叠加），未声明时回落内置样式",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "color": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "badge": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "overlayCross": { "type": "boolean" },
+        "dim": { "type": "boolean" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 64 }
       }
     },
     "datasetSemantic": {
@@ -54,6 +146,63 @@
             "latColumn": { "type": "string", "minLength": 1, "maxLength": 200 },
             "radiusColumn": { "type": "string", "minLength": 1, "maxLength": 200 }
           }
+        },
+        "coordPairs": {
+          "description": "多组坐标声明（如起点/终点）。多组时各组成点，或在规划为航迹时连成起终点线段；未声明时按列名启发式。",
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["lngColumn", "latColumn"],
+            "properties": {
+              "name": { "type": "string", "maxLength": 64 },
+              "lngColumn": { "type": "string", "minLength": 1, "maxLength": 200 },
+              "latColumn": { "type": "string", "minLength": 1, "maxLength": 200 }
+            }
+          }
+        },
+        "pathSpec": {
+          "description": "轨迹几何声明：一行一条轨迹（JSON 点数组 / WKT / GeoJSON / 起终点连线）。未声明时按逐点长表处理。",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": { "type": "string", "enum": ["json_array", "wkt", "geojson", "from_to"] },
+            "column": {
+              "description": "几何列（json_array/wkt/geojson 必填；可用字段角色 path 代替）",
+              "type": "string", "minLength": 1, "maxLength": 200
+            },
+            "pointKeys": {
+              "description": "点对象字段名映射（可选，缺省自动识别 lng/lat/seq/time）",
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "lng": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "lat": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "seq": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "time": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "label": { "type": "string", "minLength": 1, "maxLength": 64 }
+              }
+            },
+            "fromPairIndex": { "type": "integer", "minimum": 0 },
+            "toPairIndex": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "valueStyles": {
+          "description": "状态/阵营规范值 → 视觉样式（未声明回落内置 STATUS_STYLES/FACTION_COLORS）",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/valueStyle" }
+            },
+            "faction": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/valueStyle" }
+            }
+          }
         }
       }
     },
@@ -64,7 +213,11 @@
         "role": {
           "description": "字段角色，决定该列在取数/整形中的用途；status/altitude/speed/heading 为态势整形专用角色",
           "enum": ["id", "name", "time", "lng", "lat", "radius", "seq", "measure", "dimension",
-                   "status", "altitude", "speed", "heading"]
+                   "faction", "status", "altitude", "speed", "heading", "path"]
+        },
+        "radiusKind": {
+          "description": "半径类型：strike=打击范围，recon=侦察/探测范围（仅 role=radius 时有意义）",
+          "enum": ["strike", "recon"]
         },
         "symbol": { "$ref": "#/$defs/symbol" },
         "unit": { "type": "string", "minLength": 1, "maxLength": 32 },

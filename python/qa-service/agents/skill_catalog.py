@@ -44,6 +44,7 @@ from .skill_governance import (
     parse_skill_import,
     skill_permissions,
 )
+from .field_text import merge_field_texts
 
 
 logger = logging.getLogger("evaluation.skill_catalog")
@@ -1438,10 +1439,11 @@ def _dataset_score(dataset: Dict[str, Any], keywords: Iterable[str]) -> tuple[in
             if not isinstance(column, dict):
                 continue
             column_name = column.get("columnName") or column.get("name")
-            column_comment = (
-                column.get("comment")
-                or column.get("businessMeaning")
-                or column.get("annotation")
+            # 数据库注释、业务含义、人工备注合并后参与关键词匹配
+            column_comment = merge_field_texts(
+                column.get("comment"),
+                column.get("businessMeaning"),
+                column.get("annotation"),
             )
             if _field_matches_keyword(column_name, raw_keyword):
                 score = max(score, 55)

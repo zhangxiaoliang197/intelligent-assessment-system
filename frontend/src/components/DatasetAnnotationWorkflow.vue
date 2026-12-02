@@ -8,13 +8,6 @@
     class="wf-dialog"
     @closed="reset"
   >
-    <!-- 步骤条：3 步，第 1 步可跳过 -->
-    <el-steps :active="step" simple class="wf-steps">
-      <el-step title="识别" description="可选，AI 建议" />
-      <el-step title="注解" description="按需填写" />
-      <el-step title="校验保存" />
-    </el-steps>
-
     <div class="wf-meta">
       <span>数据源：<b>{{ databaseName }}</b></span>
       <span>数据表：<b>{{ dataset?.tableName || '-' }}</b></span>
@@ -23,229 +16,178 @@
       <el-tag v-if="structureError" type="warning" size="small">{{ structureError }}</el-tag>
     </div>
 
-    <!-- ── 步骤 1：识别（可选）── -->
-    <div v-show="step === 0" class="wf-body">
-      <el-alert
-        type="info"
-        :closable="false"
-        show-icon
-        title="打开弹框不会自动调用 AI；需要建议时请手动点击「生成建议」。不生成也可以直接进入下一步手工填写。"
-      />
-      <div class="wf-toolbar">
-        <el-button size="small" :loading="loading" @click="loadStructure">刷新表结构</el-button>
-        <el-button size="small" type="primary" :loading="draftGenerating" @click="generateDrafts">
-          生成建议
-        </el-button>
-        <el-button size="small" @click="step = 1">跳过识别</el-button>
-        <span class="wf-hint">建议只写入本地表单，不会直接生效</span>
-      </div>
-
-      <el-table :data="columns" size="small" stripe max-height="240" class="wf-table">
-        <el-table-column prop="columnName" label="字段" width="170" />
-        <el-table-column prop="dataType" label="类型" width="120" />
-        <el-table-column prop="comment" label="数据库注释" min-width="200" />
-        <el-table-column label="当前角色" width="120">
-          <template #default="{ row }">{{ roleLabel(row.role) || '未设置' }}</template>
-        </el-table-column>
-      </el-table>
-
-      <div class="wf-section-title">
-        AI 建议
-        <span class="wf-hint" v-if="!drafts.length">暂无建议，点上方「生成建议」</span>
-      </div>
-
-      <el-empty v-if="!drafts.length" description="暂无待审草稿" :image-size="60" />
-      <div v-for="item in drafts" :key="item.id" :class="['wf-card', { 'wf-card-ignored': ignoredIds.includes(item.id) }]">
-        <div class="wf-card-head">
-          <el-tag size="small" effect="plain" :type="item.scope === 'dataset' ? 'warning' : 'info'">
-            {{ item.scope === 'dataset' ? '数据集级' : `字段 ${item.columnName}` }}
-          </el-tag>
-          <el-tag v-if="adoptedIds.includes(item.id)" size="small" type="success">已采纳</el-tag>
-          <el-tag v-if="ignoredIds.includes(item.id)" size="small" type="info">已忽略</el-tag>
-          <span class="wf-hint">来源 {{ item.source }}｜模型 {{ item.model || '-' }}</span>
-          <div class="wf-card-actions">
-            <el-button size="small" type="success" plain :disabled="hasIssues(item) || ignoredIds.includes(item.id)"
-                       @click="adoptDraft(item)">采纳</el-button>
-            <el-button size="small" plain :disabled="ignoredIds.includes(item.id)"
-                       @click="ignoreDraft(item)">忽略</el-button>
-          </div>
-        </div>
-        <div class="wf-card-body">
-          <div v-for="(line, idx) in draftSummary(item)" :key="idx" class="wf-line">・{{ line }}</div>
-          <div v-if="draftSamples(item).length" class="wf-line wf-hint">
-            真实取值：{{ draftSamples(item).join('、') }}
-          </div>
-          <div v-if="hasIssues(item)" class="wf-error">
-            <div v-for="(issue, idx) in parseList(item.issuesJson)" :key="idx">✕ {{ issue }}</div>
-          </div>
-          <div v-for="(warn, idx) in parseList(item.warningsJson)" :key="'w' + idx" class="wf-warn">! {{ warn }}</div>
-        </div>
-        <el-collapse class="wf-json">
-          <el-collapse-item title="技术详情（JSON）">
-            <pre>{{ prettyJson(item.draftJson) }}</pre>
-          </el-collapse-item>
-        </el-collapse>
-      </div>
-    </div>
-
-    <!-- ── 步骤 2：注解 ── -->
-    <div v-show="step === 1" class="wf-body wf-two-col">
+    <!-- 注解：单页，修改后点右下角「应用」 -->
+    <div class="wf-body">
       <div class="wf-left">
-        <div class="wf-toolbar">
-          <el-radio-group v-model="fieldFilter" size="small">
-            <el-radio-button label="focus">需关注</el-radio-button>
-            <el-radio-button label="all">全部字段</el-radio-button>
-          </el-radio-group>
-          <span class="wf-hint">默认只列已设置、有建议或有告警的字段</span>
+        <!-- 数据集级信息：描述 + 语义注解（整表级，非单个字段） -->
+        <div class="ds-meta-card">
+          <div class="ds-meta-head">
+            <span class="ds-meta-title">数据集信息</span>
+            <span class="wf-hint">整表级 · 首次进入自动 AI 补充缺失项</span>
+            <el-button size="small" text type="primary" :loading="dsAiSuggesting"
+                       @click="autoSuggestDataset()">AI 补充</el-button>
+          </div>
+          <div class="ds-meta-row">
+            <label class="ds-meta-label">描述</label>
+            <el-input v-model="dsDescription" size="small" type="textarea" :rows="2"
+                      placeholder="这张表记录什么业务事实（如：红蓝双方飞机逐点航迹明细）" />
+          </div>
+          <div class="ds-meta-row ds-meta-grid">
+            <label class="ds-meta-label">实体大类</label>
+            <el-select v-model="dsSemantic.entityKind" size="small" clearable placeholder="未设置">
+              <el-option v-for="e in ENTITY_KIND_OPTIONS" :key="e.value" :label="e.label" :value="e.value" />
+            </el-select>
+            <label class="ds-meta-label">默认符号</label>
+            <el-select v-model="dsSemantic.symbolDefault" size="small" clearable placeholder="默认">
+              <el-option-group v-for="g in SYMBOL_GROUPS" :key="g.key" :label="g.label">
+                <el-option v-for="s in g.options" :key="s.value" :label="s.label" :value="s.value" />
+              </el-option-group>
+            </el-select>
+            <label class="ds-meta-label">事件时间列</label>
+            <el-select v-model="dsSemantic.eventTimeColumn" size="small" clearable filterable placeholder="自动识别">
+              <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
+            </el-select>
+          </div>
+          <div class="ds-meta-row ds-meta-grid">
+            <label class="ds-meta-label">航迹拆分键</label>
+            <el-select v-model="dsSemantic.trackGroupKey" size="small" multiple collapse-tags clearable
+                       placeholder="实体ID + 任务列">
+              <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
+            </el-select>
+            <label class="ds-meta-label">经度</label>
+            <el-select v-model="dsSemantic.geometry.lngColumn" size="small" clearable filterable placeholder="自动">
+              <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
+            </el-select>
+            <label class="ds-meta-label">纬度</label>
+            <el-select v-model="dsSemantic.geometry.latColumn" size="small" clearable filterable placeholder="自动">
+              <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
+            </el-select>
+            <label class="ds-meta-label">半径</label>
+            <el-select v-model="dsSemantic.geometry.radiusColumn" size="small" clearable filterable placeholder="可选">
+              <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
+            </el-select>
+          </div>
+          <div class="ds-meta-row ds-meta-grid">
+            <label class="ds-meta-label">轨迹几何</label>
+            <el-select v-model="dsSemantic.pathSpec.mode" size="small" placeholder="不启用">
+              <el-option v-for="m in PATH_MODE_OPTIONS" :key="m.value" :label="m.label" :value="m.value" />
+            </el-select>
+            <template v-if="dsSemantic.pathSpec.mode && dsSemantic.pathSpec.mode !== 'from_to'">
+              <label class="ds-meta-label">几何列</label>
+              <el-select v-model="dsSemantic.pathSpec.column" size="small" clearable filterable
+                         placeholder="含轨迹的 JSON/WKT/GeoJSON 列">
+                <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
+              </el-select>
+            </template>
+            <template v-if="dsSemantic.pathSpec.mode === 'json_array'">
+              <label class="ds-meta-label">经度键</label>
+              <el-input v-model="dsSemantic.pathSpec.pointKeys.lng" size="small"
+                        placeholder="自动识别" style="width:120px" />
+              <label class="ds-meta-label">纬度键</label>
+              <el-input v-model="dsSemantic.pathSpec.pointKeys.lat" size="small"
+                        placeholder="自动识别" style="width:120px" />
+            </template>
+          </div>
+          <div v-if="dsAiSuggesting" class="wf-hint">AI 正在补充数据集描述与语义…</div>
         </div>
-        <el-table :data="visibleColumns" size="small" stripe max-height="440" class="wf-table">
-          <el-table-column label="字段" width="150">
+        <el-alert v-if="meaningHint" :title="meaningHint" type="info" :closable="false"
+                  show-icon style="margin-bottom:8px" />
+        <div class="wf-toolbar">
+          <el-input v-model="fieldKeyword" size="small" placeholder="搜索字段/含义/备注"
+                    clearable style="width:180px" />
+          <el-radio-group v-model="fieldFilter" size="small">
+            <el-radio-button label="all">全部字段</el-radio-button>
+            <el-radio-button label="focus">需关注</el-radio-button>
+          </el-radio-group>
+          <el-button size="small" :loading="meaningSuggesting" @click="refreshMeanings">
+            AI 补充缺失含义/角色
+          </el-button>
+          <el-button size="small" :loading="loading" @click="loadStructure">刷新表结构</el-button>
+          <el-switch v-model="showAdvancedMapping" size="small" active-text="高级：值映射"
+                     style="margin-left:auto" />
+          <span v-if="meaningSuggesting" class="wf-hint">AI 正在根据字段名、现有含义与真实取值补充缺失含义/角色…</span>
+        </div>
+        <el-table :data="visibleColumns" row-key="columnName" size="small" stripe max-height="470" class="wf-table">
+          <el-table-column label="字段名称" width="160">
             <template #default="{ row }">
-              <div>{{ row.columnName }}</div>
+              <div style="display:flex;align-items:center;gap:4px">
+                <span>{{ row.columnName }}</span>
+                <el-tooltip v-if="columnWarningText(row)" :content="columnWarningText(row)" placement="top">
+                  <span class="wf-warn" style="cursor:help">!</span>
+                </el-tooltip>
+              </div>
               <div class="wf-hint">{{ row.comment }}</div>
             </template>
           </el-table-column>
-          <el-table-column label="角色" width="150">
+          <el-table-column prop="dataType" label="数据类型" width="120" />
+          <el-table-column label="字段含义" min-width="240">
             <template #default="{ row }">
-              <el-select v-model="row.role" size="small" clearable placeholder="未设置"
-                         style="width:100%" @change="markDirty(row)">
-                <el-option v-for="r in ROLE_OPTIONS" :key="r.value" :label="r.label" :value="r.value" />
-              </el-select>
+              <el-input v-model="row.businessMeaning" size="small" placeholder="AI / Excel / 人工填写"
+                        @input="onMeaningInput(row)" />
             </template>
           </el-table-column>
-          <el-table-column label="值映射/别名" width="130">
+          <el-table-column label="AI 猜角色" width="190">
             <template #default="{ row }">
-              <el-button size="small" text type="primary" @click="openMapping(row)">
+              <div style="display:flex;align-items:center;gap:4px">
+                <el-tooltip :content="roleDesc(row.role)" placement="top">
+                  <el-select v-model="row.role" size="small" clearable placeholder="未设置" style="flex:1"
+                             @change="onRoleChange(row)">
+                    <el-option v-for="r in ROLE_OPTIONS" :key="r.value" :label="r.label" :value="r.value">
+                      <span :title="r.desc">{{ r.label }}</span>
+                    </el-option>
+                  </el-select>
+                </el-tooltip>
+                <el-tag v-if="row.roleSource === 'ai'" size="small" type="warning" effect="plain"
+                        :title="row.aiReason || 'AI 推断'">AI</el-tag>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="圈类型" width="130">
+            <template #default="{ row }">
+              <el-select v-if="row.role === 'radius'" v-model="row.radiusKind" size="small"
+                         clearable placeholder="未指定" @change="markDirty(row)">
+                <el-option label="打击范围" value="strike" />
+                <el-option label="侦察范围" value="recon" />
+              </el-select>
+              <span v-else class="wf-hint">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="来源" width="86">
+            <template #default="{ row }">
+              <el-tag size="small" effect="plain" :type="sourceTagType(row.meaningSource)"
+                      :title="row.meaningSource === 'ai' ? (row.aiReason || 'AI 依据未记录') : ''">
+                {{ sourceLabel(row.meaningSource) }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="备注" min-width="160">
+            <template #default="{ row }">
+              <el-input v-model="row.annotation" size="small" placeholder="可写来源说明"
+                        @input="onRemarkInput(row)" />
+            </template>
+          </el-table-column>
+          <el-table-column v-if="showMappingColumn" label="值映射" width="96">
+            <template #default="{ row }">
+              <el-button v-if="isMappingCandidate(row)" size="small" text type="primary" @click="openMapping(row)">
                 编辑<template v-if="Object.keys(row.values).length">（{{ Object.keys(row.values).length }}）</template>
               </el-button>
+              <span v-else class="wf-hint">不适用</span>
             </template>
           </el-table-column>
           <el-table-column label="符号" width="120">
             <template #default="{ row }">
               <el-select v-model="row.symbol" size="small" clearable placeholder="默认" style="width:100%"
                          @change="markDirty(row)">
-                <el-option v-for="s in SYMBOL_OPTIONS" :key="s.value" :label="s.label" :value="s.value" />
+                <el-option-group v-for="g in SYMBOL_GROUPS" :key="g.key" :label="g.label">
+                  <el-option v-for="s in g.options" :key="s.value" :label="s.label" :value="s.value" />
+                </el-option-group>
               </el-select>
-            </template>
-          </el-table-column>
-          <el-table-column label="单位" width="90">
-            <template #default="{ row }">
-              <el-input v-model="row.unit" size="small" placeholder="如 km" @change="markDirty(row)" />
-            </template>
-          </el-table-column>
-          <el-table-column label="提示" min-width="160">
-            <template #default="{ row }">
-              <div v-for="(warn, idx) in columnWarnings(row)" :key="idx" class="wf-warn">! {{ warn }}</div>
             </template>
           </el-table-column>
         </el-table>
-        <el-empty v-if="!visibleColumns.length" description="没有需要关注的字段，可切换「全部字段」" :image-size="60" />
+        <el-empty v-if="!visibleColumns.length" description="没有匹配的字段，可清空搜索或切换「全部字段」" :image-size="60" />
       </div>
 
-      <div class="wf-right">
-        <div class="wf-section-title">数据集语义</div>
-        <el-form label-width="92px" size="small">
-          <el-form-item label="实体大类">
-            <el-select v-model="semanticForm.entityKind" clearable placeholder="未设置" style="width:100%">
-              <el-option v-for="k in ENTITY_KIND_OPTIONS" :key="k.value" :label="k.label" :value="k.value" />
-            </el-select>
-          </el-form-item>
-          <el-form-item label="默认符号">
-            <el-select v-model="semanticForm.symbolDefault" clearable placeholder="未设置" style="width:100%">
-              <el-option v-for="s in SYMBOL_OPTIONS" :key="s.value" :label="s.label" :value="s.value" />
-            </el-select>
-          </el-form-item>
-
-          <template v-if="showGeo || showAllConfig">
-            <el-form-item label="经度列">
-              <el-select v-model="semanticForm.lngColumn" clearable placeholder="选择经度字段" style="width:100%">
-                <el-option v-for="c in geoCandidates" :key="c.columnName" :label="columnLabel(c)" :value="c.columnName" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="纬度列">
-              <el-select v-model="semanticForm.latColumn" clearable placeholder="选择纬度字段" style="width:100%">
-                <el-option v-for="c in latCandidates" :key="c.columnName" :label="columnLabel(c)" :value="c.columnName" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="半径列">
-              <el-select v-model="semanticForm.radiusColumn" clearable placeholder="可选" style="width:100%">
-                <el-option v-for="c in columns" :key="c.columnName" :label="columnLabel(c)" :value="c.columnName" />
-              </el-select>
-            </el-form-item>
-          </template>
-
-          <template v-if="showTime || showAllConfig">
-            <el-form-item label="事件时间">
-              <el-select v-model="semanticForm.eventTimeColumn" clearable placeholder="选择事件时间列" style="width:100%">
-                <el-option v-for="c in timeCandidates" :key="c.columnName" :label="columnLabel(c)" :value="c.columnName" />
-              </el-select>
-            </el-form-item>
-          </template>
-
-          <template v-if="showTrack || showAllConfig">
-            <el-form-item label="航迹拆分键">
-              <el-select v-model="semanticForm.trackGroupKey" multiple clearable placeholder="实体编号 + 任务编号"
-                         style="width:100%">
-                <el-option v-for="c in idCandidates" :key="c.columnName" :label="columnLabel(c)" :value="c.columnName" />
-              </el-select>
-            </el-form-item>
-          </template>
-
-          <el-form-item label="配置范围">
-            <el-switch v-model="showAllConfig" size="small" active-text="显示全部项" inactive-text="仅显示推荐项" />
-          </el-form-item>
-          <el-form-item v-if="!showGeo && !showAllConfig" label="坐标">
-            <span class="wf-hint">未发现坐标候选列，可打开「显示全部项」手动选择</span>
-          </el-form-item>
-        </el-form>
-
-        <div class="wf-preview">
-          <div class="wf-section-title">配置预览</div>
-          <div v-if="semanticForm.lngColumn && semanticForm.latColumn" class="wf-line">
-            地图：按坐标标点（{{ semanticForm.lngColumn }} / {{ semanticForm.latColumn }}）
-          </div>
-          <div v-else class="wf-line wf-hint">未配置坐标，页面不会出现地图</div>
-          <div v-if="semanticForm.eventTimeColumn" class="wf-line">
-            时间轴：按 {{ semanticForm.eventTimeColumn }} 聚合
-          </div>
-          <div v-if="semanticForm.entityKind" class="wf-line">
-            实体：{{ entityKindLabel(semanticForm.entityKind) }}
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- ── 步骤 3：校验与保存 ── -->
-    <div v-show="step === 2" class="wf-body">
-      <div class="wf-toolbar">
-        <el-button size="small" :loading="validating" @click="validateAnnotations">校验</el-button>
-        <span class="wf-hint">校验不通过的结构错误会阻止保存</span>
-      </div>
-
-      <el-alert v-if="expired" type="warning" :closable="false" show-icon
-                title="表结构自上次校验后已变化，建议复核注解" />
-      <div v-for="(err, idx) in validateErrors" :key="'e' + idx" class="wf-error">✕ {{ err }}</div>
-      <div v-for="(warn, idx) in validateWarnings" :key="'w' + idx" class="wf-warn">! {{ warn }}</div>
-
-      <div class="wf-section-title">保存前差异</div>
-      <div class="wf-line">
-        字段：修改 {{ diff.changed }} 个、新增 {{ diff.added }} 个、清除 {{ diff.cleared }} 个；
-        数据集语义：{{ diff.semanticChanged ? '有变更' : '未变更' }}
-      </div>
-      <div v-if="adoptedIds.length" class="wf-line wf-warn">
-        本次采纳了 {{ adoptedIds.length }} 条 AI 建议，保存时会先通过对应草稿
-      </div>
-
-      <el-collapse class="wf-json">
-        <el-collapse-item title="技术详情（JSON）">
-          <div class="wf-hint">数据集语义（保存时将写入）：</div>
-          <pre>{{ prettyJson(buildDatasetSemantic()) }}</pre>
-          <div class="wf-hint" style="margin-top:8px">字段语义：</div>
-          <pre>{{ fieldJsonPreview }}</pre>
-          <el-input v-model="datasetJsonDraft" type="textarea" :rows="4" placeholder="可编辑数据集语义 JSON 后点「按 JSON 应用」" />
-          <el-button size="small" style="margin-top:6px" @click="applyDatasetJson">按 JSON 应用</el-button>
-        </el-collapse-item>
-      </el-collapse>
     </div>
 
     <!-- 值映射编辑弹窗 -->
@@ -289,9 +231,7 @@
 
     <template #footer>
       <el-button @click="visible = false">取消</el-button>
-      <el-button v-if="step > 0" @click="step -= 1">上一步</el-button>
-      <el-button v-if="step < 2" type="primary" @click="step += 1">下一步</el-button>
-      <el-button v-if="step === 2" type="primary" :loading="saving" @click="saveAll">保存</el-button>
+      <el-button type="primary" :loading="saving" @click="saveAll">应用</el-button>
     </template>
   </el-dialog>
 </template>
@@ -299,9 +239,10 @@
 <script setup lang="ts">
 // 数据集注解工作流：3 步（识别可跳过）→ 注解 → 校验保存。
 // 打开时不自动调用 AI；AI 建议只写入本地表单，不直接生效。
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '@/services/api'
+import { SYMBOL_GROUPS, ENTITY_KIND_OPTIONS } from '@/utils/symbolCatalog'
 
 const props = defineProps<{
   modelValue: boolean
@@ -315,59 +256,33 @@ const emit = defineEmits<{
 
 // ── 常量：与 semantic-schema.json 保持一致 ──
 const ROLE_OPTIONS = [
-  { label: '标识', value: 'id' },
-  { label: '名称', value: 'name' },
-  { label: '时间', value: 'time' },
-  { label: '经度', value: 'lng' },
-  { label: '纬度', value: 'lat' },
-  { label: '半径', value: 'radius' },
-  { label: '序号', value: 'seq' },
-  { label: '度量', value: 'measure' },
-  { label: '维度', value: 'dimension' },
-  { label: '状态', value: 'status' },
-  { label: '高度', value: 'altitude' },
-  { label: '速度', value: 'speed' },
-  { label: '航向', value: 'heading' },
+  { label: '标识', value: 'id', desc: '唯一标识列：用于分组、去重与航迹拆分（如设备编号、目标 ID）' },
+  { label: '名称', value: 'name', desc: '可读名称列：图上标注与图例展示用（如呼号、目标名称）' },
+  { label: '时间', value: 'time', desc: '事件时间列：时间轴与回放按它排序聚合' },
+  { label: '经度', value: 'lng', desc: '经度坐标：地图定位必需，取值一般在 -180 ~ 180' },
+  { label: '纬度', value: 'lat', desc: '纬度坐标：地图定位必需，取值一般在 -90 ~ 90' },
+  { label: '半径', value: 'radius', desc: '半径/覆盖范围（公里）：用于绘制能力圈、打击圈' },
+  { label: '序号', value: 'seq', desc: '航迹点序号：同一实体按它排序串成航线' },
+  { label: '度量', value: 'measure', desc: '数值度量：可聚合的指标值（如得分、数量、命中率）' },
+  { label: '维度', value: 'dimension', desc: '分类维度：用于分组统计的枚举/文本列（如类型、区域）' },
+  { label: '阵营', value: 'faction', desc: '阵营/归属列：敌我、合作方等互斥分组，用于配色与筛选条' },
+  { label: '状态', value: 'status', desc: '状态列：映射为正常/告警/故障等三态视觉角标' },
+  { label: '高度', value: 'altitude', desc: '高度列：态势整形时用于符号与信息展示' },
+  { label: '速度', value: 'speed', desc: '速度列：态势整形时用于符号与信息展示' },
+  { label: '航向', value: 'heading', desc: '航向角列：态势整形时用于符号朝向' },
+  { label: '轨迹几何', value: 'path', desc: '轨迹几何列：JSON 点数组 / WKT / GeoJSON 线，一行一条轨迹' },
 ]
-
-const SYMBOL_OPTIONS = [
-  { label: '战斗机', value: 'fighter' }, { label: '预警机', value: 'awacs' },
-  { label: '侦察机', value: 'recon' }, { label: '轰炸机', value: 'bomber' },
-  { label: '基地', value: 'base' }, { label: '防空阵地', value: 'sam' },
-  { label: '雷达', value: 'radar' }, { label: '岸舰阵地', value: 'coastal' },
-  { label: '指挥所', value: 'flag' }, { label: '仓库', value: 'depot' },
-  { label: '油库', value: 'fuel' }, { label: '港口', value: 'anchor' },
-  { label: '机场跑道', value: 'runway' }, { label: '通信塔', value: 'tower' },
-  { label: '打击', value: 'boom' }, { label: '摧毁', value: 'cross' },
-  { label: '侦察发现', value: 'magnifier' }, { label: '范围', value: 'ring' },
-  { label: '圆点', value: 'dot' },
-]
-
-// 实体大类：原有 4 类 + 新增 6 类
-const ENTITY_KIND_OPTIONS = [
-  { label: '空中目标', value: 'air' },
-  { label: '基地', value: 'base' },
-  { label: '地面设施', value: 'ground_facility' },
-  { label: '部队单位', value: 'unit' },
-  { label: '人员', value: 'person' },
-  { label: '组织机构', value: 'organization' },
-  { label: '任务/行动', value: 'task' },
-  { label: '区域', value: 'area' },
-  { label: '物资/装备', value: 'resource' },
-  { label: '其他', value: 'other' },
-]
-
-// 画像内部类型 → 注解可选值（避免把 platform_air 等内部值写进注解）
-const KIND_COMPAT: Record<string, string> = {
-  platform_air: 'air', platform_ground: 'other', platform_sea: 'other',
-  facility: 'ground_facility', sensor: 'ground_facility',
-  unit: 'unit', person: 'person', organization: 'organization',
-  task: 'task', area: 'area', resource: 'resource',
-  event: 'other', target: 'other', threat: 'other', other: 'other',
-  air: 'air', base: 'base', ground_facility: 'ground_facility',
-}
 
 const MAPPING_PRESETS = ['红方', '蓝方', '我方', '敌方', '中立', '未知']
+
+/** 数据集级「轨迹几何」解析方式（一行一条轨迹） */
+const PATH_MODE_OPTIONS = [
+  { label: '不启用', value: '' },
+  { label: 'JSON 点数组', value: 'json_array' },
+  { label: 'WKT 线', value: 'wkt' },
+  { label: 'GeoJSON 线', value: 'geojson' },
+  { label: '起终点连线', value: 'from_to' },
+]
 
 interface ColumnRow {
   columnName: string
@@ -377,10 +292,17 @@ interface ColumnRow {
   isNullable: boolean
   annotation: string
   businessMeaning: string
+  /** 含义来源：manual / excel / ai / 空 */
+  meaningSource: string
+  /** AI 补充时的依据（展示用，不落库） */
+  aiReason: string
   dataCategory: string
   role: string
+  /** 半径类型（仅 role=radius）：strike / recon / 空 */
+  radiusKind: string
+  /** 角色来源：ai / manual / 空 */
+  roleSource: string
   symbol: string
-  unit: string
   values: Record<string, string>
   synonyms: Record<string, string>
   rawSemantic: Record<string, any>
@@ -390,10 +312,21 @@ interface ColumnRow {
 }
 
 // ── 基础状态 ──
-const step = ref(0)
 const loading = ref(false)
 const structureError = ref('')
 const columns = ref<ColumnRow[]>([])
+/** 数据集级描述（整表级，独立于字段注解） */
+const dsDescription = ref('')
+/** 数据集级语义注解（对应数据集 semanticJson） */
+const dsSemantic = ref<any>({
+  entityKind: '', symbolDefault: '', trackGroupKey: [] as string[],
+  eventTimeColumn: '', geometry: { lngColumn: '', latColumn: '', radiusColumn: '' },
+  pathSpec: { mode: '', column: '' },
+})
+/** 原始数据集语义：保存时保留表单未覆盖的键（如 valueStyles），避免被清掉 */
+const dsRawSemantic = ref<Record<string, any>>({})
+const dsAiSuggesting = ref(false)
+const columnNames = computed(() => columns.value.map((c) => c.columnName))
 const datasetTitle = computed(() => props.dataset?.name || props.dataset?.tableName || '')
 const databaseName = computed(() => {
   const db = (props.databases || []).find((d: any) => d.id === props.dataset?.databaseId)
@@ -409,36 +342,23 @@ const visible = computed({
   set: (value: boolean) => emit('update:modelValue', value),
 })
 
-// ── 数据集语义表单 ──
-const semanticForm = reactive({
-  entityKind: '',
-  symbolDefault: '',
-  eventTimeColumn: '',
-  trackGroupKey: [] as string[],
-  lngColumn: '',
-  latColumn: '',
-  radiusColumn: '',
-})
-const rawDatasetSemantic = ref<Record<string, any>>({})
-const rawDatasetText = ref('')
-const datasetJsonDraft = ref('')
-const showAllConfig = ref(false)
-
 // ── 字段筛选 ──
-const fieldFilter = ref<'focus' | 'all'>('focus')
+const fieldFilter = ref<'focus' | 'all'>('all')
+/** 字段/含义关键字过滤 */
+const fieldKeyword = ref('')
+/** AI 含义补充进行中（不阻塞表格渲染） */
+const meaningSuggesting = ref(false)
+const autoSuggested = ref(false)
+/** AI 无法补充时的轻提示（如未配置大模型） */
+const meaningHint = ref('')
+/** 高级项：值映射默认隐藏，仅枚举候选列或已配置过时展示 */
+const showAdvancedMapping = ref(false)
+const hasAnyMapping = computed(() =>
+  columns.value.some((c) => Object.keys(c.values || {}).length || Object.keys(c.synonyms || {}).length))
+const showMappingColumn = computed(() => showAdvancedMapping.value || hasAnyMapping.value)
 
-// ── AI 草稿 ──
-const drafts = ref<any[]>([])
-const adoptedIds = ref<string[]>([])
-const ignoredIds = ref<string[]>([])
-const draftGenerating = ref(false)
-
-// ── 校验与保存 ──
-const validating = ref(false)
+// ── 保存状态 ──
 const saving = ref(false)
-const validateErrors = ref<string[]>([])
-const validateWarnings = ref<string[]>([])
-const expired = ref(false)
 
 // ── 值映射弹窗 ──
 const mappingVisible = ref(false)
@@ -457,88 +377,164 @@ function safeParse(raw: any): Record<string, any> {
   }
 }
 
-function parseList(raw: any): string[] {
-  if (Array.isArray(raw)) return raw.map((item) => String(item))
-  if (!raw) return []
-  try {
-    const parsed = JSON.parse(String(raw))
-    return Array.isArray(parsed) ? parsed.map((item) => String(item)) : []
-  } catch {
-    return [String(raw)]
-  }
-}
-
-function prettyJson(raw: any): string {
-  const data = typeof raw === 'string' ? safeParse(raw) : raw
-  return JSON.stringify(data ?? {}, null, 2)
-}
-
-function roleLabel(role: string): string {
-  return ROLE_OPTIONS.find((item) => item.value === role)?.label || role || ''
-}
-
-function symbolLabel(symbol: string): string {
-  return SYMBOL_OPTIONS.find((item) => item.value === symbol)?.label || symbol || ''
-}
-
-function entityKindLabel(kind: string): string {
-  return ENTITY_KIND_OPTIONS.find((item) => item.value === kind)?.label || kind || ''
-}
-
-function columnLabel(col: ColumnRow): string {
-  return col.comment ? `${col.columnName}（${col.comment}）` : col.columnName
-}
-
-function normalizeKind(kind: any): string {
-  const value = String(kind || '').trim()
-  return KIND_COMPAT[value] || (ENTITY_KIND_OPTIONS.some((item) => item.value === value) ? value : '')
-}
-
 function reset() {
-  step.value = 0
   loading.value = false
   structureError.value = ''
   columns.value = []
-  drafts.value = []
-  adoptedIds.value = []
-  ignoredIds.value = []
-  validateErrors.value = []
-  validateWarnings.value = []
-  expired.value = false
-  showAllConfig.value = false
-  fieldFilter.value = 'focus'
+  fieldFilter.value = 'all'
+  fieldKeyword.value = ''
+  meaningSuggesting.value = false
+  autoSuggested.value = false
+  meaningHint.value = ''
+  showAdvancedMapping.value = false
   mappingVisible.value = false
   mappingColumn.value = null
   mappingRows.value = []
-  Object.assign(semanticForm, {
-    entityKind: '', symbolDefault: '', eventTimeColumn: '',
-    trackGroupKey: [], lngColumn: '', latColumn: '', radiusColumn: '',
-  })
-  rawDatasetSemantic.value = {}
-  rawDatasetText.value = ''
-  datasetJsonDraft.value = ''
+  dsAiSuggesting.value = false
+}
+
+// ── 数据集级：描述 + 语义注解 ──
+function initDatasetMeta() {
+  dsDescription.value = String(props.dataset?.description || '')
+  const parsed = safeParse(props.dataset?.semanticJson)
+  dsRawSemantic.value = parsed
+  const geo = (parsed.geometry && typeof parsed.geometry === 'object') ? parsed.geometry : {}
+  const ps = (parsed.pathSpec && typeof parsed.pathSpec === 'object') ? parsed.pathSpec : {}
+  dsSemantic.value = {
+    entityKind: String(parsed.entityKind || ''),
+    symbolDefault: String(parsed.symbolDefault || ''),
+    trackGroupKey: Array.isArray(parsed.trackGroupKey) ? [...parsed.trackGroupKey] : [],
+    eventTimeColumn: String(parsed.eventTimeColumn || ''),
+    geometry: {
+      lngColumn: String(geo.lngColumn || ''),
+      latColumn: String(geo.latColumn || ''),
+      radiusColumn: String(geo.radiusColumn || ''),
+    },
+    pathSpec: {
+      mode: String(ps.mode || ''),
+      column: String(ps.column || ''),
+      pointKeys: {
+        lng: String(ps.pointKeys?.lng || ''),
+        lat: String(ps.pointKeys?.lat || ''),
+      },
+      fromPairIndex: Number.isInteger(ps.fromPairIndex) ? ps.fromPairIndex : null,
+      toPairIndex: Number.isInteger(ps.toPairIndex) ? ps.toPairIndex : null,
+    },
+  }
+}
+
+/** 当前是否已有任意数据集级语义（用于判断是否需要 AI 补充） */
+function hasDatasetSemantic(): boolean {
+  const s = dsSemantic.value
+  return !!(s.entityKind || s.symbolDefault || s.eventTimeColumn
+    || (s.trackGroupKey && s.trackGroupKey.length)
+    || s.geometry?.lngColumn || s.geometry?.latColumn || s.geometry?.radiusColumn
+    || s.pathSpec?.mode)
+}
+
+/** 只填充空字段，绝不覆盖已有值；列名必须真实存在（防 AI 编造列） */
+function applyDatasetSemantic(parsed: Record<string, any>) {
+  if (!parsed || typeof parsed !== 'object') return
+  const s = dsSemantic.value
+  const resolveCol = (name: any): string => {
+    const target = String(name || '').trim().toLowerCase()
+    if (!target) return ''
+    return columnNames.value.find((c) => c.toLowerCase() === target) || ''
+  }
+  if (!s.entityKind && parsed.entityKind) s.entityKind = String(parsed.entityKind)
+  if (!s.symbolDefault && parsed.symbolDefault) s.symbolDefault = String(parsed.symbolDefault)
+  if (!s.eventTimeColumn) s.eventTimeColumn = resolveCol(parsed.eventTimeColumn)
+  if (!s.trackGroupKey || !s.trackGroupKey.length) {
+    if (Array.isArray(parsed.trackGroupKey)) {
+      s.trackGroupKey = parsed.trackGroupKey.map(resolveCol).filter(Boolean)
+    }
+  }
+  const geo = parsed.geometry && typeof parsed.geometry === 'object' ? parsed.geometry : {}
+  if (!s.geometry.lngColumn) s.geometry.lngColumn = resolveCol(geo.lngColumn)
+  if (!s.geometry.latColumn) s.geometry.latColumn = resolveCol(geo.latColumn)
+  if (!s.geometry.radiusColumn) s.geometry.radiusColumn = resolveCol(geo.radiusColumn)
+  // 轨迹几何建议：只填空值，列名必须真实存在（防 AI 编造列）
+  const ps = parsed.pathSpec && typeof parsed.pathSpec === 'object' ? parsed.pathSpec : {}
+  if (!s.pathSpec.mode && ps.mode) {
+    const known = PATH_MODE_OPTIONS.some((m) => m.value === String(ps.mode))
+    if (known) {
+      s.pathSpec.mode = String(ps.mode)
+      s.pathSpec.column = resolveCol(ps.column)
+      const keys = ps.pointKeys && typeof ps.pointKeys === 'object' ? ps.pointKeys : {}
+      s.pathSpec.pointKeys.lng = String(keys.lng || '')
+      s.pathSpec.pointKeys.lat = String(keys.lat || '')
+    }
+  }
+}
+
+/** 组装非空的数据集级 semanticJson 对象 */
+function buildDatasetSemantic(): Record<string, any> {
+  const s = dsSemantic.value
+  // 以原始语义为基底，保留表单未维护的键（如 valueStyles），再覆盖本表单负责的键
+  const out: Record<string, any> = { ...dsRawSemantic.value }
+  ;['entityKind', 'symbolDefault', 'trackGroupKey', 'eventTimeColumn', 'geometry', 'pathSpec']
+    .forEach((key) => { delete out[key] })
+  if (s.entityKind) out.entityKind = s.entityKind
+  if (s.symbolDefault) out.symbolDefault = s.symbolDefault
+  if (Array.isArray(s.trackGroupKey) && s.trackGroupKey.length) {
+    out.trackGroupKey = s.trackGroupKey.filter(Boolean)
+  }
+  if (s.eventTimeColumn) out.eventTimeColumn = s.eventTimeColumn
+  const geo: Record<string, any> = {}
+  if (s.geometry?.lngColumn) geo.lngColumn = s.geometry.lngColumn
+  if (s.geometry?.latColumn) geo.latColumn = s.geometry.latColumn
+  if (s.geometry?.radiusColumn) geo.radiusColumn = s.geometry.radiusColumn
+  if (Object.keys(geo).length) out.geometry = geo
+  const ps = s.pathSpec || {}
+  if (ps.mode) {
+    const spec: Record<string, any> = { mode: ps.mode }
+    if (ps.mode !== 'from_to' && ps.column) spec.column = ps.column
+    // 点对象键名映射：仅 JSON 点数组有意义；空值不写，走自动识别
+    if (ps.mode === 'json_array') {
+      const keys: Record<string, any> = {}
+      if (ps.pointKeys?.lng) keys.lng = ps.pointKeys.lng
+      if (ps.pointKeys?.lat) keys.lat = ps.pointKeys.lat
+      if (Object.keys(keys).length) spec.pointKeys = keys
+    }
+    if (ps.mode === 'from_to') {
+      if (Number.isInteger(ps.fromPairIndex)) spec.fromPairIndex = ps.fromPairIndex
+      if (Number.isInteger(ps.toPairIndex)) spec.toPairIndex = ps.toPairIndex
+    }
+    out.pathSpec = spec
+  }
+  return out
+}
+
+/** 首次进入/手动：AI 补充缺失的数据集描述与语义（只填空，不覆盖） */
+async function autoSuggestDataset() {
+  const id = props.dataset?.id
+  if (!id) return
+  const needDesc = !dsDescription.value.trim()
+  const needSem = !hasDatasetSemantic()
+  if (!needDesc && !needSem) return
+  dsAiSuggesting.value = true
+  try {
+    const res: any = await api.post(`/admin/dataset/${id}/dataset-suggest`, {}, { timeout: 120000 })
+    if (res?.success) {
+      if (needDesc && res.description) dsDescription.value = String(res.description)
+      if (needSem && res.semanticJson) applyDatasetSemantic(safeParse(res.semanticJson))
+    } else if (res?.message) {
+      console.warn('[annotation] 数据集级 AI 建议跳过：', res.message)
+    }
+  } catch (e: any) {
+    console.warn('[annotation] 数据集级 AI 建议失败：', e?.serverMessage || e?.message)
+  } finally {
+    dsAiSuggesting.value = false
+  }
 }
 
 // ── 初始化：加载结构 + 已生效注解 + 待审草稿（不调用 AI）──
 async function init() {
   reset()
   if (!props.dataset?.id) return
-  const parsed = safeParse(props.dataset.semanticJson)
-  rawDatasetSemantic.value = parsed
-  rawDatasetText.value = props.dataset.semanticJson || ''
-  datasetJsonDraft.value = props.dataset.semanticJson || ''
-  const geometry = parsed.geometry && typeof parsed.geometry === 'object' ? parsed.geometry : {}
-  Object.assign(semanticForm, {
-    entityKind: normalizeKind(parsed.entityKind),
-    symbolDefault: parsed.symbolDefault || '',
-    eventTimeColumn: parsed.eventTimeColumn || '',
-    trackGroupKey: Array.isArray(parsed.trackGroupKey) ? parsed.trackGroupKey.map(String) : [],
-    lngColumn: geometry.lngColumn || '',
-    latColumn: geometry.latColumn || '',
-    radiusColumn: geometry.radiusColumn || '',
-  })
+  initDatasetMeta()
   await loadStructure()
-  await loadDrafts()
+  void autoSuggestDataset()
 }
 
 async function loadStructure() {
@@ -562,8 +558,143 @@ async function loadStructure() {
       const fa = await api.get(`/admin/dataset/${props.dataset.id}/fields`)
       applyFields(fa?.fields || [])
     } catch { /* 字段注解加载失败不阻断 */ }
+    // Excel 翻译兜底展示（只填空，不覆盖人工注解）
+    await loadExcelTranslations()
     loading.value = false
+    // 后台补充缺失含义：不 await，避免宽表打开被 AI 卡住
+    void autoSuggestMeanings(false)
   }
+}
+
+/** 读取 Excel 导入的字段翻译，只回填当前含义为空的列，来源标记为 excel。 */
+async function loadExcelTranslations() {
+  const ds = props.dataset
+  if (!ds?.id || !ds?.databaseId || !ds?.tableName) return
+  try {
+    const res: any = await api.get('/admin/annotation/translation/list', {
+      params: { databaseId: ds.databaseId, tableName: ds.tableName },
+    })
+    const items = Array.isArray(res?.items) ? res.items : []
+    const mapping = new Map<string, string>()
+    items.forEach((item: any) => {
+      if (item?.columnName && item?.text) {
+        mapping.set(String(item.columnName).toLowerCase(), String(item.text))
+      }
+    })
+    columns.value.forEach((col) => {
+      const text = mapping.get(col.columnName.toLowerCase())
+      if (text && !col.businessMeaning.trim()) {
+        col.businessMeaning = text
+        col.meaningSource = 'excel'
+      }
+    })
+  } catch {
+    // 翻译接口不可用时不阻断注解流程
+  }
+}
+
+/**
+ * 让 AI 根据"字段名 + 数据类型 + 现有含义 + 真实取值"补充缺失含义与缺失角色。
+ *
+ * 只填充当前含义/角色为空的列，人工/Excel 已有值不覆盖；已有含义但缺角色的列
+ * 也会提交给 AI，由现有含义辅助其判断角色。失败只记控制台，不打扰用户。
+ */
+async function autoSuggestMeanings(force = false) {
+  const id = props.dataset?.id
+  if (!id) return
+  // 缺含义或缺角色都参与补充：前者同时补含义与角色，后者仅补角色
+  const targets = columns.value
+    .filter((col) => !col.businessMeaning.trim() || !col.role)
+    .map((col) => col.columnName)
+  if (!targets.length) return
+  meaningSuggesting.value = true
+  try {
+    const res: any = await api.post(`/admin/dataset/${id}/meaning-suggest`, {
+      columns: targets,
+      force,
+    }, { timeout: 120000 })
+    if (res?.success && Array.isArray(res.items)) {
+      const byName = new Map<string, any>()
+      res.items.forEach((item: any) => {
+        if (item?.columnName) byName.set(String(item.columnName).toLowerCase(), item)
+      })
+      columns.value.forEach((col) => {
+        const item = byName.get(col.columnName.toLowerCase())
+        if (!item) return
+        if (!col.businessMeaning.trim() && item.meaning) {
+          col.businessMeaning = String(item.meaning || '')
+          col.meaningSource = 'ai'
+          col.aiReason = String(item.reason || '')
+          col.dirty = true
+        }
+        // 角色只补空值：人工/已保存的角色优先级更高
+        if (item.role && !col.role) {
+          col.role = String(item.role)
+          col.roleSource = 'ai'
+          // 已有含义的列由含义辅助判断角色，记录依据便于人工审核
+          if (!col.aiReason && item.reason) col.aiReason = String(item.reason)
+          col.dirty = true
+        }
+      })
+      autoSuggested.value = true
+      meaningHint.value = ''
+    } else if (res?.message) {
+      meaningHint.value = res.message
+      console.warn('[annotation] AI 含义补充跳过：', res.message)
+    }
+  } catch (e: any) {
+    meaningHint.value = 'AI 含义补充失败：' + (e?.serverMessage || e?.message || '网络异常')
+    console.warn('[annotation] AI 含义补充失败：', e?.serverMessage || e?.message)
+  } finally {
+    meaningSuggesting.value = false
+  }
+}
+
+/** 手动触发：忽略缓存重新补充缺失含义/角色。 */
+async function refreshMeanings() {
+  await autoSuggestMeanings(true)
+  if (autoSuggested.value) {
+    ElMessage.success('已补充缺失含义/角色')
+  } else {
+    ElMessage.info('没有可补充的字段，或 AI 未返回建议')
+  }
+}
+
+function onMeaningInput(row: any) {
+  row.meaningSource = String(row.businessMeaning || '').trim() ? 'manual' : ''
+  row.dirty = true
+}
+
+function onRemarkInput(row: any) {
+  row.dirty = true
+}
+
+/** 人工修改角色：来源标记为人工，避免被下次 AI 补充覆盖。 */
+function onRoleChange(row: any) {
+  row.roleSource = row.role ? 'manual' : ''
+  // 半径类型只对 role=radius 有意义，切走时清空，避免残留脏数据
+  if (row.role !== 'radius') row.radiusKind = ''
+  row.dirty = true
+}
+
+/** 角色悬停说明。 */
+function roleDesc(role: string): string {
+  const item = ROLE_OPTIONS.find((r) => r.value === role)
+  return item ? item.desc : '未设置角色：不参与地图/时间轴等机器语义'
+}
+
+function sourceLabel(source: string): string {
+  if (source === 'ai') return 'AI'
+  if (source === 'excel') return 'Excel'
+  if (source === 'manual') return '人工'
+  return '未标注'
+}
+
+function sourceTagType(source: string): 'primary' | 'success' | 'info' | 'warning' | 'danger' {
+  if (source === 'ai') return 'warning'
+  if (source === 'excel') return 'success'
+  if (source === 'manual') return 'primary'
+  return 'info'
 }
 
 function toColumnRow(c: any): ColumnRow {
@@ -575,10 +706,13 @@ function toColumnRow(c: any): ColumnRow {
     isNullable: c.isNullable !== false,
     annotation: '',
     businessMeaning: '',
+    meaningSource: '',
+    aiReason: '',
     dataCategory: '',
     role: '',
+    radiusKind: '',
+    roleSource: '',
     symbol: '',
-    unit: '',
     values: {},
     synonyms: {},
     rawSemantic: {},
@@ -595,156 +729,62 @@ function applyFields(fields: any[]) {
     if (!col) return
     col.annotation = fa.annotation || ''
     col.businessMeaning = fa.businessMeaning || ''
+    col.meaningSource = fa.meaningSource || (col.businessMeaning ? 'manual' : '')
     col.dataCategory = fa.dataCategory || ''
     const parsed = safeParse(fa.semanticJson)
     col.rawSemantic = parsed
     col.rawSemanticText = fa.semanticJson || ''
     col.role = String(parsed.role || '')
+    col.radiusKind = String(parsed.radiusKind || '')
+    col.roleSource = col.role ? 'manual' : ''
     col.symbol = String(parsed.symbol || '')
-    col.unit = String(parsed.unit || '')
+    // 单位不再单独维护：历史注解里的单位迁移进备注（单位不是每个字段都有）
+    const unitText = String(parsed.unit || '').trim()
+    if (unitText && !col.annotation.includes(unitText)) {
+      col.annotation = col.annotation ? `${col.annotation}；单位：${unitText}` : `单位：${unitText}`
+    }
     col.values = parsed.values && typeof parsed.values === 'object' ? { ...parsed.values } : {}
     col.synonyms = parsed.synonyms && typeof parsed.synonyms === 'object' ? { ...parsed.synonyms } : {}
     col.dirty = false
   })
 }
 
-async function loadDrafts() {
-  if (!props.dataset?.id) return
-  try {
-    const res = await api.get(`/admin/dataset/${props.dataset.id}/annotations/drafts`, {
-      params: { status: 'draft' },
-    })
-    drafts.value = res?.items || []
-    // 采样值回填到字段行，供值映射弹窗使用
-    drafts.value.forEach((item: any) => {
-      if (item.scope !== 'field' || !item.columnName) return
-      const col = columns.value.find((c) => c.columnName === item.columnName)
-      if (!col) return
-      const samples = parseList(item.sampledJson)
-      if (samples.length) col.sampled = samples
-    })
-  } catch {
-    drafts.value = []
-  }
-}
 
-async function generateDrafts() {
-  if (!props.dataset?.id) return
-  draftGenerating.value = true
-  try {
-    const res = await api.post(`/admin/dataset/${props.dataset.id}/annotations/draft/generate`, {})
-    if (res?.success) {
-      ElMessage.success(res.message || '建议已生成')
-      if (Array.isArray(res.notes) && res.notes.length) {
-        ElMessage.warning({ message: res.notes.join('；'), duration: 6000 })
-      }
-      await loadDrafts()
-    }
-  } catch (e: any) {
-    ElMessage.error('生成建议失败：' + (e?.serverMessage || e?.message || '未知错误'))
-  } finally {
-    draftGenerating.value = false
-  }
-}
 
-// ── AI 建议可读化 ──
-function draftSummary(item: any): string[] {
-  const data = safeParse(item.draftJson)
-  if (item.scope === 'dataset') {
-    const lines: string[] = []
-    if (data.entityKind) lines.push(`实体大类：${entityKindLabel(normalizeKind(data.entityKind)) || data.entityKind}`)
-    const geometry = data.geometry || {}
-    if (geometry.lngColumn && geometry.latColumn) {
-      lines.push(`坐标列：${geometry.lngColumn}（经度）/ ${geometry.latColumn}（纬度）`)
-    }
-    if (data.eventTimeColumn) lines.push(`事件时间：${data.eventTimeColumn}`)
-    if (Array.isArray(data.trackGroupKey) && data.trackGroupKey.length) {
-      lines.push(`航迹拆分键：${data.trackGroupKey.join(' + ')}`)
-    }
-    if (data.symbolDefault) lines.push(`默认符号：${symbolLabel(data.symbolDefault)}`)
-    return lines.length ? lines : ['未给出可识别的数据集语义']
-  }
-  const lines: string[] = []
-  if (data.role) lines.push(`角色：${roleLabel(data.role)}`)
-  if (data.values && typeof data.values === 'object') {
-    lines.push('值映射：' + Object.entries(data.values).map(([k, v]) => `${k}→${v}`).join('、'))
-  }
-  if (data.synonyms && typeof data.synonyms === 'object') {
-    lines.push('别名：' + Object.keys(data.synonyms).join('、'))
-  }
-  if (data.symbol) lines.push(`符号：${symbolLabel(data.symbol)}`)
-  return lines.length ? lines : ['未给出可识别的字段语义']
-}
-
-function draftSamples(item: any): string[] {
-  return parseList(item.sampledJson)
-}
-
-function hasIssues(item: any): boolean {
-  return parseList(item.issuesJson).length > 0
-}
-
-function adoptDraft(item: any) {
-  const data = safeParse(item.draftJson)
-  if (item.scope === 'dataset') {
-    const kind = normalizeKind(data.entityKind)
-    if (kind) semanticForm.entityKind = kind
-    if (data.symbolDefault) semanticForm.symbolDefault = String(data.symbolDefault)
-    if (data.eventTimeColumn) semanticForm.eventTimeColumn = String(data.eventTimeColumn)
-    if (Array.isArray(data.trackGroupKey)) semanticForm.trackGroupKey = data.trackGroupKey.map(String)
-    const geometry = data.geometry || {}
-    if (geometry.lngColumn) semanticForm.lngColumn = String(geometry.lngColumn)
-    if (geometry.latColumn) semanticForm.latColumn = String(geometry.latColumn)
-    if (geometry.radiusColumn) semanticForm.radiusColumn = String(geometry.radiusColumn)
-  } else {
-    const col = columns.value.find((c) => c.columnName === item.columnName)
-    if (!col) {
-      ElMessage.warning(`字段 ${item.columnName} 不在当前表结构中，已跳过`)
-      return
-    }
-    if (data.role) col.role = String(data.role)
-    if (data.symbol) col.symbol = String(data.symbol)
-    if (data.unit) col.unit = String(data.unit)
-    if (data.values && typeof data.values === 'object') col.values = { ...data.values }
-    if (data.synonyms && typeof data.synonyms === 'object') col.synonyms = { ...data.synonyms }
-    col.dirty = true
-  }
-  if (!adoptedIds.value.includes(item.id)) adoptedIds.value.push(item.id)
-  ignoredIds.value = ignoredIds.value.filter((id) => id !== item.id)
-}
-
-function ignoreDraft(item: any) {
-  if (!ignoredIds.value.includes(item.id)) ignoredIds.value.push(item.id)
-  adoptedIds.value = adoptedIds.value.filter((id) => id !== item.id)
-}
 
 // ── 字段与按能力裁剪 ──
 function markDirty(row: any) {
   row.dirty = true
 }
 
+/** 判断字段是否为「值映射候选列」：枚举/状态列，或已配置过映射。
+ *  普通数值、时间、ID、自由文本列不需要值映射，因此不展示编辑入口。 */
+function isMappingCandidate(row: any): boolean {
+  if (Object.keys(row.values || {}).length || Object.keys(row.synonyms || {}).length) return true
+  if (row.role === 'dimension' || row.role === 'faction' || row.role === 'status') return true
+  const text = `${row.columnName || ''} ${row.businessMeaning || ''} ${row.annotation || ''} ${row.comment || ''}`.toLowerCase()
+  return /faction|status|type|kind|class|level|result|camp|side|阵营|状态|类型|类别|等级|种类|分类|归属/.test(text)
+}
+
 const visibleColumns = computed(() => {
-  if (fieldFilter.value === 'all') return columns.value
-  return columns.value.filter((c) =>
-    c.role || c.symbol || c.unit || Object.keys(c.values).length || Object.keys(c.synonyms).length
-    || c.dirty || c.sampled.length || columnWarnings(c).length)
+  const keyword = fieldKeyword.value.trim().toLowerCase()
+  return columns.value.filter((c) => {
+    if (keyword) {
+      const hay = `${c.columnName} ${c.dataType} ${c.comment} ${c.businessMeaning} ${c.annotation}`
+        .toLowerCase()
+      if (!hay.includes(keyword)) return false
+    }
+    if (fieldFilter.value === 'all') return true
+    // 需关注：缺含义、已有机器语义、或存在告警
+    return !c.businessMeaning.trim() || c.role || c.symbol
+      || Object.keys(c.values).length || Object.keys(c.synonyms).length
+      || c.dirty || c.sampled.length || columnWarnings(c).length
+  })
 })
 
 function containsAny(text: string, words: string[]): boolean {
   return words.some((word) => text.includes(word))
 }
-
-const geoCandidates = computed(() => columns.value.filter((c) =>
-  /(lng|lon|经度|东经|jd|横坐标)/i.test(`${c.columnName} ${c.comment}`)))
-const latCandidates = computed(() => columns.value.filter((c) =>
-  /(lat|纬度|北纬|wd|纵坐标)/i.test(`${c.columnName} ${c.comment}`)))
-const timeCandidates = computed(() => columns.value.filter((c) =>
-  /(date|time|时间|日期|时刻)/i.test(`${c.dataType} ${c.columnName} ${c.comment}`)))
-const idCandidates = computed(() => columns.value.filter((c) =>
-  c.isPrimaryKey || /(^|_)id$|编号|标识|编码/i.test(`${c.columnName} ${c.comment}`)))
-const showGeo = computed(() => geoCandidates.value.length > 0 && latCandidates.value.length > 0)
-const showTime = computed(() => timeCandidates.value.length > 0)
-const showTrack = computed(() => idCandidates.value.length >= 2)
 
 function columnWarnings(row: any): string[] {
   const warnings: string[] = []
@@ -752,7 +792,8 @@ function columnWarnings(row: any): string[] {
   if (row.role === 'time' && containsAny(text, ['服役', '成立', '创建', '出生', 'commission', 'create', 'found'])) {
     warnings.push('疑似档案时间，不建议作为事件时间')
   }
-  if (row.role === 'dimension' && containsAny(text, ['说明', '备注', '描述', '摘要', 'note', 'remark', 'desc'])) {
+  if ((row.role === 'dimension' || row.role === 'faction')
+      && containsAny(text, ['说明', '备注', '描述', '摘要', 'note', 'remark', 'desc'])) {
     warnings.push('说明性文本不建议作为维度')
   }
   if (row.values?.['红方'] === 'blue' || row.values?.['蓝方'] === 'red') {
@@ -762,6 +803,11 @@ function columnWarnings(row: any): string[] {
     warnings.push('我敌映射方向可能相反，请确认')
   }
   return warnings
+}
+
+/** 告警合并成一句话，供字段名称旁的悬浮提示使用。 */
+function columnWarningText(row: any): string {
+  return columnWarnings(row).join('；')
 }
 
 // ── 值映射 ──
@@ -797,111 +843,22 @@ function applyMapping() {
 
 // ── 语义组装与差异 ──
 function buildFieldSemanticSnapshot(row: ColumnRow): string {
-  const known = ['role', 'symbol', 'unit', 'values', 'synonyms']
+  const known = ['role', 'radiusKind', 'symbol', 'unit', 'values', 'synonyms']
   const out: Record<string, any> = { ...row.rawSemantic }
   known.forEach((key) => delete out[key])
   if (row.role) out.role = row.role
+  if (row.role === 'radius' && row.radiusKind) out.radiusKind = row.radiusKind
   if (row.symbol) out.symbol = row.symbol
-  if (row.unit.trim()) out.unit = row.unit.trim()
   if (Object.keys(row.values).length) out.values = { ...row.values }
   if (Object.keys(row.synonyms).length) out.synonyms = { ...row.synonyms }
   return Object.keys(out).length ? JSON.stringify(out) : ''
 }
 
-function buildDatasetSemantic(): string {
-  const out: Record<string, any> = { ...rawDatasetSemantic.value }
-  ;['entityKind', 'symbolDefault', 'eventTimeColumn', 'trackGroupKey', 'geometry'].forEach((key) => delete out[key])
-  if (semanticForm.entityKind) out.entityKind = semanticForm.entityKind
-  if (semanticForm.symbolDefault) out.symbolDefault = semanticForm.symbolDefault
-  if (semanticForm.eventTimeColumn) out.eventTimeColumn = semanticForm.eventTimeColumn
-  if (semanticForm.trackGroupKey.length) out.trackGroupKey = [...semanticForm.trackGroupKey]
-  if (semanticForm.lngColumn && semanticForm.latColumn) {
-    const geometry: Record<string, string> = {
-      lngColumn: semanticForm.lngColumn,
-      latColumn: semanticForm.latColumn,
-    }
-    if (semanticForm.radiusColumn) geometry.radiusColumn = semanticForm.radiusColumn
-    out.geometry = geometry
-  }
-  return Object.keys(out).length ? JSON.stringify(out) : ''
-}
-
-const diff = computed(() => {
-  let changed = 0, added = 0, cleared = 0
-  columns.value.forEach((row) => {
-    const before = row.rawSemanticText || ''
-    const after = buildFieldSemanticSnapshot(row)
-    if (before === after) return
-    if (!before && after) added += 1
-    else if (before && !after) cleared += 1
-    else changed += 1
-  })
-  return {
-    changed, added, cleared,
-    semanticChanged: buildDatasetSemantic() !== (rawDatasetText.value || ''),
-  }
-})
-
-const fieldJsonPreview = computed(() => {
-  const out: Record<string, any> = {}
-  columns.value.forEach((row) => {
-    const json = buildFieldSemanticSnapshot(row)
-    if (json) out[row.columnName] = safeParse(json)
-  })
-  return JSON.stringify(out, null, 2)
-})
-
-function applyDatasetJson() {
-  const parsed = safeParse(datasetJsonDraft.value)
-  if (datasetJsonDraft.value.trim() && !Object.keys(parsed).length) {
-    ElMessage.error('JSON 解析失败，请检查格式')
-    return
-  }
-  rawDatasetSemantic.value = parsed
-  rawDatasetText.value = datasetJsonDraft.value
-  const geometry = parsed.geometry || {}
-  Object.assign(semanticForm, {
-    entityKind: normalizeKind(parsed.entityKind),
-    symbolDefault: parsed.symbolDefault || '',
-    eventTimeColumn: parsed.eventTimeColumn || '',
-    trackGroupKey: Array.isArray(parsed.trackGroupKey) ? parsed.trackGroupKey.map(String) : [],
-    lngColumn: geometry.lngColumn || '',
-    latColumn: geometry.latColumn || '',
-    radiusColumn: geometry.radiusColumn || '',
-  })
-  ElMessage.success('已按 JSON 回填表单')
-}
-
-// ── 校验与保存 ──
-async function validateAnnotations() {
-  if (!props.dataset?.id) return
-  validating.value = true
-  try {
-    const res = await api.post(`/admin/dataset/${props.dataset.id}/annotations/validate`, {})
-    validateErrors.value = Array.isArray(res?.errors) ? res.errors.map(String) : []
-    validateWarnings.value = Array.isArray(res?.warnings) ? res.warnings.map(String) : []
-    expired.value = !!res?.expired
-    if (!validateErrors.value.length) ElMessage.success('校验通过')
-  } catch (e: any) {
-    ElMessage.error('校验失败：' + (e?.serverMessage || e?.message || '未知错误'))
-  } finally {
-    validating.value = false
-  }
-}
-
 async function saveAll() {
   if (!props.dataset?.id) return
-  if (validateErrors.value.length) {
-    ElMessage.error('存在结构错误，请先修正或重新校验')
-    return
-  }
   saving.value = true
   try {
-    // 1) 先通过本次采纳的 AI 草稿（写入正式注解）
-    for (const draftId of adoptedIds.value) {
-      await api.post(`/admin/annotations/draft/${draftId}/approve`, {})
-    }
-    // 2) 保存字段注解（全量替换；语义以当前表单为准）
+    // 保存字段注解（全量替换；语义以当前表单为准）
     if (columns.value.length) {
       const payload = columns.value.map((row) => ({
         columnName: row.columnName,
@@ -911,15 +868,25 @@ async function saveAll() {
         columnComment: row.comment,
         annotation: row.annotation || '',
         businessMeaning: row.businessMeaning || '',
+        meaningSource: row.meaningSource || '',
         dataCategory: row.dataCategory || '',
         semanticJson: buildFieldSemanticSnapshot(row),
       }))
       await api.post(`/admin/dataset/${props.dataset.id}/fields`, payload)
     }
-    // 3) 保存数据集级语义
-    await api.put(`/admin/dataset/${props.dataset.id}/semantic`, {
-      semanticJson: buildDatasetSemantic(),
-    })
+    // 保存数据集级描述与语义注解（描述走数据集更新；语义走独立校验接口）
+    const dsId = props.dataset.id
+    const nextDesc = dsDescription.value.trim()
+    if (nextDesc !== String(props.dataset?.description || '').trim()) {
+      await api.put(`/admin/dataset/${dsId}`, { description: nextDesc })
+    }
+    const semantic = buildDatasetSemantic()
+    const semanticJson = Object.keys(semantic).length ? JSON.stringify(semantic) : ''
+    const prevSemantic = String(props.dataset?.semanticJson || '').trim()
+    if (semanticJson || prevSemantic) {
+      const r: any = await api.put(`/admin/dataset/${dsId}/semantic`, { semanticJson })
+      if (r && r.success === false) throw new Error(r.message || '数据集语义保存失败')
+    }
     ElMessage.success('注解已保存并生效')
     emit('saved')
     visible.value = false
@@ -968,6 +935,19 @@ watch(() => props.modelValue, (value) => {
   grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr);
   gap: 16px;
 }
+.ds-meta-card {
+  border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px;
+  margin: 4px 0 10px; background: #f8fafc;
+}
+.ds-meta-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.ds-meta-title { font-weight: 600; color: #1f2937; font-size: 13px; }
+.ds-meta-head .wf-hint { flex: 1; }
+.ds-meta-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.ds-meta-row:last-child { margin-bottom: 0; }
+.ds-meta-label { font-size: 12px; color: #64748b; flex-shrink: 0; width: 64px; }
+.ds-meta-row > :deep(.el-input),
+.ds-meta-row > :deep(.el-textarea) { flex: 1; min-width: 200px; }
+.ds-meta-grid :deep(.el-select) { width: 150px; }
 .wf-toolbar {
   display: flex;
   align-items: center;

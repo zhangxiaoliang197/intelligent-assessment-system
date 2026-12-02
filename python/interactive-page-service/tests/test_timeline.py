@@ -105,15 +105,29 @@ class TimeseriesSqlTest(unittest.TestCase):
             "mysql": "DATE_FORMAT",
             "postgresql": "to_char",
             "h2": "FORMATDATETIME",
+            "dm": "TO_CHAR",
+            "oracle": "TO_CHAR",
+            "sqlserver": "CONVERT",
         }
         for dialect, marker in expects.items():
             sql = build_timeseries_sql(
                 dialect, "mock_track_point", self.COLUMNS, "记录时间", 300,
                 ["机型"], {"agg": "count"}, {})
             self.assertIn(marker, sql)
-            self.assertIn("AS bucketKey", sql)
-            self.assertIn("AS value", sql)
-            self.assertIn("GROUP BY 1, 2", sql)
+            # 别名按方言引用：保证各库返回的键名严格是 bucketKey/value
+            self.assertIn("AS ", sql)
+            self.assertIn("bucketKey", sql)
+            self.assertIn("value", sql)
+            # 分组用显式表达式（SQL Server 不接受 GROUP BY 序号）
+            self.assertIn("GROUP BY ", sql)
+            self.assertNotIn("GROUP BY 1", sql)
+
+    def test_unknown_dialect_timeseries_disabled(self):
+        """未知方言不猜语法：时序 SQL 返回空串，由调用方降级为普通聚合。"""
+        sql = build_timeseries_sql(
+            "unknown", "t", self.COLUMNS, "记录时间", 300,
+            ["机型"], {"agg": "count"}, {})
+        self.assertEqual("", sql)
 
     def test_metric_sum_and_filters(self):
         sql = build_timeseries_sql(

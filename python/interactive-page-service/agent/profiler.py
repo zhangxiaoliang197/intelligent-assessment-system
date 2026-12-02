@@ -24,22 +24,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import cache_registry
 import config
+from agent import identifiers, sql_dialect
+from agent.field_text import merge_field_texts
 from store import admin_client
 
 logger = logging.getLogger("ipage-service")
 
 PROFILE_CACHE_NAME = "profiler.profiles"
-
-# 数据源类型 → SQL 方言（决定标识符引用与时间函数）
-_DIALECT_BY_TYPE: Dict[str, str] = {
-    "mysql": "mysql", "mariadb": "mysql",
-    "postgresql": "postgresql", "postgres": "postgresql", "pg": "postgresql",
-    "h2": "h2",
-    "达梦数据库v8": "dm", "达梦": "dm", "dm": "dm", "dm8": "dm",
-    "oracle": "oracle",
-    "sql server": "sqlserver", "sqlserver": "sqlserver", "mssql": "sqlserver",
-}
-_VALID_DIALECTS = frozenset(_DIALECT_BY_TYPE.values())
 
 # ── 中英文别名词典（军事领域通用，不针对具体数据源）──
 # 只做“列名/注释 → 语义角色”的匹配，不绑定表名。
@@ -156,10 +147,9 @@ def build_profiles(meta: Dict[str, Any], use_stats: bool = False) -> Dict[str, A
         return result
     data = meta.get("data") if isinstance(meta.get("data"), dict) else {}
     schemas = data.get("schemas") or []
-    default_dialect = _dialect_for(data.get("dbType"))
-    # 导出元数据已带每数据集 databaseType，静态画像无需再请求 admin；
-    # 统计画像时若仍缺失，再回源查询数据源列表。
-    dialects = _load_dialects(schemas, default_dialect, fetch_remote=use_stats)
+    # 方言只来自「数据集自己的数据源」：导出元数据的 databaseType / databaseProfiles，
+    # 不再用平台元数据库的 data.dbType 兜底（那不是目标库的类型）。
+    dialects = _load_dialects(schemas, data, fetch_remote=use_stats)
     result["dialects"] = dialects
 
     stats_budget = (config.PROFILE_STATS_MAX_DATASETS
@@ -171,7 +161,7 @@ def build_profiles(meta: Dict[str, Any], use_stats: bool = False) -> Dict[str, A
         table_name = str(schema.get("tableName") or "").strip()
         if not dataset_id or not table_name:
             continue
-        dialect = dialects.get(str(schema.get("databaseId") or "")) or default_dialect
+        dialect = dialects.get(str(schema.get("databaseId") or "")) or sql_dialect.get("").name
         try:
             profile = _profile_of(schema, dialect, use_stats=stats_budget > 0)
         except Exception as exc:  # 画像失败不阻断生成
@@ -203,13 +193,21 @@ def profile_for_dataset(meta: Dict[str, Any], dataset_id: str) -> Optional[Dict[
 def dialect_for(meta: Dict[str, Any], dataset_id: str) -> str:
     """按数据集所属数据源返回 SQL 方言（mysql/postgresql/h2/dm/oracle/sqlserver）。
 
-    画像未构建时回退全局 ``data.dbType``，再回退 mysql。
+    画像缺失时按该数据集自身的 ``databaseType`` / ``databaseProfiles`` 现场解析；
+    仍无法识别返回 ``unknown``（调用方据此显式降级，不猜 MySQL）。
     """
     profile = profile_for_dataset(meta, dataset_id)
     if isinstance(profile, dict) and profile.get("dialect"):
         return str(profile["dialect"])
     data = meta.get("data") if isinstance(meta, dict) else {}
-    return _dialect_for((data or {}).get("dbType"))
+    data = data if isinstance(data, dict) else {}
+    for schema in data.get("schemas") or []:
+        if not isinstance(schema, dict):
+            continue
+        ds_id = str(schema.get("datasetId") or schema.get("id") or "")
+        if ds_id == str(dataset_id or ""):
+            return _dialect_of_schema(schema, data)
+    return sql_dialect.get("").name
 
 
 def summarize(profile: Optional[Dict[str, Any]]) -> str:
@@ -251,6 +249,8 @@ def _profile_of(schema: Dict[str, Any], dialect: str, use_stats: bool) -> Dict[s
     fingerprint = _fingerprint(schema, use_stats)
     cached = _PROFILE_CACHE.get(fingerprint)
     if cached is not None:
+        # 指纹只描述结构与注解；方言随数据源配置变化，命中缓存时也要刷新
+        cached["dialect"] = dialect
         return cached
 
     profile = _static_profile(schema)
@@ -282,7 +282,8 @@ def _static_profile(schema: Dict[str, Any]) -> Dict[str, Any]:
             continue
         columns[col] = {
             "type": str(f.get("type") or f.get("dataType") or ""),
-            "comment": str(f.get("businessMeaning") or f.get("comment") or f.get("annotation") or ""),
+            # 业务含义、数据库注释、人工备注三者同时参与画像，不再短路取第一个
+            "comment": merge_field_texts(f.get("businessMeaning"), f.get("annotation"), f.get("comment")),
             "pk": bool(f.get("isPrimaryKey")),
             "semantic": _parse_json(f.get("semanticJson")),
         }
@@ -421,6 +422,10 @@ def _detect_capabilities(columns: Dict[str, Dict[str, Any]],
         meaning = str(meta.get("comment") or "")
         if role == "status":
             status_cols.append(col)
+            continue
+        if role == "faction":
+            # 显式阵营角色：不依赖列名/含义里的"阵营/归属"等词
+            faction_cols.append(col)
             continue
         if role == "dimension" and not (sem.get("values") or sem.get("synonyms")):
             category_cols.append(col)
@@ -583,21 +588,30 @@ def _stat_columns(columns: Dict[str, Dict[str, Any]]) -> List[str]:
 
 def _stats_sql(dialect: str, table: str, columns: List[str]) -> str:
     """一条聚合 SQL 取全部列的 COUNT/DISTINCT/MIN/MAX。"""
-    parts = ["COUNT(*) AS r0"]
+    spec = sql_dialect.get(dialect)
+    # 别名必须引用：Oracle 会把未引用别名大写，导致 Python 侧按键名取不到值
+    parts = [f"COUNT(*) AS {spec.quote('r0')}"]
     for idx, col in enumerate(columns):
-        q = _quote_ident(dialect, col)
-        parts.append(f"COUNT({q}) AS c{idx}_n")
-        parts.append(f"COUNT(DISTINCT {q}) AS c{idx}_d")
-        parts.append(f"MIN({q}) AS c{idx}_min")
-        parts.append(f"MAX({q}) AS c{idx}_max")
-    return f"SELECT {', '.join(parts)} FROM {_quote_ident(dialect, table)}"
+        q = spec.quote(col)
+        parts.append(f"COUNT({q}) AS {spec.quote(f'c{idx}_n')}")
+        parts.append(f"COUNT(DISTINCT {q}) AS {spec.quote(f'c{idx}_d')}")
+        parts.append(f"MIN({q}) AS {spec.quote(f'c{idx}_min')}")
+        parts.append(f"MAX({q}) AS {spec.quote(f'c{idx}_max')}")
+    return f"SELECT {', '.join(parts)} FROM {spec.quote(table)}"
 
 
 def _enum_values(dataset_id: str, dialect: str, table: str, column: str) -> List[str]:
-    """取低基数列的枚举值（最多 50 个，按出现次数降序）。"""
-    q = _quote_ident(dialect, column)
-    sql = (f"SELECT {q} AS v, COUNT(*) AS n FROM {_quote_ident(dialect, table)} "
-           f"GROUP BY {q} ORDER BY n DESC LIMIT 50")
+    """取低基数列的枚举值（最多 50 个，按出现次数降序）。
+
+    行数限制交给方言适配层：Oracle 走 ROWNUM、SQL Server 走 TOP/OFFSET、
+    未知方言不追加（返回空值时由调用方按"采样失败"降级）。
+    """
+    spec = sql_dialect.get(dialect)
+    q = spec.quote(column)
+    value_alias, count_alias = spec.quote("v"), spec.quote("n")
+    sql = (f"SELECT {q} AS {value_alias}, COUNT(*) AS {count_alias} "
+           f"FROM {spec.quote(table)} GROUP BY {q} ORDER BY {count_alias} DESC")
+    sql, _applied = spec.wrap_limit(sql, 50)
     rows = _rows_of(admin_client.execute_dataset_sql(dataset_id, sql))
     return [str(r.get("v")) for r in rows
             if r.get("v") is not None and str(r.get("v")).strip()]
@@ -644,23 +658,22 @@ def _looks_like_entity_key(column: str) -> bool:
 
 
 def _entity_key_by_table(names: List[str], table_name: str) -> str:
-    """按表名匹配实体键：表去掉常见前后缀后，取与表名同名的 ``*_id`` 列。
+    """按表名匹配实体键：先剥离 schema 限定名与常见前缀，再找与表名同名的键列。
 
-    例：``mock_mission`` → ``mission_id``；``t_equipment`` → ``equipment_id``。
-    比固定词表更通用，避免所有表都优先命中 ``aircraft_id``。
+    例：``mock_mission`` → ``mission_id``；``public.orders`` → ``order_id``；
+    ``t_equipment`` → ``equipment_id``（也兼容驼峰 ``orderId``）。
+    与维度图共用 ``identifiers`` 的归一化规则，避免两处命名口径漂移。
     """
-    stem = str(table_name or "").lower().strip()
-    for prefix in ("mock_", "dim_", "fact_", "t_", "tb_", "ods_", "dwd_"):
-        if stem.startswith(prefix):
-            stem = stem[len(prefix):]
-            break
-    parts = [p for p in stem.split("_") if p]
+    bare = identifiers.strip_table_prefix(identifiers.parse_table_ref(table_name).bare)
+    normalized_cols = {identifiers.normalize_ident(col): col for col in names}
+    parts = [p for p in identifiers.normalize_ident(bare).split("_") if p]
     for part in reversed(parts):
-        for suffix in ("_id", "id"):
-            candidate = part + suffix
-            for col in names:
-                if col.lower() == candidate:
-                    return col
+        # 表名可能是复数（orders→order_id），先展开单复数候选再拼键后缀
+        for stem in identifiers.singular_plural_forms(part):
+            for suffix in ("_id", "id"):
+                found = normalized_cols.get(stem + suffix)
+                if found:
+                    return found
     return ""
 
 
@@ -745,46 +758,45 @@ def _rows_of(payload: Any) -> List[Dict[str, Any]]:
     return []
 
 
-def _quote_ident(dialect: str, name: str) -> str:
-    """按方言引用标识符（列名可能是中文）。
-
-    MySQL 用反引号；PostgreSQL/H2/达梦/Oracle/SQL Server 用双引号。
-    """
-    n = str(name or "").replace('"', '""').replace("`", "``")
-    if dialect in ("postgresql", "h2", "dm", "oracle", "sqlserver"):
-        return f'"{n}"'
-    return f"`{n}`"
+def _database_profiles(data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """取导出元数据里的 databaseProfiles（databaseId → {type,urlTemplate}）。"""
+    raw = data.get("databaseProfiles") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
 
 
-def _dialect_for(db_type: Any, fallback: str = "mysql") -> str:
-    """数据源类型 → SQL 方言；未知类型回退 fallback（仍未知则 mysql）。"""
-    key = str(db_type or "").strip().lower()
-    if key in _DIALECT_BY_TYPE:
-        return _DIALECT_BY_TYPE[key]
-    base = str(fallback or "").strip().lower()
-    return base if base in _VALID_DIALECTS else "mysql"
+def _dialect_of_schema(schema: Dict[str, Any], data: Dict[str, Any]) -> str:
+    """按数据集自身的数据源信息解析方言（产品名优先，其次类型名，再 JDBC URL）。"""
+    if not isinstance(schema, dict):
+        return sql_dialect.get("").name
+    db_id = str(schema.get("databaseId") or "")
+    profile = _database_profiles(data).get(db_id) or {}
+    db_type = str(schema.get("databaseType") or profile.get("type") or "")
+    url_template = str(profile.get("urlTemplate") or "")
+    return sql_dialect.resolve_name(db_type, url_template)
 
 
-def _load_dialects(schemas: List[Any], default: str, fetch_remote: bool = True) -> Dict[str, str]:
+def _load_dialects(schemas: List[Any], data: Dict[str, Any],
+                   fetch_remote: bool = True) -> Dict[str, str]:
     """建立 databaseId → SQL 方言映射。
 
-    优先使用导出元数据里已带的数据集级 ``databaseType``，缺失时再向 admin
-    查询数据源列表；静态画像（不发 SQL）可以通过 ``fetch_remote=False``
-    跳过网络请求。
+    方言来源只认数据集自己的数据源：
+    1. 导出元数据的 ``databaseType`` / ``databaseProfiles``；
+    2. 缺失且允许联网时，回源 admin 数据源列表取类型；
+    3. 仍无法识别 → ``unknown``（调用方显式降级，不猜 MySQL）。
+    静态画像（不发 SQL）可通过 ``fetch_remote=False`` 跳过网络请求。
     """
-    type_map: Dict[str, str] = {}
-    for schema in schemas:
-        if not isinstance(schema, dict):
-            continue
-        db_id = str(schema.get("databaseId") or "")
-        db_type = str(schema.get("databaseType") or "")
-        if db_id and db_type and not type_map.get(db_id):
-            type_map[db_id] = db_type
+    data = data if isinstance(data, dict) else {}
+    profiles = _database_profiles(data)
+    remote_types: Dict[str, str] = {}
 
     missing = any(
-        str((schema or {}).get("databaseId") or "")
-        and not type_map.get(str((schema or {}).get("databaseId") or ""))
-        for schema in schemas if isinstance(schema, dict)
+        isinstance(schema, dict)
+        and str(schema.get("databaseId") or "")
+        and not str(schema.get("databaseType") or "")
+        and not (profiles.get(str(schema.get("databaseId") or "")) or {}).get("type")
+        for schema in schemas
     )
     if fetch_remote and missing:
         try:
@@ -795,15 +807,22 @@ def _load_dialects(schemas: List[Any], default: str, fetch_remote: bool = True) 
                     if not isinstance(item, dict):
                         continue
                     db_id = str(item.get("id") or "")
-                    if db_id and not type_map.get(db_id):
-                        type_map[db_id] = str(item.get("type") or "")
+                    if db_id and db_id not in remote_types:
+                        remote_types[db_id] = str(item.get("type") or "")
         except Exception as exc:  # 方言探测失败不阻断
-            logger.warning("读取数据源类型失败，SQL 方言回退全局: %s", exc)
+            logger.warning("读取数据源类型失败，相关数据集将按未知方言降级: %s", exc)
 
     result: Dict[str, str] = {}
     for schema in schemas:
-        db_id = str((schema or {}).get("databaseId") or "")
-        result[db_id] = _dialect_for(type_map.get(db_id), default)
+        if not isinstance(schema, dict):
+            continue
+        db_id = str(schema.get("databaseId") or "")
+        profile = profiles.get(db_id) or {}
+        db_type = (str(schema.get("databaseType") or "")
+                   or str(profile.get("type") or "")
+                   or str(remote_types.get(db_id) or ""))
+        url_template = str(profile.get("urlTemplate") or "")
+        result[db_id] = sql_dialect.resolve_name(db_type, url_template)
     return result
 
 

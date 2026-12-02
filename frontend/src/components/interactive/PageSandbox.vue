@@ -10,7 +10,7 @@
       title="态势页面"
     ></iframe>
 
-    <!-- 页面级浮层：阵营筛选 + 时间轴，固定在画布区底部、常驻展开；控件唯一真相源 -->
+    <!-- 页面级浮层：阵营筛选 + 时间轴，固定在画布区底部；控件唯一真相源 -->
     <div
       v-if="dockVisible"
       class="ip-tl-dock"
@@ -18,28 +18,16 @@
       role="region"
       aria-label="页面级控制条"
     >
-      <!-- 阵营行（有多个阵营时）+ 风格选择（常驻），同一行右侧 -->
-      <div class="dock-faction">
-        <template v-if="factionOptions.length">
-          <span class="dock-label">阵营</span>
-          <button
-            v-for="opt in factionButtons"
-            :key="opt.value"
-            type="button"
-            :class="['dock-chip', { active: activeFaction === opt.value }]"
-            @click="pickFaction(opt.value)"
-          >{{ opt.label }}</button>
-        </template>
-        <span class="dock-style">
-          <span class="dock-label">风格</span>
-          <button
-            v-for="opt in styleOptions"
-            :key="opt.value"
-            type="button"
-            :class="['dock-chip', { active: activeStyle === opt.value }]"
-            @click="pickStyle(opt.value)"
-          >{{ opt.label }}</button>
-        </span>
+      <!-- 筛选行：阵营/分类/状态；维度由后端 filterDimensions 下发（历史数据包回退阵营推断） -->
+      <div v-for="group in filterDims" :key="group.kind" class="dock-faction">
+        <span class="dock-label">{{ group.label }}</span>
+        <button
+          v-for="opt in groupOptions(group)"
+          :key="opt.value"
+          type="button"
+          :class="['dock-chip', { active: optionActive(group, opt.value) }]"
+          @click="pickDimension(group, opt.value)"
+        >{{ opt.label }}</button>
       </div>
       <div v-if="dockState" class="dock-panel">
         <button type="button" class="dock-btn" @click="togglePlay">
@@ -97,7 +85,7 @@ let fallbackTileLayers: MapLayerConfig[] = []
 let pendingPayload: any = null
 
 // ── 页面级浮层（阵营 + 时间轴；宿主是唯一控件来源，页内 SitTimeline 为无头时钟）──
-// 浮层常驻展开，高度用于从 --ipage-vh 中扣除，避免遮挡页面结论区
+// 浮层按需展开，高度用于从 --ipage-vh 中扣除，避免遮挡页面结论区
 const DOCK_HEIGHT = 48
 const FACTION_ROW_HEIGHT = 32
 const dockState = ref<any>(null)
@@ -142,33 +130,56 @@ const factionOptions = computed<string[]>(() => {
   })
 })
 const activeFaction = ref('')
-const factionButtons = computed(() => [
-  { value: '', label: '全部' },
-  ...factionOptions.value.map((f) => ({ value: f, label: f })),
-])
-
-// ── 风格选项：标准（项目当前风格）/ 军事（深色战术配色），按页面记忆 ──
-type StyleMode = 'standard' | 'military'
-const styleOptions: { value: StyleMode; label: string }[] = [
-  { value: 'standard', label: '标准' },
-  { value: 'military', label: '军事' },
-]
-const activeStyle = ref<StyleMode>('standard')
-// 以"问题 + 生成时间"作为页面身份，切换页面时各自记住自己的风格
-const styleStorageKey = computed(() => {
-  const q = String(props.bundle?.question || '')
-  const t = String(props.bundle?.generatedAt || '')
-  return 'ipage.styleMode::' + (q + '|' + t).slice(0, 160)
-})
-function readStoredStyle(): StyleMode {
-  try {
-    return localStorage.getItem(styleStorageKey.value) === 'military' ? 'military' : 'standard'
-  } catch {
-    return 'standard'
-  }
+// ── 筛选维度：后端 filterDimensions 优先，历史数据包回退阵营推断 ──
+// 后端下发格式：[{column, kind:'faction'|'category'|'status', values:[原始值], labels?:[展示值]}]
+interface FilterDim {
+  kind: string
+  column: string
+  label: string
+  options: { value: string; label: string }[]
 }
-function persistStyle(value: StyleMode) {
-  try { localStorage.setItem(styleStorageKey.value, value) } catch { /* 隐私模式下忽略 */ }
+const DIMENSION_LABELS: Record<string, string> = {
+  faction: '阵营', category: '分类', status: '状态',
+}
+const filterDims = computed<FilterDim[]>(() => {
+  const dims = props.bundle?.filterDimensions
+  if (Array.isArray(dims) && dims.length) {
+    const out: FilterDim[] = []
+    for (const dim of dims) {
+      const values: string[] = Array.isArray(dim?.values) ? dim.values.map((v: unknown) => String(v)) : []
+      if (values.length < 2) continue
+      const labels: string[] = Array.isArray(dim?.labels) ? dim.labels.map((v: unknown) => String(v)) : []
+      const kind = String(dim?.kind || 'category')
+      out.push({
+        kind,
+        column: String(dim?.column || ''),
+        label: DIMENSION_LABELS[kind] || '筛选',
+        options: values.map((value, idx) => ({ value, label: labels[idx] || value })),
+      })
+    }
+    if (out.length) return out
+  }
+  // 历史数据包没有 filterDimensions：沿用原有"从地理要素与归属列推导阵营"的逻辑
+  if (factionOptions.value.length) {
+    return [{
+      kind: 'faction',
+      column: '',
+      label: '阵营',
+      options: factionOptions.value.map((f) => ({ value: f, label: f })),
+    }]
+  }
+  return []
+})
+// 非阵营维度的当前选中值（阵营复用 activeFaction，保持与运行时筛选通道一致）
+const activeDim = ref<Record<string, string>>({})
+
+function groupOptions(group: FilterDim) {
+  return [{ value: '', label: '全部' }, ...group.options]
+}
+
+function optionActive(group: FilterDim, value: string): boolean {
+  if (group.kind === 'faction') return activeFaction.value === value
+  return (activeDim.value[group.kind] || '') === value
 }
 
 // 数据包带 2 个以上时间桶时，页面一定存在页面级时间轴
@@ -176,10 +187,13 @@ const hasTimeline = computed(() => {
   const buckets = props.bundle?.timeline?.buckets
   return Array.isArray(buckets) && buckets.length >= 2
 })
-// 浮层常驻（风格选择常驻），高度 = 风格/阵营行 + 可选时间轴行
-const dockVisible = computed(() => !!props.html)
+// 浮层仅在存在筛选维度或时间轴时显示，高度 = 筛选行数 + 可选时间轴行
+const dockVisible = computed(
+  () => !!props.html && (filterDims.value.length > 0 || hasTimeline.value),
+)
 const dockHeightPx = computed(() =>
-  FACTION_ROW_HEIGHT + (hasTimeline.value ? DOCK_HEIGHT : 0),
+  filterDims.value.length * FACTION_ROW_HEIGHT
+  + (hasTimeline.value ? DOCK_HEIGHT : 0),
 )
 const dockRatio = computed(() =>
   dragging.value ? dragRatio.value : Number(dockState.value?.ratio ?? 0),
@@ -287,16 +301,76 @@ function pickFaction(value: string) {
   sendFaction(value)
 }
 
-// ── 风格切换：下发到 iframe，图表与地图按同一套配色 token 重绘 ──
-function sendTheme(value: StyleMode) {
-  frameRef.value?.contentWindow?.postMessage({ type: 'ipage:theme', value }, '*')
+// ── 分类/状态筛选：宿主按维度过滤数据包后重新下发 ──
+// 运行时只内置阵营通道；其它维度改走 ipage:data 重新注入筛选后的数据，
+// 页面 bootstrap 回调按新 data 重算 KPI/图表，无需页面自绘筛选器。
+function pickDimension(group: FilterDim, value: string) {
+  if (group.kind === 'faction') {
+    pickFaction(value)
+    return
+  }
+  const current = activeDim.value[group.kind] || ''
+  if (current === value) return
+  if (value) activeDim.value = { ...activeDim.value, [group.kind]: value }
+  else {
+    const next = { ...activeDim.value }
+    delete next[group.kind]
+    activeDim.value = next
+  }
+  applyDimensionFilter()
 }
 
-function pickStyle(value: StyleMode) {
-  if (activeStyle.value === value) return
-  activeStyle.value = value
-  persistStyle(value)
-  sendTheme(value)
+// 某个地理要素是否满足当前的非阵营筛选（要素没有该维度字段时保留，避免无谓丢点）
+function geoItemMatches(item: any, active: { column: string; value: string }[], track: boolean): boolean {
+  const propsList = track
+    ? [item?.props, ...(Array.isArray(item?.points) ? item.points.slice(0, 5).map((p: any) => p?.props) : [])]
+    : [item?.props]
+  return active.every((dim) => {
+    const candidates = propsList.filter(
+      (p) => p && Object.prototype.hasOwnProperty.call(p, dim.column),
+    )
+    if (!candidates.length) return true
+    return candidates.some((p) => String(p[dim.column] ?? '') === dim.value)
+  })
+}
+
+// 按非阵营维度过滤数据包（行与 geoFeatures 同步过滤，保证地图/图表口径一致）
+function filterBundleByDimensions(bundle: any): any {
+  const active = filterDims.value
+    .filter((d) => d.kind !== 'faction' && !!activeDim.value[d.kind] && !!d.column)
+    .map((d) => ({ column: d.column, value: activeDim.value[d.kind] }))
+  if (!active.length) return bundle
+
+  const clone = JSON.parse(JSON.stringify(bundle || {}))
+  for (const ds of clone.datasets || []) {
+    const columns: string[] = Array.isArray(ds?.columns) ? ds.columns : []
+    if (Array.isArray(ds?.rows)) {
+      let rows = ds.rows
+      for (const dim of active) {
+        if (!columns.includes(dim.column)) continue
+        rows = rows.filter((row: any) => String(row?.[dim.column] ?? '') === dim.value)
+      }
+      ds.rows = rows
+    }
+    const geo = ds?.geoFeatures
+    if (geo) {
+      for (const key of ['units', 'points', 'circles', 'tracks']) {
+        if (Array.isArray(geo[key])) {
+          geo[key] = geo[key].filter((item: any) => geoItemMatches(item, active, key === 'tracks'))
+        }
+      }
+    }
+  }
+  clone.mapAvailable = computeMapAvailable(clone)
+  return clone
+}
+
+function applyDimensionFilter() {
+  if (!props.html) return
+  pendingPayload = JSON.parse(JSON.stringify(buildPayload()))
+  frameRef.value?.contentWindow?.postMessage(
+    { type: 'ipage:data', payload: pendingPayload }, '*',
+  )
 }
 
 // ── 归一化 LLM 产物：剥离寒暄前言/Markdown 围栏，截取完整文档窗口 ──
@@ -325,6 +399,21 @@ function computeMapAvailable(bundle: any): boolean {
     }
   }
   return false
+}
+
+// 组装注入 iframe 的运行时负载：按当前筛选维度过滤数据包 + 补齐派生字段
+function buildPayload(): any {
+  const bundle = filterBundleByDimensions(props.bundle || { question: '', datasets: [] })
+  return {
+    data: {
+      ...bundle,
+      mapAvailable: typeof bundle.mapAvailable === 'boolean'
+        ? bundle.mapAvailable
+        : computeMapAvailable(bundle),
+    },
+    tileLayers,
+    fallbackTileLayers,
+  }
 }
 
 // ── 组装 srcdoc：CSP（connect-src 'none'）+ vendor 注入到 LLM HTML ──
@@ -363,7 +452,7 @@ function buildSrcdoc(rawHtml: string): string {
     // turf 必须在 page-kit 之前：page-kit 的能力圈扫掠留痕依赖 window.turf.buffer
     + `<script src="${origin}/vendor/turf.min.js"><\/script>`
     // 版本号用于强制刷新运行时缓存：新增图例图层开关与阵营联动后，旧缓存会缺失接口
-    + `<script src="${origin}/vendor/page-kit.js?v=20261120-1"><\/script>`
+    + `<script src="${origin}/vendor/page-kit.js?v=20261201-1"><\/script>`
 
   const headMatch = pageHtml.match(/<head[^>]*>/i)
   if (headMatch) {
@@ -390,8 +479,6 @@ function onMessage(e: MessageEvent) {
     updateDockLeft()
     scheduleSyncViewport()
     if (activeFaction.value) sendFaction(activeFaction.value)
-    // 风格：每次就绪都重放，保证 iframe 重建后按记忆恢复
-    sendTheme(activeStyle.value)
   } else if (msg.type === 'ipage:height' && typeof msg.height === 'number') {
     const h = Math.max(Math.ceil(msg.height), 480)
     if (frameRef.value) frameRef.value.style.height = h + 'px'
@@ -423,10 +510,9 @@ async function rebuild() {
   dockState.value = null
   dragging.value = false
   dragRatio.value = 0
-  // 换页即重置阵营筛选（新页面默认"全部"）
+  // 换页即重置筛选（新页面默认"全部"）
   activeFaction.value = ''
-  // 风格按页面记忆：同一页面恢复上次选择，新页面回到标准
-  activeStyle.value = readStoredStyle()
+  activeDim.value = {}
   if (!props.html) {
     srcdoc.value = ''
     return
@@ -442,17 +528,7 @@ async function rebuild() {
     }
   }
   // 深拷贝切断响应式代理（postMessage 结构化克隆本身也会处理）
-  const bundle = props.bundle || { question: '', datasets: [] }
-  pendingPayload = JSON.parse(JSON.stringify({
-    data: {
-      ...bundle,
-      mapAvailable: typeof bundle.mapAvailable === 'boolean'
-        ? bundle.mapAvailable
-        : computeMapAvailable(bundle),
-    },
-    tileLayers,
-    fallbackTileLayers,
-  }))
+  pendingPayload = JSON.parse(JSON.stringify(buildPayload()))
   const composed = buildSrcdoc(props.html)
   // 同一次 patch 内换 key + 赋最终 srcdoc：新 iframe 元素出生即携带完整文档，
   // 规避 Chromium 对"空 srcdoc → 正文"快速连改时提交空白文档的问题。
@@ -529,13 +605,6 @@ onBeforeUnmount(() => {
 .dock-label {
   color: #64748b;
   margin-right: 2px;
-}
-/* 风格选择固定在同行右侧；无阵营时独占一行 */
-.dock-style {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 .dock-chip {
   padding: 2px 10px;

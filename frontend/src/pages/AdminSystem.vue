@@ -102,9 +102,67 @@
                 <el-button style="margin-right:8px" @click="toggleAllGroups">
                   {{ allGroupsExpanded ? '全部收起' : '全部展开' }}
                 </el-button>
+                <el-button style="margin-right:8px" @click="openTransImport">导入翻译</el-button>
                 <el-button type="primary" @click="openSelectDataset">选择数据集</el-button>
               </div>
             </div>
+
+            <!-- 字段翻译 Excel 导入：先预览匹配率，确认后再覆盖入库 -->
+            <el-dialog v-model="showTransImport" title="导入字段翻译（Excel）" width="760px">
+              <el-form label-width="96px">
+                <el-form-item label="目标数据源" required>
+                  <el-select v-model="transDbId" placeholder="请选择数据源（避免跨库同名表歧义）" style="width:100%">
+                    <el-option v-for="db in databases" :key="db.id" :label="db.name" :value="db.id" />
+                  </el-select>
+                </el-form-item>
+                <el-form-item label="Excel 文件" required>
+                  <div style="width:100%">
+                    <el-upload
+                      ref="transUploadRef"
+                      :auto-upload="false"
+                      :limit="1"
+                      accept=".xlsx"
+                      :on-change="onTransFileChange"
+                    >
+                      <el-button>选择 xlsx 文件</el-button>
+                      <template #tip>
+                        <div class="el-upload__tip">
+                          第 1 行为各表表名，第 2 行为 字段名称 / 数据类型 / 字段含义 / 数据来源；仅支持 .xlsx
+                        </div>
+                      </template>
+                    </el-upload>
+                    <el-button link type="primary" style="margin-top:6px" @click="downloadTransTemplate">下载标准模板</el-button>
+                  </div>
+                </el-form-item>
+              </el-form>
+
+              <div v-if="transPreview" style="border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;font-size:13px">
+                <div>
+                  表块 {{ transPreview.tables || 0 }} 个，字段 {{ transPreview.parsedRows || 0 }} 个；
+                  匹配表 {{ transPreview.matchedTables || 0 }} 个，匹配字段 {{ transPreview.matchedFields || 0 }} 个
+                </div>
+                <div v-if="transPreview.unmatchedTables?.length" style="color:#b45309;margin-top:6px">
+                  未匹配表：{{ transPreview.unmatchedTables.join('、') }}
+                </div>
+                <div v-if="transPreview.ambiguousTables?.length" style="color:#b45309;margin-top:6px">
+                  歧义表：{{ transPreview.ambiguousTables.join('、') }}
+                </div>
+                <div v-if="transPreview.unmatchedFields?.length" style="color:#b45309;margin-top:6px">
+                  未匹配字段：{{ transPreview.unmatchedFields.slice(0, 30).join('、') }}
+                </div>
+                <div v-if="transPreview.notes?.length" style="color:#64748b;margin-top:6px">
+                  {{ transPreview.notes.join('；') }}
+                </div>
+              </div>
+
+              <template #footer>
+                <el-button @click="showTransImport = false">关闭</el-button>
+                <el-button :loading="transLoading" @click="runTransImport(true)">预览匹配</el-button>
+                <el-button type="primary" :loading="transLoading" :disabled="!transFile" @click="runTransImport(false)">
+                  确认导入
+                </el-button>
+              </template>
+            </el-dialog>
 
             <!-- 按数据源分层：组头显示库信息与注解状态，组内沿用原有表格与全部操作 -->
             <el-collapse v-model="expandedGroups" class="ds-groups">
@@ -656,7 +714,9 @@
               <template #default="scope">
                 <el-select v-model="scope.row.symbol" placeholder="未设置" size="small" style="width:100%">
                   <el-option label="未设置" value="" />
-                  <el-option v-for="s in SEMANTIC_SYMBOL_OPTIONS" :key="s" :label="s" :value="s" />
+                  <el-option-group v-for="g in SEMANTIC_SYMBOL_GROUPS" :key="g.key" :label="g.label">
+                    <el-option v-for="s in g.options" :key="s.value" :label="s.label" :value="s.value" />
+                  </el-option-group>
                 </el-select>
               </template>
             </el-table-column>
@@ -703,7 +763,9 @@
           <el-form-item label="默认符号">
             <el-select v-model="dsSemanticForm.symbolDefault" placeholder="未设置" style="width:100%">
               <el-option label="未设置" value="" />
-              <el-option v-for="s in SEMANTIC_SYMBOL_OPTIONS" :key="s" :label="s" :value="s" />
+              <el-option-group v-for="g in SEMANTIC_SYMBOL_GROUPS" :key="g.key" :label="g.label">
+                <el-option v-for="s in g.options" :key="s.value" :label="s.label" :value="s.value" />
+              </el-option-group>
             </el-select>
           </el-form-item>
           <el-form-item label="航迹拆分键">
@@ -880,6 +942,10 @@ import Layout from '@/components/Layout.vue'
 import DatasetAnnotationWorkflow from '@/components/DatasetAnnotationWorkflow.vue'
 import api from '@/services/api'
 import { probeSameOriginTiles } from '@/utils/mapTileConfig'
+import {
+  SYMBOL_GROUPS as SEMANTIC_SYMBOL_GROUPS,
+  ENTITY_KIND_OPTIONS as SEMANTIC_ENTITY_KIND_OPTIONS,
+} from '@/utils/symbolCatalog'
 
 const activeTab = ref('database')
 
@@ -1009,6 +1075,70 @@ async function deleteDriver(row: any) {
     if (e !== 'cancel') ElMessage.error('删除失败: ' + (e?.serverMessage || ''))
   }
 }
+
+// ── 字段翻译 Excel 导入（dataset 页签） ──
+// 先 dryRun 预览匹配率，确认后再覆盖入库；文件只在 admin-service 本地解析，不外发。
+const showTransImport = ref(false)
+const transDbId = ref('')
+const transFile = ref<File | null>(null)
+const transUploadRef = ref<any>(null)
+const transPreview = ref<any>(null)
+const transLoading = ref(false)
+
+function openTransImport() {
+  showTransImport.value = true
+}
+
+function onTransFileChange(file: any) {
+  transFile.value = file?.raw || null
+  transPreview.value = null
+}
+
+async function runTransImport(dryRun: boolean) {
+  if (!transFile.value) {
+    ElMessage.warning('请先选择 xlsx 文件')
+    return
+  }
+  const form = new FormData()
+  form.append('file', transFile.value)
+  if (transDbId.value) form.append('databaseId', transDbId.value)
+  form.append('dryRun', dryRun ? 'true' : 'false')
+  transLoading.value = true
+  try {
+    const res: any = await api.post('/admin/annotation/translation/import', form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 60000
+    })
+    transPreview.value = res
+    if (dryRun) {
+      ElMessage.success(`预览完成：匹配 ${res.matchedFields || 0} 个字段`)
+    } else {
+      ElMessage.success(`导入完成：写入 ${res.written || 0} 条翻译`)
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.serverMessage || e?.message || '导入失败')
+  } finally {
+    transLoading.value = false
+  }
+}
+
+async function downloadTransTemplate() {
+  try {
+    const blob: any = await api.get('/admin/annotation/translation/template', {
+      responseType: 'blob',
+      timeout: 30000
+    })
+    const url = URL.createObjectURL(new Blob([blob]))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'translation-template.xlsx'
+    a.click()
+    URL.revokeObjectURL(url)
+  } catch (e: any) {
+    ElMessage.error(e?.serverMessage || e?.message || '模板下载失败')
+  }
+}
+
 
 function openAddDatabase() {
   editingDbId.value = null
@@ -1178,11 +1308,11 @@ function toggleAllGroups() {
     : groupedDatasets.value.map((group: any) => group.key)
 }
 
-// 首次拿到数据时默认全部展开；此后尊重用户的折叠状态（重新加载不回弹）
+// 首次拿到数据时默认收起全部分组；此后尊重用户的展开/收起状态（重新加载不回弹）
 watch(groupedDatasets, (groups) => {
   if (groupsInitialized || groups.length === 0) return
   groupsInitialized = true
-  expandedGroups.value = groups.map((group: any) => group.key)
+  expandedGroups.value = []
 }, { immediate: true })
 
 // 仅显示已连接的数据库
@@ -1642,29 +1772,12 @@ const SEMANTIC_ROLE_OPTIONS = [
   { label: '序号 (seq)', value: 'seq' },
   { label: '度量 (measure)', value: 'measure' },
   { label: '维度 (dimension)', value: 'dimension' },
+  { label: '阵营 (faction)', value: 'faction' },
   { label: '状态 (status)', value: 'status' },
   { label: '高度 (altitude)', value: 'altitude' },
   { label: '速度 (speed)', value: 'speed' },
-  { label: '航向 (heading)', value: 'heading' }
-]
-
-const SEMANTIC_SYMBOL_OPTIONS = [
-  'fighter', 'awacs', 'recon', 'bomber', 'base', 'sam', 'radar',
-  'coastal', 'flag', 'depot', 'fuel', 'anchor', 'runway', 'tower',
-  'boom', 'cross', 'magnifier', 'ring', 'dot'
-]
-
-const SEMANTIC_ENTITY_KIND_OPTIONS = [
-  { label: '空中目标 (air)', value: 'air' },
-  { label: '地面设施 (ground_facility)', value: 'ground_facility' },
-  { label: '基地 (base)', value: 'base' },
-  { label: '部队单位 (unit)', value: 'unit' },
-  { label: '人员 (person)', value: 'person' },
-  { label: '组织机构 (organization)', value: 'organization' },
-  { label: '任务/行动 (task)', value: 'task' },
-  { label: '区域 (area)', value: 'area' },
-  { label: '物资/装备 (resource)', value: 'resource' },
-  { label: '其他 (other)', value: 'other' }
+  { label: '航向 (heading)', value: 'heading' },
+  { label: '轨迹几何 (path)', value: 'path' }
 ]
 
 /**

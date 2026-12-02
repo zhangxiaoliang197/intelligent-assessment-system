@@ -1,0 +1,8 @@
+{
+  "mock_enemy_threat": "threat",
+  "mock_target": "target",
+  "mock_aircraft": "base",
+  "mock_strike_event": "event_strike",
+  "mock_battle_damage": "event_damage",
+  "mock_recon_event": "event_recon"
+}
