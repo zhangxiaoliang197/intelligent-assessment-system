@@ -100,6 +100,9 @@ GeoWebCache-使用指南.md
 **/data/*.empty_backup
 *.bak
 
+# 专题定制运行时数据（用户生成的专题页面，服务自动生成，不入库）
+python/qa-service/data/topics/
+
 # 本体分步构建任务的运行时状态数据（含文档原文、LLM 结果，服务自动生成，不入库）
 python/ontology-service/data/build_jobs/
 

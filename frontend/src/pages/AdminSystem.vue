@@ -374,6 +374,38 @@
             </div>
           </div>
         </el-tab-pane>
+
+        <el-tab-pane label="MCP 管理" name="mcp">
+          <div class="tab-content">
+            <div class="section-header">
+              <h3>MCP 接口管理</h3>
+              <el-button type="primary" @click="openMcpDialog()">新增 MCP 工具</el-button>
+            </div>
+
+            <el-table :data="mcpTools" style="width: 100%" stripe>
+              <el-table-column type="index" label="#" width="50" />
+              <el-table-column prop="name" label="工具名称" min-width="140" />
+              <el-table-column prop="serverUrl" label="服务地址" min-width="200" show-overflow-tooltip />
+              <el-table-column prop="description" label="功能描述" min-width="180" show-overflow-tooltip />
+              <el-table-column prop="scenario" label="应用场景" min-width="160" show-overflow-tooltip />
+              <el-table-column prop="category" label="分类" width="100" />
+              <el-table-column label="状态" width="90" align="center">
+                <template #default="{ row }">
+                  <el-tag :type="row.enabled ? 'success' : 'info'" size="small">{{ row.enabled ? '启用' : '停用' }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="150" align="center">
+                <template #default="{ row }">
+                  <el-button size="small" @click="openMcpDialog(row)">编辑</el-button>
+                  <el-button type="danger" size="small" @click="deleteMcpTool(row)">删除</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+            <div style="margin-top: 12px; color: #909399; font-size: 12px;">
+              提示：MCP 工具结构（功能描述、应用场景、输入输出）用于评估分析时由 LLM 自动匹配合适的接口调用，返回数据按类型自动选择可视化样式。
+            </div>
+          </div>
+        </el-tab-pane>
       </el-tabs>
 
       <!-- 大模型配置 新增/编辑对话框 -->
@@ -446,6 +478,40 @@
         <template #footer>
           <el-button @click="showMapDialog = false">取消</el-button>
           <el-button type="primary" @click="saveMapConfig">{{ editingMapId ? '保存' : '创建' }}</el-button>
+        </template>
+      </el-dialog>
+
+      <!-- 新增/编辑 MCP 工具对话框 -->
+      <el-dialog v-model="showMcpDialog" :title="editingMcpId ? '编辑 MCP 工具' : '新增 MCP 工具'" width="640px">
+        <el-form :model="mcpForm" label-width="100px">
+          <el-form-item label="工具名称" required>
+            <el-input v-model="mcpForm.name" placeholder="如：查询气象、获取地理边界" />
+          </el-form-item>
+          <el-form-item label="服务地址" required>
+            <el-input v-model="mcpForm.serverUrl" placeholder="http://host:port/mcp" />
+          </el-form-item>
+          <el-form-item label="功能描述">
+            <el-input v-model="mcpForm.description" type="textarea" :rows="2" placeholder="这个工具做什么" />
+          </el-form-item>
+          <el-form-item label="应用场景">
+            <el-input v-model="mcpForm.scenario" type="textarea" :rows="2" placeholder="什么时候适合调用这个工具" />
+          </el-form-item>
+          <el-form-item label="输入参数">
+            <el-input v-model="mcpForm.inputSchema" type="textarea" :rows="3" placeholder="输入参数 JSON Schema" />
+          </el-form-item>
+          <el-form-item label="输出结构">
+            <el-input v-model="mcpForm.outputSchema" type="textarea" :rows="3" placeholder="输出结构 JSON Schema" />
+          </el-form-item>
+          <el-form-item label="分类">
+            <el-input v-model="mcpForm.category" placeholder="如：气象、地理、装备" />
+          </el-form-item>
+          <el-form-item label="启用">
+            <el-switch v-model="mcpForm.enabled" />
+          </el-form-item>
+        </el-form>
+        <template #footer>
+          <el-button @click="showMcpDialog = false">取消</el-button>
+          <el-button type="primary" @click="saveMcpTool">保存</el-button>
         </template>
       </el-dialog>
 
@@ -2853,6 +2919,72 @@ async function loadMapConfigs() {
   } catch {}
 }
 
+// ==================== MCP 管理 ====================
+const mcpTools = ref<any[]>([])
+const showMcpDialog = ref(false)
+const editingMcpId = ref('')
+const mcpForm = ref<any>({
+  name: '', serverUrl: '', description: '', scenario: '',
+  inputSchema: '', outputSchema: '', category: '', enabled: true
+})
+
+async function loadMcpTools() {
+  try {
+    const res = await api.get('/admin/mcp/list')
+    if (res && res.success) mcpTools.value = res.tools || []
+  } catch {}
+}
+
+function openMcpDialog(row?: any) {
+  if (row) {
+    editingMcpId.value = row.id
+    mcpForm.value = {
+      name: row.name || '', serverUrl: row.serverUrl || '',
+      description: row.description || '', scenario: row.scenario || '',
+      inputSchema: row.inputSchema || '', outputSchema: row.outputSchema || '',
+      category: row.category || '', enabled: row.enabled !== false
+    }
+  } else {
+    editingMcpId.value = ''
+    mcpForm.value = {
+      name: '', serverUrl: '', description: '', scenario: '',
+      inputSchema: '', outputSchema: '', category: '', enabled: true
+    }
+  }
+  showMcpDialog.value = true
+}
+
+async function saveMcpTool() {
+  if (!mcpForm.value.name.trim()) { ElMessage.warning('请输入工具名称'); return }
+  if (!mcpForm.value.serverUrl.trim()) { ElMessage.warning('请输入服务地址'); return }
+  try {
+    if (editingMcpId.value) {
+      await api.put(`/admin/mcp/${editingMcpId.value}`, mcpForm.value)
+      ElMessage.success('MCP 工具已更新')
+    } else {
+      await api.post('/admin/mcp', mcpForm.value)
+      ElMessage.success('MCP 工具已保存')
+    }
+    showMcpDialog.value = false
+    loadMcpTools()
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || '保存失败')
+  }
+}
+
+async function deleteMcpTool(row: any) {
+  try {
+    await ElMessageBox.confirm(`确定删除 MCP 工具"${row.name}"吗？`, '提示', { type: 'warning' })
+  } catch { return }
+  try {
+    await api.delete(`/admin/mcp/${row.id}`)
+    ElMessage.success('删除成功')
+    loadMcpTools()
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || '删除失败')
+  }
+}
+
 // ==================== 初始化 ====================
 onMounted(() => {
   loadDatabases()
@@ -2861,6 +2993,7 @@ onMounted(() => {
   loadIndicators()
   loadLlmConfigs()
   loadMapConfigs()
+  loadMcpTools()
 })
 </script>
 

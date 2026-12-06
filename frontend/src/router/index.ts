@@ -15,6 +15,9 @@ import InteractivePage from '@/pages/InteractivePage.vue'
 import InteractiveView from '@/pages/InteractiveView.vue'
 import SituationPageDialog from '@/pages/SituationPageDialog.vue'
 import OntologyDetail from '@/pages/OntologyDetail.vue'
+import TopicCustomize from '@/pages/TopicCustomize.vue'
+import TopicView from '@/pages/TopicView.vue'
+import UnifiedChat from '@/pages/UnifiedChat.vue'
 
 const routes: Array<RouteRecordRaw> = [
   {
@@ -103,6 +106,27 @@ const routes: Array<RouteRecordRaw> = [
     name: 'SituationPageDialog',
     component: SituationPageDialog,
     meta: { title: '态势页面' }
+  },
+  {
+    // 专题定制：左右分栏对话式生成可视化分析界面（板块化 dashboard）
+    path: '/topic-customize',
+    name: 'TopicCustomize',
+    component: TopicCustomize,
+    meta: { title: '专题定制' }
+  },
+  {
+    // 专题共享访问（只读）
+    path: '/topic/view/:id',
+    name: 'TopicView',
+    component: TopicView,
+    meta: { title: '专题查看' }
+  },
+  {
+    // 统一问答：一个入口覆盖知识问答/指标分析/评估分析所有场景
+    path: '/unified',
+    name: 'UnifiedChat',
+    component: UnifiedChat,
+    meta: { title: '统一问答' }
   },
   {
     // 态势页工作台（从主对话框"打开态势页面"进入；支持 ?pageId= 直达）

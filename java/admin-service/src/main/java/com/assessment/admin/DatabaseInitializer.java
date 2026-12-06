@@ -201,7 +201,8 @@ public class DatabaseInitializer implements CommandLineRunner {
         config.setName("DeepSeek 默认");
         config.setType("deepseek");
         config.setApiUrl("https://api.deepseek.com/v1");
-        config.setApiKey("");
+        String envKey = System.getenv("LLM_API_KEY");
+        config.setApiKey(envKey != null ? envKey : "");
         config.setModel("deepseek-chat");
         config.setTemperature(0.7);
         config.setMaxTokens(2000);

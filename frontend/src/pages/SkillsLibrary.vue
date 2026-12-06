@@ -413,20 +413,41 @@
           <div class="ai-creator-intro">
             <el-icon><MagicStick /></el-icon>
             <div>
-              <strong>描述业务目标，系统自动拆解数据步骤和运行编排</strong>
+              <strong>连续提出你的分析问题，系统自动综合成一个 Skill</strong>
               <span>生成结果只会保存为私有草稿，确认后才能发布。</span>
             </div>
           </div>
+
+          <div class="ai-questions">
+            <div v-for="(q, index) in aiQuestions" :key="index" class="ai-question-item">
+              <span class="ai-question-index">{{ index + 1 }}</span>
+              <span class="ai-question-text">{{ q }}</span>
+              <el-button link type="danger" :icon="Delete" @click="removeAiQuestion(index)" />
+            </div>
+            <div v-if="!aiQuestions.length" class="ai-question-empty">
+              尚未添加问题，请在下方逐个输入你的分析问题
+            </div>
+          </div>
+
+          <div class="ai-question-input">
+            <el-input
+              v-model="aiQuestionInput"
+              placeholder="输入一个分析问题，如：红方各基地的战备完好率分别是多少？"
+              clearable
+              @keydown.enter="addAiQuestion"
+            />
+            <el-button :icon="Plus" :disabled="!aiQuestionInput.trim()" @click="addAiQuestion">添加</el-button>
+          </div>
+
           <el-form label-position="top">
-            <el-form-item label="想解决什么问题">
+            <el-form-item label="总体目标（可选）">
               <el-input
                 v-model="aiRequirement"
                 type="textarea"
-                :rows="4"
+                :rows="2"
                 maxlength="4000"
                 show-word-limit
-                placeholder="描述需求；Enter 生成，Shift+Enter 换行"
-                @keydown="sendMessageOnEnter($event, generateAiDraft)"
+                placeholder="可选：一句话描述整体分析目标"
               />
             </el-form-item>
             <div class="ai-creator-options">
@@ -438,6 +459,7 @@
                 <strong>{{ dataSourceId ? '使用当前数据源' : '未选择数据源' }}</strong>
                 <small v-if="smartDraft">
                   已读取 {{ smartDraft.dataContext.datasetCount }} 个数据集
+                  <template v-if="smartDraft.dataContext.questionCount"> · {{ smartDraft.dataContext.questionCount }} 个问题</template>
                 </small>
               </div>
             </div>
@@ -472,7 +494,7 @@
           <el-button @click="aiCreatorVisible = false">取消</el-button>
           <el-button
             :loading="aiGenerating"
-            :disabled="aiRequirement.trim().length < 5"
+            :disabled="!canGenerateAi"
             @click="generateAiDraft"
           >
             {{ smartDraft ? '重新生成' : '生成草稿' }}
@@ -551,7 +573,6 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import SkillEditorDialog from '@/components/evaluation/SkillEditorDialog.vue'
 import SkillMarkdownDialog from '@/components/evaluation/SkillMarkdownDialog.vue'
 import SkillOperationsDrawer from '@/components/evaluation/SkillOperationsDrawer.vue'
-import { sendMessageOnEnter } from '@/utils/messageInput'
 import {
   cloneEvaluationSkill,
   createEvaluationSkill,
@@ -598,6 +619,8 @@ const markdownVisible = ref(false)
 const markdownSkill = ref<EvaluationSkill | null>(null)
 const aiCreatorVisible = ref(false)
 const aiRequirement = ref('')
+const aiQuestions = ref<string[]>([])
+const aiQuestionInput = ref('')
 const aiMaxSteps = ref(6)
 const aiGenerating = ref(false)
 const aiSaving = ref(false)
@@ -892,17 +915,35 @@ const openCreateEditor = () => {
 
 const openAiCreator = () => {
   aiRequirement.value = ''
+  aiQuestions.value = []
+  aiQuestionInput.value = ''
   aiMaxSteps.value = 6
   smartDraft.value = null
   aiCreatorVisible.value = true
 }
 
+const addAiQuestion = () => {
+  const text = aiQuestionInput.value.trim()
+  if (!text || aiQuestions.value.length >= 20) return
+  aiQuestions.value.push(text)
+  aiQuestionInput.value = ''
+}
+
+const removeAiQuestion = (index: number) => {
+  aiQuestions.value.splice(index, 1)
+}
+
+const canGenerateAi = computed(() =>
+  !aiGenerating.value && (aiRequirement.value.trim().length >= 5 || aiQuestions.value.length > 0)
+)
+
 const generateAiDraft = async () => {
-  if (aiGenerating.value || aiRequirement.value.trim().length < 5) return
+  if (aiGenerating.value || (!aiRequirement.value.trim() && !aiQuestions.value.length)) return
   aiGenerating.value = true
   try {
     smartDraft.value = await generateEvaluationSkillDraft({
       requirement: aiRequirement.value.trim(),
+      questions: aiQuestions.value.slice(),
       dataSourceId: props.dataSourceId || undefined,
       maxSteps: aiMaxSteps.value
     })
@@ -1224,6 +1265,13 @@ onMounted(loadSkills)
 .ai-creator-intro div { display: flex; flex-direction: column; gap: 4px; }
 .ai-creator-intro strong { color: var(--text-primary); font-size: 14px; }
 .ai-creator-intro span { color: var(--text-tertiary); font-size: 12px; }
+.ai-questions { display: flex; flex-direction: column; gap: 8px; max-height: 200px; overflow-y: auto; }
+.ai-question-item { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: 1px solid var(--border-light); border-radius: var(--radius-md); background: white; }
+.ai-question-index { flex-shrink: 0; width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; border-radius: 50%; color: #6366f1; background: #eef2ff; font-size: 12px; font-weight: 700; }
+.ai-question-text { flex: 1; min-width: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.5; word-break: break-word; }
+.ai-question-empty { padding: 14px; border: 1px dashed var(--border-light); border-radius: var(--radius-md); color: var(--text-muted); font-size: 12px; text-align: center; }
+.ai-question-input { display: flex; gap: 10px; }
+.ai-question-input .el-input { flex: 1; }
 .ai-creator-options { display: grid; grid-template-columns: 180px 1fr; gap: 18px; align-items: stretch; }
 .ai-data-context { display: flex; flex-direction: column; justify-content: center; padding: 10px 14px; border: 1px solid var(--border-light); border-radius: var(--radius-md); background: var(--bg-secondary); }
 .ai-data-context span, .ai-data-context small { color: var(--text-muted); font-size: 11px; }

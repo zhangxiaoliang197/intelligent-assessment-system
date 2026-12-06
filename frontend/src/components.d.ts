@@ -63,6 +63,7 @@ declare module 'vue' {
     FollowupAnswer: typeof import('./components/evaluation/FollowupAnswer.vue')['default']
     GeoMap: typeof import('./components/GeoMap.vue')['default']
     Layout: typeof import('./components/Layout.vue')['default']
+    McpResultView: typeof import('./components/evaluation/McpResultView.vue')['default']
     OntologySupport: typeof import('./components/evaluation/OntologySupport.vue')['default']
     PageSandbox: typeof import('./components/interactive/PageSandbox.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
@@ -74,6 +75,7 @@ declare module 'vue' {
     SkillOperationsDrawer: typeof import('./components/evaluation/SkillOperationsDrawer.vue')['default']
     SkillSelector: typeof import('./components/interactive/SkillSelector.vue')['default']
     ToolSwitchBar: typeof import('./components/ToolSwitchBar.vue')['default']
+    TopicBoard: typeof import('./components/evaluation/TopicBoard.vue')['default']
   }
   export interface ComponentCustomProperties {
     vLoading: typeof import('element-plus/es')['ElLoadingDirective']

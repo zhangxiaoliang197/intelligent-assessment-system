@@ -558,6 +558,20 @@
                       @jump="jumpToOntologyGraph(msg.followup)"
                     />
 
+                    <!-- MCP 工具调用：评估分析时按问题匹配调用外部 MCP 接口 -->
+                    <div v-if="msg.role === 'assistant' && msg.result" class="mcp-entry">
+                      <el-button size="small" plain :loading="msg.mcpLoading" @click="callMcp(msg)">
+                        调用 MCP 工具分析
+                      </el-button>
+                    </div>
+                    <div v-if="msg.mcp" class="mcp-answer">
+                      <div class="mcp-answer-head">
+                        <el-tag size="small" type="success" effect="light">{{ msg.mcp.toolName }}</el-tag>
+                        <span class="mcp-answer-desc">{{ msg.mcp.description }}</span>
+                      </div>
+                      <McpResultView :data="msg.mcp.structured" :text="msg.mcp.text" />
+                    </div>
+
                     <!-- 地图显示提示 -->
                     <div v-if="msg.showMapPrompt" class="map-prompt">
                       <div class="map-prompt-text">
@@ -631,7 +645,7 @@
                 <div
                   v-for="step in executionSteps"
                   :key="step.step"
-                  :class="['inline-step', getStepStatusClass(step.status)]"
+                  :class="['inline-step', getStepStatusClass(step.status), { 'harness-step': step.harness }]"
                 >
                   <div class="inline-step-header">
                     <span class="inline-step-icon">
@@ -641,6 +655,11 @@
                       <el-icon v-else><Clock /></el-icon>
                     </span>
                     <span class="inline-step-title">{{ formatStepTitle(step) }}</span>
+                  </div>
+                  <div v-if="step.harness" class="harness-feedback-line">
+                    <el-tag :type="step.status === 'error' ? 'danger' : 'success'" size="small" effect="light">
+                      {{ step.status === 'error' ? '自检未通过' : '自检通过' }}
+                    </el-tag>
                   </div>
                   <div v-if="step.phase === 'dataset'" class="inline-step-meta">
                     <el-tag size="small" effect="plain">数据集 {{ step.sequence }}/{{ step.total }}</el-tag>
@@ -796,6 +815,7 @@ import SituationArtifactDialog from '@/components/evaluation/SituationArtifactDi
 import OntologySupport from '@/components/evaluation/OntologySupport.vue'
 import FollowupAnalysis from '@/components/evaluation/FollowupAnalysis.vue'
 import FollowupAnswer from '@/components/evaluation/FollowupAnswer.vue'
+import McpResultView from '@/components/evaluation/McpResultView.vue'
 import GeoMap from '@/components/GeoMap.vue'
 import { processMapData, extractGeoFromResults } from '@/composables/useMapPrompt'
 import { stripMapAnnotationBlock } from '@/utils/mapAnnotationParser'
@@ -1393,6 +1413,7 @@ const getStepStatusClass = (status: string) => {
 }
 
 const formatStepTitle = (step: any) => {
+  if (step.harness) return step.description
   if (step.phase === 'dataset') {
     return `Skill ${step.sequence}/${step.total} · ${step.description}`
   }
@@ -1591,6 +1612,29 @@ const onFollowupAnswer = (sourceMsg: any, payload: any) => {
   })
   messages.value.push(answerMessage)
   setTimeout(() => scrollToBottom(), 60)
+}
+
+// MCP 工具调用：按当前问题匹配合适的 MCP 接口并调用，结果用可视化样式展示
+const callMcp = async (msg: any) => {
+  if (msg.mcpLoading) return
+  msg.mcpLoading = true
+  try {
+    const res: any = await api.post('/evaluation/mcp/call', {
+      query: msg.question || ''
+    })
+    const tool = res?.tool || {}
+    const result = res?.result || {}
+    msg.mcp = {
+      toolName: tool.name || 'MCP 工具',
+      description: tool.description || '',
+      structured: result.structured,
+      text: result.success === false ? (result.error || '') : (result.text || '')
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.serverMessage || 'MCP 调用失败')
+  } finally {
+    msg.mcpLoading = false
+  }
 }
 
 // 跳转动态本体：把本次关注节点/关系写入 sessionStorage，由图谱页高亮展示
@@ -2713,6 +2757,29 @@ onMounted(async () => {
   font-size: 12px;
 }
 
+.mcp-entry {
+  margin: 8px 0;
+}
+.mcp-answer {
+  min-width: 0;
+  max-width: 100%;
+  margin: 8px 0;
+  padding: 12px;
+  border: 1px solid #d1fae5;
+  border-radius: 10px;
+  background: #f0fdf4;
+}
+.mcp-answer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.mcp-answer-desc {
+  font-size: 12px;
+  color: #6b7280;
+}
+
 .message-text {
   padding: 1rem;
   border-radius: 0.75rem;
@@ -3338,6 +3405,26 @@ onMounted(async () => {
 .inline-step-detail {
   color: #6b7280;
   font-size: 12px;
+  padding-left: 24px;
+}
+.inline-step.harness-step {
+  margin-left: 18px;
+  border-left: 2px solid #e5e7eb;
+  background: #fafbfc;
+  padding-left: 14px;
+}
+.inline-step.harness-step.completed {
+  border-left-color: #34d399;
+  background: #f0fdf4;
+}
+.inline-step.harness-step.error {
+  border-left-color: #f87171;
+  background: #fef2f2;
+}
+.harness-feedback-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   padding-left: 24px;
 }
 .inline-step-thinking {

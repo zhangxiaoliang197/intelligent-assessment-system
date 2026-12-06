@@ -217,6 +217,13 @@ const tools = [
     icon: MagicStick,
     color: '#10b981',
     path: '/situation-page'
+  },
+  {
+    id: 5,
+    name: '专题定制',
+    icon: DataAnalysis,
+    color: '#8b5cf6',
+    path: '/topic-customize'
   }
 ]
 
@@ -277,7 +284,7 @@ const handleSearch = () => {
     sessionStorage.setItem('portal_attachment_filename', attachments.value.find(a => a.status === 'success')?.filename || '')
   }
   router.push({
-    path: '/qa',
+    path: '/unified',
     query: { q: searchQuery.value || undefined }
   })
 }

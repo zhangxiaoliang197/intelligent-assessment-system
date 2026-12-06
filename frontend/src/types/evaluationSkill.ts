@@ -392,6 +392,7 @@ export interface ImportSkillsResult {
 
 export interface SkillAiDraftRequest {
   requirement: string
+  questions?: string[]
   dataSourceId?: string
   maxSteps?: number
 }
@@ -401,6 +402,7 @@ export interface SkillAiDraftResult {
   dataContext: {
     datasetCount: number
     dataSourceComplete: boolean
+    questionCount?: number
   }
 }
 

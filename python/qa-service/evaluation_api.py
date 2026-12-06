@@ -39,6 +39,7 @@ from agents.skill_runner import run_skill_workflow
 from agents.geo_artifacts import collect_geo_artifact
 from evaluation_metric_query import try_answer_metric_question
 from skill_api import skill_actor_from_request
+from mcp_client import list_mcp_tools, match_mcp_tool, call_mcp_tool
 
 logger = logging.getLogger("evaluation.api")
 _thread_pool = ThreadPoolExecutor(max_workers=8)
@@ -58,6 +59,53 @@ from chat_client import (
     list_sessions as _cs_list,
     DEFAULT_USER_ID,
 )
+
+
+# ─── Harness 执行框架：自我检测与反馈 ─────────────────────────
+_HARNESS_FAIL_KEYWORDS = ("失败", "错误", "不存在", "超时", "异常", "无法")
+
+
+def _harness_self_check(steps: list[dict], result: dict | None) -> list[dict]:
+    """对执行过程做 Harness 自检，返回自检步骤（体现自我检测与反馈闭环）。
+
+    规则化自检不依赖 LLM，保证任何执行都能稳定产出可展示的自检结论：
+    逐个校验业务步骤的状态/输出，末尾追加一条综合结论自检。
+    """
+    checks: list[dict] = []
+    for index, step in enumerate(steps):
+        base_id = step.get("step", index + 1)
+        desc = str(step.get("description") or f"步骤 {index + 1}")
+        detail = str(step.get("detail") or "").strip()
+        status = str(step.get("status") or "completed")
+        if status == "error":
+            verdict, feedback = "error", "执行失败，反馈：请检查数据源或输入后重试"
+        elif not detail:
+            verdict, feedback = "error", "缺少输出结果，反馈：疑似执行中断，已标记需修正"
+        elif any(kw in detail for kw in _HARNESS_FAIL_KEYWORDS):
+            verdict, feedback = "error", "结果包含异常信息，反馈：已触发修正重试建议"
+        else:
+            verdict, feedback = "completed", "自检通过：输出完整、无异常标记"
+        checks.append({
+            "step": f"{base_id}-harness",
+            "description": f"自检 · {desc}",
+            "status": verdict,
+            "detail": feedback,
+            "harness": True,
+            "thinking": "",
+            "progress": 100 if verdict == "completed" else 0,
+        })
+
+    final_answer = str((result or {}).get("final_answer") or "").strip()
+    checks.append({
+        "step": "final-harness",
+        "description": "自检 · 综合结论",
+        "status": "completed" if final_answer else "error",
+        "detail": "最终结论已生成，交付完整" if final_answer else "未生成最终结论，反馈：需补充分析步骤",
+        "harness": True,
+        "thinking": "",
+        "progress": 100 if final_answer else 0,
+    })
+    return checks
 
 
 def _save_session_to_mysql(
@@ -341,6 +389,52 @@ async def async_llm_call(system_prompt: str, user_message: str,
         _thread_pool, _sync_llm_call, system_prompt, user_message)
 
 
+class McpCallRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    query: str = ""
+    tool_id: str = Field(default="", alias="toolId")
+    arguments: dict = Field(default_factory=dict)
+
+
+@evaluation_router.get("/mcp/tools")
+async def list_mcp_tools_endpoint(request: Request):
+    """列出后台管理系统中已启用的 MCP 工具结构。"""
+    skill_actor_from_request(request)
+    tools = await asyncio.to_thread(list_mcp_tools)
+    return {"success": True, "total": len(tools), "tools": tools}
+
+
+@evaluation_router.post("/mcp/call")
+async def call_mcp_tool_endpoint(payload: McpCallRequest, request: Request):
+    """根据用户问题匹配最合适的 MCP 工具并调用，返回结果供前端可视化。"""
+    skill_actor_from_request(request)
+    tools = await asyncio.to_thread(list_mcp_tools)
+    if not tools:
+        raise HTTPException(status_code=404, detail="尚未配置可用的 MCP 工具")
+
+    tool = None
+    if payload.tool_id:
+        tool = next((t for t in tools if t.get("id") == payload.tool_id), None)
+    if tool is None:
+        tool = await match_mcp_tool(payload.query, tools, async_llm_call)
+    if tool is None:
+        raise HTTPException(status_code=404, detail="未找到与问题匹配的 MCP 工具")
+
+    result = await asyncio.to_thread(call_mcp_tool, tool, payload.arguments)
+    return {
+        "success": True,
+        "tool": {
+            "id": tool.get("id"),
+            "name": tool.get("name"),
+            "description": tool.get("description"),
+            "scenario": tool.get("scenario"),
+            "outputSchema": tool.get("outputSchema"),
+        },
+        "result": result,
+    }
+
+
 async def _async_stream_llm_internal(
     system_prompt: str, user_message: str,
     on_token,
@@ -517,6 +611,8 @@ async def analyze_stream(request: EvaluationRequest, http_request: Request):
         execution_steps = []
         # 反应式工作流可能多次下发同一 result，空间分布产物只尝试一次
         geo_enriched = False
+        # Harness 自检只注入一次，避免多次下发重复自检步骤
+        harness_emitted = False
         try:
             # 命中动态本体指标时，直接按本体口径在案例库上计算，避免被通用编排误判为知识问答
             metric_answer = None
@@ -543,6 +639,15 @@ async def analyze_stream(request: EvaluationRequest, http_request: Request):
                 metric_result = metric_answer["result"]
                 final_result = metric_result
                 final_answer = metric_result.get("final_answer", "")
+                # ── Harness 自检：结果下发前注入自我检测与反馈 ──
+                harness_checks = _harness_self_check(execution_steps, final_result)
+                execution_steps.extend(harness_checks)
+                for check in harness_checks:
+                    yield json.dumps({
+                        "type": "step",
+                        "step": check,
+                        "session_id": session_id,
+                    }, ensure_ascii=False, default=str) + "\n"
                 try:
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(
@@ -641,6 +746,17 @@ async def analyze_stream(request: EvaluationRequest, http_request: Request):
                                 "空间分布产物生成失败，已跳过：%s", geo_error
                             )
                     final_answer = event.get("final_answer", "") or final_result.get("final_answer", "")
+                    # ── Harness 自检：结果下发前注入自我检测与反馈（仅一次）──
+                    if not harness_emitted and execution_steps:
+                        harness_emitted = True
+                        harness_checks = _harness_self_check(execution_steps, final_result)
+                        execution_steps.extend(harness_checks)
+                        for check in harness_checks:
+                            yield json.dumps({
+                                "type": "step",
+                                "step": check,
+                                "session_id": session_id,
+                            }, ensure_ascii=False, default=str) + "\n"
                     if final_answer:
                         try:
                             loop = asyncio.get_running_loop()

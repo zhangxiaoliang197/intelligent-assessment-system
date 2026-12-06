@@ -310,7 +310,8 @@ class CompareExecutionsRequest(BaseModel):
 class SkillAiDraftRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid", str_strip_whitespace=True)
 
-    requirement: str = Field(min_length=5, max_length=4000)
+    requirement: str = Field(default="", max_length=4000)
+    questions: list[str] = Field(default_factory=list, max_length=20)
     database_id: str = Field(default="", max_length=128, alias="dataSourceId")
     max_steps: int = Field(default=6, ge=1, le=12, alias="maxSteps")
 
@@ -358,6 +359,7 @@ async def create_ai_skill_draft(payload: SkillAiDraftRequest, request: Request):
             datasets=datasets,
             llm_call_fn=async_llm_call,
             max_steps=payload.max_steps,
+            questions=payload.questions,
         )
     except SkillAiDraftError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

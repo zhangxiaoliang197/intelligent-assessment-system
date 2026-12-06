@@ -821,7 +821,8 @@ export const generateEvaluationSkillDraft = async (
       datasetCount: Number(response.dataContext?.datasetCount ?? draft.dataContext?.datasetCount) || 0,
       dataSourceComplete: asBoolean(
         response.dataContext?.dataSourceComplete ?? draft.dataContext?.dataSourceComplete
-      )
+      ),
+      questionCount: Number(response.dataContext?.questionCount ?? draft.dataContext?.questionCount) || 0
     }
   }
 }

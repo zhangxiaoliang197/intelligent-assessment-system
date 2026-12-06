@@ -160,10 +160,12 @@ async def generate_skill_draft(
     datasets: List[Dict[str, Any]],
     llm_call_fn: Callable[[str, str], Awaitable[str]],
     max_steps: int = 6,
+    questions: List[str] | None = None,
 ) -> Dict[str, Any]:
     requirement = _text(requirement, 4000)
-    if not requirement:
-        raise SkillAiDraftError("请描述要创建的 Skill 目标")
+    questions = _strings(questions, limit=20, maximum=400)
+    if not requirement and not questions:
+        raise SkillAiDraftError("请描述要创建的 Skill 目标或提出具体问题")
     context = [
         {
             "id": _text(item.get("id"), 128),
@@ -175,13 +177,17 @@ async def generate_skill_draft(
         if isinstance(item, dict)
     ]
     system_prompt = """你是企业数据分析 Skill 设计器。只返回一个 JSON 对象，不要 Markdown。
+用户会给出一个总体目标（requirement）以及一系列具体问题（questions）。请把这一系列问题综合、去重、归类，
+生成一个能回答这些问题的 Skill：步骤覆盖所有问题涉及的数据查询与分析，职责单一、依赖清晰。
 JSON 必须包含 name、description、category、triggers、recommendedQuestions、steps、outputInstruction、orchestration。
 每个 steps 项包含 id(小写英文短横线)、name、description、datasetKeywords、allowReuse、dependsOn、runIf、retryCount、timeoutSeconds、onFailure。
 runIf 仅可为 all_success/any_success/always；onFailure 仅可为 continue/stop/skip_dependents。
-编排 mode 仅可为 sequential/dependency，failurePolicy 仅可为 continue/stop。步骤应可执行、职责单一，并尽量匹配给出的数据集。"""
+编排 mode 仅可为 sequential/dependency，failurePolicy 仅可为 continue/stop。步骤应可执行、职责单一，并尽量匹配给出的数据集。
+recommendedQuestions 应尽量覆盖用户提出的系列问题。"""
     user_message = json.dumps(
         {
             "requirement": requirement,
+            "questions": questions,
             "maxSteps": max(1, min(int(max_steps), 12)),
             "availableDatasets": context,
         },
@@ -192,5 +198,6 @@ runIf 仅可为 all_success/any_success/always；onFailure 仅可为 continue/st
     draft["dataContext"] = {
         "datasetCount": len(context),
         "dataSourceComplete": bool(context),
+        "questionCount": len(questions),
     }
     return draft
