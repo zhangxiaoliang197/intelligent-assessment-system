@@ -280,7 +280,6 @@ async function submit() {
   } finally {
     aiMsg.loading = false
     loading.value = false
-    apply()
     persistSession()
     loadHistoryList()
     scrollBottom()

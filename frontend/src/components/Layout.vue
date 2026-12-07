@@ -57,7 +57,7 @@ const pageTitle = computed(() => {
         'SituationPageDialog': '态势页面',
         'InteractivePage': '态势页面',
         'InteractiveView': '态势页面查看',
-        'TopicCustomize': '专题定制',
+        'TopicCustomize': '专题制定',
         'TopicView': '专题查看',
         'UnifiedChat': '统一问答',
         'AdminSystem': '基础管理系统'
