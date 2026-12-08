@@ -37,6 +37,8 @@ from agents.skill_catalog import (
 )
 from agents.skill_runner import run_skill_workflow
 from agents.geo_artifacts import collect_geo_artifact
+from agents.event_protocol import SCHEMA_VERSION
+from agents.tool_registry import list_tools as list_agent_tool_specs
 from evaluation_metric_query import try_answer_metric_question
 from skill_api import skill_actor_from_request
 from mcp_client import list_mcp_tools, match_mcp_tool, call_mcp_tool
@@ -432,6 +434,29 @@ async def call_mcp_tool_endpoint(payload: McpCallRequest, request: Request):
             "outputSchema": tool.get("outputSchema"),
         },
         "result": result,
+    }
+
+
+@evaluation_router.get("/agent/tools")
+async def get_agent_tools(category: str = "", readOnly: bool = False):
+    """返回 Agent 工具注册表中登记的能力元数据。
+
+    说明：P0 阶段该接口仅用于诊断与自检，不参与任何业务分流；
+    后续 Agent 循环将从同一注册表读取可用能力与只读白名单。
+
+    Args:
+        category: 按分类过滤，空串表示不过滤。
+        readOnly: 为 True 时只返回只读能力。
+
+    Returns:
+        能力元数据列表与协议版本。
+    """
+    tools = list_agent_tool_specs(read_only_only=readOnly, category=category)
+    return {
+        "success": True,
+        "schemaVersion": SCHEMA_VERSION,
+        "total": len(tools),
+        "tools": tools,
     }
 
 
