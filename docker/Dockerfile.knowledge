@@ -17,7 +17,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # 完整复制知识库服务源码（含 models/bge-small-zh-v1.5 嵌入模型）
 COPY python/knowledge-service/ .
+RUN test -s /app/models/bge-small-zh-v1.5/modules.json \
+    && test -s /app/models/bge-small-zh-v1.5/config.json \
+    && (test -s /app/models/bge-small-zh-v1.5/model.safetensors || test -s /app/models/bge-small-zh-v1.5/pytorch_model.bin) \
+    || (echo 'Missing local BGE model. See QUICKSTART.md before building the knowledge image.' >&2; exit 1)
 ENV LOG_DIR=/app/logs \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
     LOG_ENV=prod \
     LOG_LEVEL=INFO
 RUN mkdir -p /app/logs

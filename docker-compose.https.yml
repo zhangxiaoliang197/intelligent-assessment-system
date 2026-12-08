@@ -1,0 +1,8 @@
+services:
+  frontend:
+    ports:
+      - "${ASSESSMENT_HTTPS_PORT:-10443}:443"
+    volumes:
+      - ./docker/nginx.https-listen.conf:/etc/nginx/tls-enabled/https.conf:ro
+      - "${ASSESSMENT_TLS_CERT_FILE:?Set ASSESSMENT_TLS_CERT_FILE}:/run/assessment-tls/cert.pem:ro"
+      - "${ASSESSMENT_TLS_KEY_FILE:?Set ASSESSMENT_TLS_KEY_FILE}:/run/assessment-tls/key.pem:ro"

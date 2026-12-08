@@ -43,6 +43,7 @@ echo "  MySQL: ${MYSQL_USER}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE}"
 DATA_DIR="$BASE_DIR/data"
 # drivers 使用 Docker 命名卷（首次自动从镜像内 /app/drivers 复制，无需宿主机目录）
 mkdir -p "$DATA_DIR/knowledge"
+mkdir -p "$DATA_DIR/knowledge-uploads"
 mkdir -p "$DATA_DIR/qdrant"
 mkdir -p "$DATA_DIR/qa"
 mkdir -p "$DATA_DIR/ontology"
@@ -274,6 +275,7 @@ docker run -d --name assessment-knowledge \
     -e LOG_RETENTION_DAYS="$LOG_RETENTION_DAYS" \
     -e LOG_MAX_SIZE_MB="$LOG_MAX_SIZE_MB" \
     -v "$DATA_DIR/knowledge:/app/data" \
+    -v "$DATA_DIR/knowledge-uploads:/app/uploads" \
     -v "$LOG_DIR_HOST/knowledge:/app/logs" \
     --log-driver json-file \
     --log-opt max-size=50m \

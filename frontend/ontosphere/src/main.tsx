@@ -11,6 +11,7 @@ import { initTheme } from './utils/theme'
 import { setTheme } from './utils/theme'
 import './integration/assessment-theme.css'
 import { installChineseUi } from './integration/chineseUi'
+import { embedded, useRuleReasoner } from './integration/reasonerEnvironment'
 import { rdfManager } from './utils/rdfManager';
 import { useAppConfigStore } from './stores/appConfigStore';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -22,21 +23,21 @@ import { expectStartup, isStartupComplete } from './utils/startupReady';
 expectStartup();
 (window as any).__startupComplete = isStartupComplete;
 // Project embed: start with local data, leaving upstream controls available.
-if (new URLSearchParams(location.search).has('assessment')) {
+if (embedded) {
   const state = useAppConfigStore.getState();
   state.setPersistedAutoload(false);
   state.setAutoDiscoverOntologies(false);
   state.setLoadWorkflowCatalogOnStartup(false);
   state.setRelayEnabled(false);
   state.setAutoReasoning(false);
-  state.setReasonerBackend('konclude');
+  state.setReasonerBackend(useRuleReasoner ? 'n3' : 'konclude');
   state.setCanvasTheme('light');
   setTheme('light');
   document.documentElement.classList.add('assessment-embed');
   state.setDebugAll(false);
 }
 initTheme();
-if (new URLSearchParams(location.search).has('assessment')) installChineseUi();
+if (embedded) installChineseUi();
 
 // Apply persisted blacklist from app config at startup (best-effort)
 try {

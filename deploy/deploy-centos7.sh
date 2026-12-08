@@ -189,6 +189,7 @@ services:
       - LOG_MAX_SIZE_MB=\${LOG_MAX_SIZE_MB:-100}
     volumes:
       - "$DEPLOY_TARGET/data/knowledge:/app/data"
+      - "$DEPLOY_TARGET/data/knowledge-uploads:/app/uploads"
       - "$DEPLOY_TARGET/logs/knowledge:/app/logs"
     networks:
       - assessment-net
@@ -405,7 +406,7 @@ volumes:
   drivers-data:
 DOCKERCOMPOSE
 
-mkdir -p "$DEPLOY_TARGET/data"/{knowledge,qa,ontology,evaluation,indicator,ipage,qdrant,config}
+mkdir -p "$DEPLOY_TARGET/data"/{knowledge,knowledge-uploads,qa,ontology,evaluation,indicator,ipage,qdrant,config}
 mkdir -p "$DEPLOY_TARGET/logs"/{knowledge,qa,indicator,evaluation,ontology,ipage,admin}
 
 # drivers 使用命名卷 drivers-data，首次启动时自动从镜像内 /app/drivers 复制驱动。

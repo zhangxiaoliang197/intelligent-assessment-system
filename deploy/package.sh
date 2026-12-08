@@ -10,7 +10,7 @@ echo "智能评估系统 - 完整部署包打包"
 echo "========================================"
 echo ""
 echo "此脚本将创建完整的离线部署包，包含："
-echo "  - 项目完整源代码"
+echo "  - Docker 镜像构建所需文件和已编译的前端"
 echo "  - 所有 Dockerfile"
 echo "  - 构建和部署脚本"
 echo "  - CentOS 7.9 部署配置"
@@ -18,20 +18,33 @@ echo ""
 
 cd "$PROJECT_DIR"
 
-echo "[1] 确保前端已构建..."
-if [[ ! -f "frontend/dist/index.html" ]]; then
-    log_warn "前端未构建, 尝试构建..."
-    cd frontend && npm install && npm run build || npx vite build || {
-        log_error "前端构建失败, 请手动执行: cd frontend && npm run build"
-        exit 1
-    }
-    cd "$PROJECT_DIR"
+echo "[1] 构建前端与动态本体..."
+if [[ "${SKIP_FRONTEND_BUILD:-0}" != "1" ]]; then
+    ( cd frontend && npm ci && npm --prefix ontosphere ci && npm run build )
 fi
-echo "  前端 dist 就绪"
+if [[ ! -s "frontend/dist/index.html" ]]; then
+    echo "前端产物缺少 frontend/dist/index.html" >&2
+    exit 1
+fi
+for asset in index.html rdf-reasoner-konclude/{worker.js,konclude.mjs,konclude.wasm} reasoning-rules/{best-practice.n3,owl-rl.n3}; do
+    if [[ ! -s "frontend/dist/ontosphere/$asset" ]]; then
+        echo "前端产物缺少动态本体资源: $asset" >&2
+        exit 1
+    fi
+done
+echo "  前端 dist 和动态本体资源就绪"
 
 echo ""
-echo "[2] 打包项目文件..."
+echo "[2] 检查并打包项目文件..."
+for file in drivers/jar.md tests/fixtures/semantic_cases.json .env.example; do
+    if [[ ! -s "$file" ]]; then
+        echo "缺少 Docker 构建或部署文件: $file" >&2
+        exit 1
+    fi
+done
 PACKAGE_FILES=(
+    ".dockerignore"
+    ".env.example"
     "frontend/dist"
     "frontend/package.json"
     "frontend/vite.config.ts"
@@ -42,20 +55,31 @@ PACKAGE_FILES=(
     "python"
     "java"
     "docker"
+    "drivers"
     "deploy"
     "docker-compose.yml"
+    "docker-compose.https.yml"
+    "init-mysql.sql"
+    "tests/fixtures/semantic_cases.json"
+    "docs/ontology-workbench.md"
+    "QUICKSTART.md"
     "PRD.md"
     "README.md"
 )
 
-TAR_ARGS=""
+TAR_ARGS=()
 for f in "${PACKAGE_FILES[@]}"; do
     if [[ -e "$f" ]]; then
-        TAR_ARGS="$TAR_ARGS $f"
+        TAR_ARGS+=("$f")
     fi
 done
 
-tar -czf "${PACKAGE_NAME}.tar.gz" $TAR_ARGS
+tar -czf "${PACKAGE_NAME}.tar.gz" \
+    --exclude='*/.env' --exclude='*/.env.*' \
+    --exclude='*/data' --exclude='*/data_backup_*' --exclude='*/uploads' \
+    --exclude='*/logs' --exclude='*/__pycache__' --exclude='*/.pytest_cache' \
+    --exclude='*/target' --exclude='*/.venv' --exclude='*/venv' \
+    "${TAR_ARGS[@]}"
 PACKAGE_SIZE=$(du -h "${PACKAGE_NAME}.tar.gz" | cut -f1)
 
 echo ""
@@ -73,9 +97,10 @@ echo "========================================"
 echo ""
 echo "┌─ 步骤1: 在联网机器上构建 Docker 镜像 ─────────────────┐"
 echo "│                                                       │"
-echo "│  tar -xzf ${PACKAGE_NAME}.tar.gz                      │"
-echo "│  cd intelligent-assessment-system                     │"
-echo "│  bash deploy/build-images.sh                          │"
+echo "│  mkdir -p assessment-release                          │"
+echo "│  tar -xzf ${PACKAGE_NAME}.tar.gz -C assessment-release"
+echo "│  cd assessment-release                                │"
+echo "│  SKIP_FRONTEND_BUILD=1 bash deploy/build-images.sh    │"
 echo "│                                                       │"
 echo "│  这将在 docker-images/ 目录生成所有 .tar 镜像文件      │"
 echo "│                                                       │"

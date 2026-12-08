@@ -3671,7 +3671,7 @@ export function createRdfWorkerRuntime(postMessage: (message: unknown) => void):
             meta: { name },
           });
           const response = await fetch(url, { mode: "cors" });
-          if (response.ok) {
+          if (response.ok && !response.headers.get('content-type')?.includes('text/html')) {
             const text = await response.text();
             if (text && text.length > 0) {
               return text;
@@ -3712,6 +3712,10 @@ export function createRdfWorkerRuntime(postMessage: (message: unknown) => void):
           });
         }
       }
+    }
+
+    if (rulesets.length > 0 && parsedRules.length === 0) {
+      throw new Error('未能加载任何推理规则，请检查前端镜像中的 reasoning-rules 资源。');
     }
 
     try {

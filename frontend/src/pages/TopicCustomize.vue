@@ -75,7 +75,7 @@
 
 <script setup lang="ts">
 import { nextTick, onMounted, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { DataAnalysis } from '@element-plus/icons-vue'
 import Layout from '@/components/Layout.vue'
@@ -83,7 +83,6 @@ import TopicBoard from '@/components/evaluation/TopicBoard.vue'
 import api from '@/services/api'
 
 const route = useRoute()
-const router = useRouter()
 
 const input = ref('')
 const generating = ref(false)

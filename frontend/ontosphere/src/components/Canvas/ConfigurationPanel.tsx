@@ -30,6 +30,7 @@ import { toast } from 'sonner';
 import { getRdfManager } from '../../utils/storeHelpers';
 import { loadWorkflowCatalog, getWorkflowCatalogStats } from '../../utils/workflowCatalogLoader';
 import { useShaclResultStore } from '../../stores/shaclResultStore';
+import { useRuleReasoner } from '@/integration/reasonerEnvironment';
 
 
 
@@ -455,7 +456,8 @@ export const ConfigurationPanel = ({
                           type="radio"
                           name="reasonerBackend"
                           value={b}
-                          checked={(config.reasonerBackend ?? 'konclude') === b}
+                          checked={(useRuleReasoner ? 'n3' : config.reasonerBackend ?? 'konclude') === b}
+                          disabled={useRuleReasoner && b === 'konclude'}
                           onChange={() => setReasonerBackend(b)}
                         />
                         {b === 'konclude' ? 'OWL DL (Konclude)' : 'N3 Rules'}
@@ -463,11 +465,11 @@ export const ConfigurationPanel = ({
                     ))}
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    OWL DL uses the Konclude tableau reasoner for complete OWL 2 classification. N3 Rules uses forward-chaining with custom rulesets.
+                    {useRuleReasoner ? '当前环境仅支持规则推理。完整 OWL 2 DL 推理需要通过 HTTPS 访问并启用跨源隔离。' : 'OWL DL uses the Konclude tableau reasoner for complete OWL 2 classification. N3 Rules uses forward-chaining with custom rulesets.'}
                   </p>
                 </div>
 
-                {(config.reasonerBackend ?? 'konclude') === 'n3' && (
+                {(useRuleReasoner || config.reasonerBackend === 'n3') && (
                 <div className="space-y-2">
                   <Label>Reasoning Rulesets</Label>
                   <div className="space-y-2 text-xs">

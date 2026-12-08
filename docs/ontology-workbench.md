@@ -64,7 +64,16 @@ npm run dev
 
 Node 20.19+ 或 22.12+；当前本地 Node 24。`build` 自动构建原生应用到 `frontend/public/ontosphere/`，再构建 Vue 应用到 `frontend/dist/`，生成的 WASM 与 Worker 资源无需远程 CDN。仅调整上游编辑器时可执行 `npm run build:ontology`。
 
-Konclude 需要 `SharedArrayBuffer`。Vite 开发/预览和 `docker/nginx.conf` 已配置 COOP `same-origin`、COEP `credentialless`；生产通过 HTTPS 或本地 localhost 访问。编辑器 iframe 同源，消息桥核验 origin 和 parent window。
+Konclude 需要 `SharedArrayBuffer`。Vite 开发/预览和 `docker/nginx.conf` 已配置 COOP `same-origin`、COEP `credentialless`。通过局域网 IP 用明文 HTTP 访问 Docker 时，编辑器自动切换为同源、离线的 N3 规则推理；仍可查看推导事实和执行 SHACL，但这不等同于完整的 OWL 2 DL 分类与一致性检查。需要完整推理时，请使用 `localhost`，或在 Docker 前配置受客户端信任的 HTTPS 并保留上述响应头。编辑器 iframe 同源，消息桥核验 origin 和 parent window。
+
+已有部署只需重新打包并替换前端镜像。先执行上面的前端构建步骤，再回到仓库根目录：
+
+```sh
+docker build -t assessment-frontend:latest -f docker/Dockerfile.frontend .
+docker save -o assessment-frontend.tar assessment-frontend:latest
+```
+
+在目标机 `docker load -i assessment-frontend.tar` 后重建前端容器（Compose 部署可用 `docker compose up -d --no-deps --force-recreate frontend`）。不需要替换本体服务或业务数据。前端镜像构建会检查推理规则、Worker 和 WASM，资源缺失时直接失败。
 
 ```powershell
 cd python/ontology-service

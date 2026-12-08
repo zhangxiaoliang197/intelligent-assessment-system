@@ -443,7 +443,7 @@ export const ReasoningReportModal = memo(({ open, onOpenChange, currentReasoning
                 </CardHeader>
                 <CardContent>
                   <div className="text-sm font-medium">
-                    {errors.length > 0 ? 'Errors Found' : warnings.length > 0 ? 'Valid (with warnings)' : 'Valid'}
+                    {errors.length > 0 ? 'Errors Found' : isConsistent == null ? '未执行完整一致性检查' : warnings.length > 0 ? 'Valid (with warnings)' : 'Valid'}
                   </div>
                 </CardContent>
               </Card>
@@ -482,7 +482,7 @@ export const ReasoningReportModal = memo(({ open, onOpenChange, currentReasoning
               </Card>
             )}
 
-            {status === 'completed' && errors.length === 0 && isConsistent !== false && (
+            {status === 'completed' && errors.length === 0 && isConsistent === true && (
               <Card className="bg-success/10 border-success/20">
                 <CardContent className="pt-4">
                   <div className="flex items-center gap-2 text-success">

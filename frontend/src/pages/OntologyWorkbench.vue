@@ -21,9 +21,9 @@
       <div class="exercise-label"><span class="example-badge">内置样例</span><strong>回合回放</strong><small>四个时间节点</small></div>
       <div class="turn-track"><button v-for="item in scenario.turns" :key="item.index" :class="['turn', { active: turn === item.index }]" :disabled="loading || !!acting || saving" @click="changeTurn(item.index)"><span class="turn-dot">{{ item.index + 1 }}</span><span><small>{{ item.time }} · 回合 {{ item.index }}</small><strong>{{ item.title }}</strong></span></button></div>
       <div class="exercise-metrics"><span>就绪率<strong>{{ selectedTurn?.readiness }}<small>%</small></strong></span><span>协同度<strong>{{ selectedTurn?.coordination }}</strong></span><span>任务进度<strong>{{ selectedTurn?.progress }}<small>%</small></strong></span></div>
-      <div class="exercise-tools"><button :disabled="loading || !!acting" @click="reason"><Sparkles :size="14" />OWL 推理</button><button :disabled="loading || !!acting" @click="validate"><ListChecks :size="14" />约束验证</button></div>
+      <div class="exercise-tools"><button :disabled="loading || !!acting" @click="reason"><Sparkles :size="14" />{{ reasonerLabel }}</button><button :disabled="loading || !!acting" @click="validate"><ListChecks :size="14" />约束验证</button></div>
     </section>
-    <footer class="workbench-footer"><span><b class="online-dot"></b>{{ acting || selectedTurn?.description || '编辑节点、建立关系，保存后同步到评估系统' }}</span><span>{{ model?.triple_count || 0 }} 条断言 · RDF / OWL 2 DL <a href="https://github.com/ThHanke/ontosphere/tree/6bdcb78b531b2300d047fbcdd10246fc62611cb9" target="_blank" rel="noopener">Ontosphere 1.8.1 ↗</a></span></footer>
+    <footer class="workbench-footer"><span><b class="online-dot"></b>{{ acting || (ready && !koncludeAvailable ? '兼容模式：当前使用规则推理，完整 OWL 2 DL 需通过 HTTPS 访问' : selectedTurn?.description || '编辑节点、建立关系，保存后同步到评估系统') }}</span><span>{{ model?.triple_count || 0 }} 条断言 · {{ koncludeAvailable ? 'RDF / OWL 2 DL' : 'RDF / 规则推理' }} <a href="https://github.com/ThHanke/ontosphere/tree/6bdcb78b531b2300d047fbcdd10246fc62611cb9" target="_blank" rel="noopener">Ontosphere 1.8.1 ↗</a></span></footer>
     <el-drawer v-model="historyVisible" title="版本记录" size="430px" :append-to-body="true"><p class="drawer-note">恢复操作会先载入所选版本。检查画布后，点击“保存本体”生成新版本。</p><el-empty v-if="!history.length" description="保存修改后将在这里保留历史快照" /><div v-for="item in history" :key="item.id" class="history-item"><strong>{{ versionNote(item.note) }}</strong><p>{{ new Date(item.time).toLocaleString('zh-CN') }}</p><el-button size="small" @click="restore(item)">载入这个版本</el-button></div></el-drawer>
     <el-dialog v-model="about" title="Ontosphere 原生本体工作台" width="650px" :append-to-body="true">
       <p>当前画布直接使用 Ontosphere 1.8.1 的源码、Reactodia 编辑器和 Konclude WASM 推理引擎。左侧工具栏提供数据导入、RDF 编辑、SPARQL、命名空间与配置；顶部保留原项目的布局、聚类、折叠与 ABox / TBox 切换。</p>
@@ -46,6 +46,8 @@ const route = useRoute(), router = useRouter()
 const identifier = computed(() => String(route.params.id))
 const frame = ref<HTMLIFrameElement>(), model = ref<any>(), scenario = ref<any>()
 const ready = ref(false), loading = ref(true), saving = ref(false), dirty = ref(false), failure = ref(''), acting = ref('')
+const koncludeAvailable = ref(false)
+const reasonerLabel = computed(() => koncludeAvailable.value ? 'OWL 推理' : '规则推理')
 const historyVisible = ref(false), history = ref<any[]>([]), about = ref(false), turn = ref(0)
 const resultVisible = ref(false), resultTitle = ref(''), resultText = ref('')
 const selectedTurn = computed(() => scenario.value?.turns?.[turn.value])
@@ -81,7 +83,11 @@ async function boot() {
 function receive(event: MessageEvent) {
   if (event.origin !== location.origin || event.source !== frame.value?.contentWindow || event.data?.channel !== channel) return
   const { type, data, id } = event.data
-  if (type === 'ready') { ready.value = true; void boot() }
+  if (type === 'ready') {
+    koncludeAvailable.value = !!(data?.koncludeAvailable ?? data?.isolated)
+    ready.value = true
+    void boot()
+  }
   if (type === 'dirty' && !loading.value) { dirty.value = true; changed++ }
   if (type === 'save-request' && !saving.value && !loading.value) void save()
   if (type === 'response') { const task = pending.get(id); if (!task) return; clearTimeout(task.timer); pending.delete(id); if (data.success) task.resolve(data.value); else task.reject(new Error(data.error)) }
@@ -112,8 +118,10 @@ async function changeTurn(index: number) {
   catch (error) { ElMessage.error(message(error)) } finally { loading.value = false }
 }
 async function reason() {
-  acting.value = '正在使用 Konclude 运行 OWL 2 DL 推理…'
-  try { await rpc('tool', { name: 'runReasoning', args: { reasonerBackend: 'konclude' } }); ElMessage.success('OWL 推理已完成，可在原生推理报告中查看推导结果') }
+  const backend = koncludeAvailable.value ? 'konclude' : 'n3'
+  const label = reasonerLabel.value
+  acting.value = backend === 'konclude' ? '正在使用 Konclude 运行 OWL 2 DL 推理…' : '正在运行 N3 规则推理…'
+  try { await rpc('tool', { name: 'runReasoning', args: { reasonerBackend: backend } }); ElMessage.success(`${label}已完成，可在原生推理报告中查看推导结果`) }
   catch (error) { ElMessage.error(message(error)) } finally { acting.value = '' }
 }
 async function validate() {
