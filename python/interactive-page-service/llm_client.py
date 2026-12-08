@@ -64,27 +64,22 @@ def load_llm_config() -> dict:
 
 
 def _validate_endpoint(api_url: str) -> None:
-    """校验 LLM API 地址：协议合法、主机在白名单、非本地 HTTP 需显式授权。"""
+    """校验 LLM API 地址：协议合法、主机可解析；明文 HTTP 需显式授权。
+
+    大模型地址由管理后台配置，属于可信来源，且内网部署本身就要访问私网地址，
+    因此不再维护域名白名单（后台配置什么地址就能用什么地址）。仅保留传输安全底线：
+    HTTPS 任意主机可用；HTTP 必须显式开启 LLM_ALLOW_INSECURE_HTTP。
+    """
     parsed_url = urllib.parse.urlparse(api_url)
     if parsed_url.scheme not in {"https", "http"} or not parsed_url.hostname:
         raise RuntimeError("大模型 API 地址无效")
-    hostname = parsed_url.hostname.lower()
-    if hostname not in config.LLM_ALLOWED_HOSTS:
-        raise RuntimeError(
-            f"大模型 API 主机不在允许清单中: {hostname}；"
-            "请通过 IPAGE_LLM_ALLOWED_HOSTS 由部署管理员显式授权"
-        )
-    # 内网 HTTP 端点：需同时开启 LLM_ALLOW_INSECURE_HTTP 且主机已在允许清单内。
-    # 清单本身仍由 IPAGE_LLM_ALLOWED_HOSTS 控制，放开 HTTP 不会放宽主机范围。
     allow_insecure_http = os.getenv("LLM_ALLOW_INSECURE_HTTP", "false").lower() in {
         "1", "true", "yes", "on",
     }
-    if parsed_url.scheme != "https" and not (
-        allow_insecure_http and hostname in config.LLM_ALLOWED_HOSTS
-    ):
+    if parsed_url.scheme != "https" and not allow_insecure_http:
         raise RuntimeError(
-            "大模型 API 必须使用 HTTPS；内网 HTTP 端点需同时设置 "
-            "LLM_ALLOW_INSECURE_HTTP=true 并在 IPAGE_LLM_ALLOWED_HOSTS 中加入该主机"
+            "大模型 API 必须使用 HTTPS；内网 HTTP 端点需设置 "
+            "LLM_ALLOW_INSECURE_HTTP=true"
         )
 
 

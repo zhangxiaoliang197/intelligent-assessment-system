@@ -129,23 +129,6 @@
               配置
             </el-button>
           </div>
-          <div class="data-source-selector ontology-selector">
-            <span class="label">参考本体：</span>
-            <el-select
-              v-model="selectedOntologyId"
-              clearable
-              placeholder="选择动态本体"
-              size="small"
-              style="width: 190px"
-            >
-              <el-option
-                v-for="item in ontologyOptions"
-                :key="item.id"
-                :label="item.name"
-                :value="item.id"
-              />
-            </el-select>
-          </div>
         </div>
 
         <div
@@ -249,17 +232,6 @@
                     <AssistantAvatar v-else />
                   </div>
                   <div class="message-content">
-                    <!-- 提问后的口径确认：语义统一 + 模糊确认，确认后才开始计算 -->
-                    <OntologySupport
-                      v-if="msg.role === 'assistant' && msg.ontologyId && msg.awaitingConfirm"
-                      :question="msg.question || ''"
-                      :ontology-id="msg.ontologyId"
-                      @confirm="onOntologyConfirm(msg, $event)"
-                    />
-                    <div v-if="msg.confirmedSummary" class="os-confirmed-line">
-                      <el-icon><Check /></el-icon>
-                      <span>{{ msg.confirmedSummary }}</span>
-                    </div>
                     <!-- AI 等待态：与智能问答保持一致 -->
                     <div v-if="msg.querying && !msg.content && !msg.result" class="message-loading">分析中...</div>
                     <!-- 结果展示区（SQL + 数据表格）放在建议前面 -->
@@ -558,18 +530,16 @@
                       @jump="jumpToOntologyGraph(msg.followup)"
                     />
 
-                    <!-- MCP 工具调用：评估分析时按问题匹配调用外部 MCP 接口 -->
-                    <div v-if="msg.role === 'assistant' && msg.result" class="mcp-entry">
-                      <el-button size="small" plain :loading="msg.mcpLoading" @click="callMcp(msg)">
-                        调用 MCP 工具分析
-                      </el-button>
-                    </div>
-                    <div v-if="msg.mcp" class="mcp-answer">
+                    <!-- 路由自动调用 MCP 的结果展示 -->
+                    <div
+                      v-if="msg.role === 'assistant' && msg.result && (msg.result.mcpResult || msg.result.mcpText)"
+                      class="mcp-answer"
+                    >
                       <div class="mcp-answer-head">
-                        <el-tag size="small" type="success" effect="light">{{ msg.mcp.toolName }}</el-tag>
-                        <span class="mcp-answer-desc">{{ msg.mcp.description }}</span>
+                        <el-tag size="small" type="success" effect="light">{{ msg.result.mcpTool || 'MCP 工具' }}</el-tag>
+                        <span class="mcp-answer-desc">{{ msg.result.mcpDescription || '评估路由自动调用' }}</span>
                       </div>
-                      <McpResultView :data="msg.mcp.structured" :text="msg.mcp.text" />
+                      <McpResultView :data="msg.result.mcpResult" :text="msg.result.mcpText || ''" />
                     </div>
 
                     <!-- 地图显示提示 -->
@@ -657,8 +627,8 @@
                     <span class="inline-step-title">{{ formatStepTitle(step) }}</span>
                   </div>
                   <div v-if="step.harness" class="harness-feedback-line">
-                    <el-tag :type="step.status === 'error' ? 'danger' : 'success'" size="small" effect="light">
-                      {{ step.status === 'error' ? '自检未通过' : '自检通过' }}
+                    <el-tag :type="step.status === 'error' ? 'danger' : step.warning ? 'warning' : 'success'" size="small" effect="light">
+                      {{ step.status === 'error' ? '自检未通过' : step.warning ? '需关注' : '自检通过' }}
                     </el-tag>
                   </div>
                   <div v-if="step.phase === 'dataset'" class="inline-step-meta">
@@ -803,7 +773,6 @@ import {
   Microphone,
   MapLocation,
   FullScreen,
-  Check,
   WarningFilled
 } from '@element-plus/icons-vue'
 import Layout from '@/components/Layout.vue'
@@ -812,7 +781,6 @@ import ToolSwitchBar from '@/components/ToolSwitchBar.vue'
 import SkillsLibrary from '@/pages/SkillsLibrary.vue'
 import SkillMarkdownDialog from '@/components/evaluation/SkillMarkdownDialog.vue'
 import SituationArtifactDialog from '@/components/evaluation/SituationArtifactDialog.vue'
-import OntologySupport from '@/components/evaluation/OntologySupport.vue'
 import FollowupAnalysis from '@/components/evaluation/FollowupAnalysis.vue'
 import FollowupAnswer from '@/components/evaluation/FollowupAnswer.vue'
 import McpResultView from '@/components/evaluation/McpResultView.vue'
@@ -866,7 +834,6 @@ const LS_SESSION_ID = 'solution_session_id'
 // 状态
 const inputMessage = ref('')
 const analyzing = ref(false)
-const awaitingClarify = ref(false)
 const messages = ref<Array<any>>([])
 const historyList = ref<Array<any>>([])
 const searchQuery = ref('')
@@ -915,9 +882,6 @@ function resultCardHasConclusion(result: any): boolean {
 const dataSources = ref<Array<any>>([])
 const selectedDataSourceId = ref<string | null>(null)
 const selectedDataSourceName = ref<string>('')
-// 参考本体：用于在问答中展示语义统一、模糊确认、溯源与归因
-const ontologyOptions = ref<Array<any>>([])
-const selectedOntologyId = ref<string | null>(null)
 const evaluationSkills = ref<EvaluationSkill[]>([])
 const selectedSkillId = ref<string>('')
 const skillLibraryVisible = ref(false)
@@ -1549,27 +1513,6 @@ const stopAnalysis = async () => {
   activeAbortController?.abort()
 }
 
-const buildConfirmedSummary = (context: any) => {
-  if (!context || context.auto) return ''
-  const dims = context.dimensions || {}
-  const dimText = Object.entries(dims)
-    .map(([key, value]) => `${key}：${value}`)
-    .join(' · ')
-  const metricText = (context.metricOptions || [])
-    .map((item: any) => item.name)
-    .filter(Boolean)
-    .join('、')
-  const parts: string[] = []
-  if (dimText) parts.push(dimText)
-  if (metricText) parts.push(`指标：${metricText}`)
-  return parts.length ? `已确认口径 — ${parts.join('；')}` : ''
-}
-
-const onOntologyConfirm = (msg: any, payload: any) => {
-  const resolve = msg?.resolveOntologyConfirm
-  if (typeof resolve === 'function') resolve(payload)
-}
-
 // 追问所需的评估口径：优先用本轮确认结果；历史会话从 result.ontology 还原
 const followupContextOf = (msg: any) => {
   const literal = msg?.ontologyContext
@@ -1614,29 +1557,6 @@ const onFollowupAnswer = (sourceMsg: any, payload: any) => {
   setTimeout(() => scrollToBottom(), 60)
 }
 
-// MCP 工具调用：按当前问题匹配合适的 MCP 接口并调用，结果用可视化样式展示
-const callMcp = async (msg: any) => {
-  if (msg.mcpLoading) return
-  msg.mcpLoading = true
-  try {
-    const res: any = await api.post('/evaluation/mcp/call', {
-      query: msg.question || ''
-    })
-    const tool = res?.tool || {}
-    const result = res?.result || {}
-    msg.mcp = {
-      toolName: tool.name || 'MCP 工具',
-      description: tool.description || '',
-      structured: result.structured,
-      text: result.success === false ? (result.error || '') : (result.text || '')
-    }
-  } catch (e: any) {
-    ElMessage.error(e?.serverMessage || 'MCP 调用失败')
-  } finally {
-    msg.mcpLoading = false
-  }
-}
-
 // 跳转动态本体：把本次关注节点/关系写入 sessionStorage，由图谱页高亮展示
 const jumpToOntologyGraph = (followup: any) => {
   const detail = followup?.detail
@@ -1672,10 +1592,6 @@ const sendMessage = async () => {
   }
   if (!inputMessage.value.trim()) {
     ElMessage.warning('请输入评估需求')
-    return
-  }
-  if (awaitingClarify.value) {
-    ElMessage.warning('请先确认当前问题的评估口径')
     return
   }
   if (selectedSkillId.value && !selectedDataSourceId.value) {
@@ -1749,27 +1665,10 @@ const sendMessage = async () => {
     skillId: selectedSkillId.value,
     databaseId: selectedDataSourceId.value || '',
     databaseName: selectedDataSourceName.value,
-    ontologyId: selectedOntologyId.value || '',
-    question: query,
-    awaitingConfirm: false,
-    confirmedSummary: ''
+    question: query
   })
   messages.value.push(aiMessage)
 
-  // 语义统一 + 模糊确认：先在对话里确认口径，确认后才开始计算指标
-  let ontologyContext: any = null
-  if (aiMessage.ontologyId && !selectedSkillId.value) {
-    awaitingClarify.value = true
-    aiMessage.awaitingConfirm = true
-    ontologyContext = await new Promise(resolve => {
-      aiMessage.resolveOntologyConfirm = resolve
-    })
-    awaitingClarify.value = false
-    aiMessage.awaitingConfirm = false
-    aiMessage.resolveOntologyConfirm = null
-    aiMessage.ontologyContext = ontologyContext
-    aiMessage.confirmedSummary = buildConfirmedSummary(ontologyContext)
-  }
   analyzing.value = true
   aiMessage.querying = true
   showExecutionPanel.value = true
@@ -1795,10 +1694,7 @@ const sendMessage = async () => {
         session_id: sessionId.value || undefined,
         dataSourceId: selectedDataSourceId.value || '',
         database_name: selectedDataSourceName.value,
-        skillId: selectedSkillId.value || null,
-        ontologyId: aiMessage.ontologyId || undefined,
-        metricKeys: ontologyContext?.metricKeys || [],
-        dimensions: ontologyContext?.dimensions || {}
+        skillId: selectedSkillId.value || null
       })
     })
     
@@ -1821,11 +1717,15 @@ const sendMessage = async () => {
       // 避免本地存着带连字符的旧 ID 与历史记录列表中的 ID 不一致。
       sessionId.value = incomingSessionId
       aiMessage.executionSteps = executionSteps.value.map(step => ({ ...step }))
-      aiMessage.skillId = selectedSkillId.value
+      // 路由可能自动执行 Skill：优先记录实际执行的 Skill，而不是用户未选择时的空值
+      const executedSkillId = String(
+        aiMessage.result?.executedSkillId || selectedSkillId.value || ''
+      )
+      aiMessage.skillId = executedSkillId
       aiMessage.databaseId = selectedDataSourceId.value || ''
       aiMessage.databaseName = selectedDataSourceName.value
       sessionMessages.value[incomingSessionId] = JSON.parse(JSON.stringify(messages.value))
-      saveHistory(incomingSessionId, query, selectedSkillId.value)
+      saveHistory(incomingSessionId, query, executedSkillId)
       persistState()
     }
 
@@ -1985,7 +1885,12 @@ const restoreSessionContext = (item: any = {}) => {
   executionSteps.value = lastAssistantMessage?.executionSteps
     ? [...lastAssistantMessage.executionSteps]
     : []
-  const restoredSkillId = lastAssistantMessage?.skillId || item.skillId || item.skill_id || ''
+  const autoSkillId = lastAssistantMessage?.result?.routePlan?.executedSkillId || ''
+  // 路由自动执行的 Skill 只用于历史展示，不回填成下一次请求的显式 Skill，
+  // 否则后续问题会被强制走固定 Skill，绕过意图路由。
+  const restoredSkillId = autoSkillId
+    ? ''
+    : (lastAssistantMessage?.skillId || item.skillId || item.skill_id || '')
   selectedSkillId.value = restoredSkillId
     && (evaluationSkills.value.length === 0
       || evaluationSkills.value.some(skill => skill.id === restoredSkillId))
@@ -2197,21 +2102,7 @@ const initData = async () => {
   }
 }
 
-const loadOntologyOptions = async () => {
-  try {
-    const res: any = await api.get('/ontology/list')
-    ontologyOptions.value = (res.items || []).filter((item: any) => item.status !== '归档')
-    if (!selectedOntologyId.value) {
-      const demo = ontologyOptions.value.find((item: any) => (item.name || '').includes('红蓝对抗'))
-      if (demo) selectedOntologyId.value = demo.id
-    }
-  } catch (e) {
-    console.warn('加载本体列表失败:', e)
-  }
-}
-
 onMounted(async () => {
-  loadOntologyOptions()
   await initData()
   // 恢复上次会话（从服务端加载，如果 sessionId 在历史列表中）
   if (sessionId.value && historyList.value.some((h: any) => h.id === sessionId.value)) {
@@ -2745,21 +2636,6 @@ onMounted(async () => {
   overflow-wrap: anywhere;
 }
 
-.os-confirmed-line {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 2px 0 10px;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: #eff6ff;
-  color: #1d4ed8;
-  font-size: 12px;
-}
-
-.mcp-entry {
-  margin: 8px 0;
-}
 .mcp-answer {
   min-width: 0;
   max-width: 100%;

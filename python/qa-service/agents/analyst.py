@@ -377,10 +377,14 @@ async def run_analyst(state: EvaluationState, llm_call_fn,
     #    react 路径），若查询无数据，降级为 no_data 场景，保持原有行为 ──
     if not state.sufficiency_report and not state.raw_results:
         scenario = "no_data"
+        technical_failure = bool(state.execution_error)
         scenario_reason = (
             f"查询技术失败：{state.execution_error[:120]}"
-            if state.execution_error
+            if technical_failure
             else "查询成功但返回 0 行，数据库中无相关数据")
+        # 明确告知下方分支：这是技术失败还是真的 0 行，避免把
+        # “SQL 未生成/执行失败”写成“数据库没有数据”。
+        report = {**report, "technical_failure": technical_failure}
 
     # ── 场景化 Prompt 路由 ──
     indicator_types = state.indicator_types or {}

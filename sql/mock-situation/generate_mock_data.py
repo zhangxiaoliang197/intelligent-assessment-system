@@ -591,7 +591,7 @@ def main():
         "-- 航迹几何来自 drawn_tracks.json 手绘轨迹，时间轴按 record_time/event_time 播放",
         "-- 由 generate_mock_data.py 自动生成，勿手工修改",
         "-- ============================================================",
-        "USE mock_situation;",
+        "USE airpower_assessment;",
         "",
     ]
 

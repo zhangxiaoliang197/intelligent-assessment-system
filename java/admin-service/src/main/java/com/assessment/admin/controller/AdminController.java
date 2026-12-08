@@ -16,6 +16,7 @@ import com.assessment.admin.repository.LlmConfigRepository;
 import com.assessment.admin.repository.MapServiceConfigRepository;
 import com.assessment.admin.service.SqlExecutionService;
 import com.assessment.admin.service.DriverJarResolver;
+import com.assessment.admin.service.LlmChatClient;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -848,21 +849,17 @@ public class AdminController {
             return ResponseEntity.ok(Map.of("success", false, "message", "API 地址为空"));
         }
 
-        // 标准化 API URL：去掉尾部斜杠，确保以 /chat/completions 结尾
-        String url = baseUrl.trim().replaceAll("/+$", "");
-        // 缺少协议头时 URI.create 会抛出难以理解的原生异常，这里直接给出可执行的提示
-        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+        // 标准化 API URL：去掉尾部斜杠，缺少协议头时 URI.create 会抛出难以理解的原生异常，这里直接给出可执行的提示
+        String rawUrl = baseUrl.trim().replaceAll("/+$", "");
+        if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) {
             return ResponseEntity.ok(Map.of(
                 "success", false,
                 "message", "API 地址必须以 http:// 或 https:// 开头，例如 http://192.168.100.128:25809/v1（使用英文半角冒号）"
             ));
         }
-        if (!url.endsWith("/chat/completions")) {
-            if (!url.endsWith("/v1")) {
-                url += "/v1";
-            }
-            url += "/chat/completions";
-        }
+        // 与 LlmChatClient 同一口径：末尾已是版本段（/v1、/v4 等）只补 /chat/completions，
+        // 避免智谱的 /v4 被拼成 /v4/v1/chat/completions 而返回 404
+        String url = LlmChatClient.normalizeChatUrl(rawUrl);
 
         long start = System.currentTimeMillis();
         try {

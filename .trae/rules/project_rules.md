@@ -296,3 +296,17 @@ async function sendMessage() {
 ---
 
 > **说明**：本规范文件（`.trae/rules/project_rules.md`）会被 AI 自动读取，作为编程时的参考。同时建议在项目根目录添加 `CONTRIBUTING.md` 供人类开发者参考。
+
+---
+
+## 外网演示数据库（红蓝对抗案例库）维护规则
+
+- 物理库 `airpower_assessment`，系统显示名「红蓝对抗案例库」，是外网演示的唯一业务库，承载智能问答、指标分析、评估分析、态势页面等演示数据。
+- **允许所有成员直接修改该库**（建表、改字段、改数据、注册数据集），但**必须同步更新 SQL 脚本**：
+  1. 改完后运行 `powershell -ExecutionPolicy Bypass -File sql/red-blue-case/export-sql.ps1`（密码取环境变量 `MYSQL_PASSWORD`，未设置时交互输入）；
+  2. 脚本会重新生成 `01-schema.sql`、`02-data-airpower.sql`、`03-data-mock-situation.sql` 三个脚本；
+  3. 数据库改动与脚本改动必须在**同一次提交**中一起提交。
+- `sql/red-blue-case/` 必须纳入 git，**禁止加入 `.gitignore`**；禁止"只改库、不更新脚本"。
+- 新增业务表时：表名以 `airpower_` 开头会自动进入 02 数据脚本，其余表进入 03；新增表后需在管理后台注册数据集并补齐字段注解。
+- 结构变更后必须重启 `admin-service` 与 `interactive-page-service`，否则元数据缓存仍是旧结构，表现为取数失败或字段缺失。
+- 注意严禁生成针对此数据库的硬编码，必须保证代码对所有主题数据集的通用性。

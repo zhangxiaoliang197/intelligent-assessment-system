@@ -61,13 +61,16 @@ public class LlmChatClient {
         if (url.isEmpty()) {
             return "";
         }
-        if (!url.endsWith("/chat/completions")) {
-            if (!url.endsWith("/v1")) {
-                url += "/v1";
-            }
-            url += "/chat/completions";
+        // 已包含完整对话路径，直接使用
+        if (url.endsWith("/chat/completions")) {
+            return url;
         }
-        return url;
+        // 末尾已是版本段（/v1、/v2、/v4 等）时只补 /chat/completions。
+        // 智谱的版本段是 /v4，旧的「只认 /v1」逻辑会拼成 /v4/v1/chat/completions 而返回 404
+        if (url.matches(".*/v\\d+$")) {
+            return url + "/chat/completions";
+        }
+        return url + "/v1/chat/completions";
     }
 
     /** 取当前生效的大模型配置：active 优先，其次第一条；无配置返回 empty。 */

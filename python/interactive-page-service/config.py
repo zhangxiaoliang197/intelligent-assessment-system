@@ -37,15 +37,6 @@ if IPAGE_PAGE_THINKING not in ("enabled", "disabled"):
 IPAGE_STRUCT_THINKING = os.getenv("IPAGE_STRUCT_THINKING", "disabled").strip().lower()
 if IPAGE_STRUCT_THINKING not in ("enabled", "disabled"):
     IPAGE_STRUCT_THINKING = "disabled"
-LLM_ALLOWED_HOSTS = tuple(
-    host.strip().lower()
-    for host in os.getenv(
-        "IPAGE_LLM_ALLOWED_HOSTS",
-        "api.deepseek.com,localhost,127.0.0.1,::1",
-    ).split(",")
-    if host.strip()
-)
-
 # ── 生成任务资源治理 ──
 IPAGE_MAX_INFLIGHT = max(1, int(os.getenv("IPAGE_MAX_INFLIGHT", "8")))
 IPAGE_MAX_CONCURRENT = max(1, min(

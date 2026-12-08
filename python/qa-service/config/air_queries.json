@@ -1,5 +1,5 @@
 {
-  "note": "制空权分析 SQL 模板。当前面向演示库 mock_situation（mock_aircraft + mock_aircraft_type），按阵营(faction)聚合；该演示库没有区域维度，{region} 仅作为结果标签随行返回，不参与过滤。",
+  "note": "制空权分析 SQL 模板。当前面向红蓝对抗案例库中的态势演示表（mock_aircraft + mock_aircraft_type，原 mock_situation 库已并入），按阵营(faction)聚合；该演示数据没有区域维度，{region} 仅作为结果标签随行返回，不参与过滤。",
   "regionRules": {
     "patterns": [
       {"regex": "([A-Z])\\s*区域", "group": 1, "suffix": "区域"},

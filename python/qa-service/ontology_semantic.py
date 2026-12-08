@@ -326,10 +326,10 @@ def _match_metrics(question: str, catalog: list[dict]) -> list[dict]:
             matches.append((score, metric, best_term))
     matches.sort(key=lambda item: item[0], reverse=True)
     if not matches:
-        default = next((m for m in catalog if m["key"] == "index"), catalog[0] if catalog else None)
-        if not default:
-            return []
-        return [{**default, "matchedTerm": "", "confidence": 0.45, "reason": "未识别到具体指标，默认按制空权指数评估"}]
+        # 不再伪造默认指标：未识别就是未识别，交由上层决定是否走数据库问答。
+        # 若在此返回默认的“制空权指数”，前端会把它当成已命中指标并预选，
+        # 导致“案例库中有哪些数据”之类的问题也被算成同一套指标结果。
+        return []
     result = []
     seen = set()
     for score, metric, term in matches[:3]:

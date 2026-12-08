@@ -1291,6 +1291,7 @@ async def data_worker_node(state: ReactWorkflowState, config: RunnableConfig) ->
         "final_answer": final_answer,
         "database_type": database_type,
         "map_detail_rows": map_detail_rows,
+        "execution_error": execution_error,
     }
 
 
@@ -1417,6 +1418,7 @@ async def synthesizer_node(state: ReactWorkflowState, config: RunnableConfig) ->
         "database_name": state.get("database_name", ""),
         "chartConfig": chart_config if chart_config else None,
         "map_annotations": map_annotations,
+        "executionError": state.get("execution_error", ""),
     }
 
     _add_step(steps, synth_step, "综合输出", "completed",

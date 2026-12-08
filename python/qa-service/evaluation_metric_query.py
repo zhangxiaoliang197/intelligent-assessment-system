@@ -160,6 +160,42 @@ def _sql_for(
     return (f"SELECT {expr} FROM assessment.airpower_case_daily WHERE {where}")
 
 
+def _confirmed_metrics_present(
+    question: str,
+    metric_keys: list[str] | None,
+    catalog_by_key: dict[str, dict],
+) -> list[dict]:
+    """从已确认指标中筛出问题文本确有依据的部分。
+
+    背景：前端曾把“未识别时默认的制空权指数”作为已确认口径传回，导致任何问题
+    都被算成同一指标。这里要求问题中至少出现该指标的一个同义词，才允许按确认口径
+    计算；全部不沾边时返回空列表，由上层转为数据库问答。
+
+    Args:
+        question: 用户问题。
+        metric_keys: 前端确认的指标 key 列表。
+        catalog_by_key: 指标 key → 指标定义。
+
+    Returns:
+        通过文本校验的指标定义列表（保持确认顺序、按 key 去重）。
+    """
+    compact = re.sub(r"\s+", "", question or "")
+    if not compact:
+        return []
+    kept: list[dict] = []
+    seen: set[str] = set()
+    for item_key in (metric_keys or []):
+        item = catalog_by_key.get(item_key)
+        if not item or item_key not in METRIC_ALIASES or item_key in seen:
+            continue
+        synonyms = item.get("synonyms") or []
+        if not any(term and term in compact for term in synonyms):
+            continue
+        seen.add(item_key)
+        kept.append(item)
+    return kept
+
+
 def try_answer_metric_question(
     question: str,
     ontology_id: str = "",
@@ -189,10 +225,9 @@ def try_answer_metric_question(
     catalog_by_key = {item.get("key", ""): item for item in catalog}
     selected: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
-    for item_key in (metric_keys or []):
-        item = catalog_by_key.get(item_key)
-        if not item or item_key not in METRIC_ALIASES or item_key in seen_keys:
-            continue
+    # 已确认口径仍需问题文本有同义词依据，避免默认指标被当成已确认值劫持计算
+    for item in _confirmed_metrics_present(question, metric_keys, catalog_by_key)[:3]:
+        item_key = item.get("key", "")
         seen_keys.add(item_key)
         selected.append({
             **item,
@@ -200,8 +235,6 @@ def try_answer_metric_question(
             "confidence": 1,
             "reason": "用户已确认指标口径",
         })
-        if len(selected) >= 3:
-            break
     if not selected:
         matches = _match_metrics(question, catalog)
         if not matches:

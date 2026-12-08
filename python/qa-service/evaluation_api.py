@@ -39,6 +39,9 @@ from agents.skill_runner import run_skill_workflow
 from agents.geo_artifacts import collect_geo_artifact
 from agents.event_protocol import SCHEMA_VERSION
 from agents.tool_registry import list_tools as list_agent_tool_specs
+from agents.agent_loop import agent_loop_enabled, run_agent_loop
+from agents.intent_router import RouteContext, RouterPlanningError, router_enabled
+from agents.route_executor import RouteExecutionError, run_evaluation_router
 from evaluation_metric_query import try_answer_metric_question
 from skill_api import skill_actor_from_request
 from mcp_client import list_mcp_tools, match_mcp_tool, call_mcp_tool
@@ -79,18 +82,26 @@ def _harness_self_check(steps: list[dict], result: dict | None) -> list[dict]:
         desc = str(step.get("description") or f"步骤 {index + 1}")
         detail = str(step.get("detail") or "").strip()
         status = str(step.get("status") or "completed")
+        warning = False
         if status == "error":
             verdict, feedback = "error", "执行失败，反馈：请检查数据源或输入后重试"
+        elif status == "skipped":
+            warning = True
+            verdict, feedback = "completed", "步骤被跳过，反馈：请确认上游查询是否成功"
         elif not detail:
             verdict, feedback = "error", "缺少输出结果，反馈：疑似执行中断，已标记需修正"
         elif any(kw in detail for kw in _HARNESS_FAIL_KEYWORDS):
-            verdict, feedback = "error", "结果包含异常信息，反馈：已触发修正重试建议"
+            # 回答正文是业务内容，出现“无法/不存在”等词不代表执行失败；
+            # 只作为提示，避免把正常降级回答误判为异常。
+            warning = True
+            verdict, feedback = "completed", "回答包含提示性表述，反馈：请结合上下文核对，不判为失败"
         else:
             verdict, feedback = "completed", "自检通过：输出完整、无异常标记"
         checks.append({
             "step": f"{base_id}-harness",
             "description": f"自检 · {desc}",
             "status": verdict,
+            "warning": warning,
             "detail": feedback,
             "harness": True,
             "thinking": "",
@@ -603,6 +614,170 @@ async def async_gen_llm_stream(
         yield token
 
 
+async def _agent_loop_with_fallback(
+    *,
+    request: EvaluationRequest,
+    session_id: str,
+    attachment_text: str,
+):
+    """先尝试受限全局循环，失败时自动降级到现有 ReAct 工作流。
+
+    说明：两种路径共用同一套流式事件，调用方无需区分来源；
+    降级时追加一条可见步骤，便于排查问题，且不改变既有结果结构。
+
+    Args:
+        request: 评估请求。
+        session_id: 已规范化的会话 ID。
+        attachment_text: 附件文本。
+
+    Yields:
+        dict: 统一流式事件。
+    """
+    try:
+        async for event in run_agent_loop(
+            request.query,
+            async_llm_call,
+            session_id=session_id,
+            database_id=request.database_id,
+            database_name=request.database_name,
+            attachment_text=attachment_text,
+            ontology_id=request.ontology_id or "",
+            dimensions=request.dimensions,
+        ):
+            yield event
+        return
+    except Exception as exc:
+        logger.warning("全局 Agent 循环未完成，降级到标准 ReAct：%s", exc)
+
+    yield {
+        "type": "step",
+        "step": {
+            "step": "agent-fallback",
+            "description": "全局调度未完成，切换标准分析",
+            "status": "completed",
+            "detail": "已自动降级到现有 ReAct 工作流，分析结果不受影响",
+            "progress": 100,
+        },
+        "session_id": session_id,
+    }
+
+    async for event in run_react_workflow(
+        question=request.query,
+        llm_call_fn=async_llm_call,
+        session_id=session_id,
+        database_id=request.database_id,
+        database_name=request.database_name,
+        attachment_text=attachment_text,
+        ontology_id=request.ontology_id or "",
+    ):
+        yield event
+
+
+async def _legacy_metric_then_react(
+    *,
+    request: EvaluationRequest,
+    session_id: str,
+    attachment_text: str,
+):
+    """路由规划失败时的既有链路：先尝试确定性本体指标，再走 ReAct。
+
+    说明：规划失败还没有执行任何能力，不存在重复执行风险，因此允许回退。
+    """
+    metric_answer = None
+    try:
+        metric_answer = await asyncio.to_thread(
+            try_answer_metric_question,
+            request.query,
+            request.ontology_id or "",
+            "v1.2",
+            request.metric_keys,
+            request.dimensions,
+        )
+    except Exception as metric_error:
+        logger.warning("路由回退时指标问答失败：%s", metric_error)
+
+    if metric_answer:
+        for step in metric_answer["steps"]:
+            yield {"type": "step", "step": step, "session_id": session_id}
+        metric_result = metric_answer["result"]
+        yield {
+            "type": "result",
+            "session_id": session_id,
+            "result": metric_result,
+            "final_answer": metric_result.get("final_answer", ""),
+        }
+        return
+
+    async for event in run_react_workflow(
+        question=request.query,
+        llm_call_fn=async_llm_call,
+        session_id=session_id,
+        database_id=request.database_id,
+        database_name=request.database_name,
+        attachment_text=attachment_text,
+        ontology_id=request.ontology_id or "",
+    ):
+        yield event
+
+
+async def _router_with_fallback(
+    *,
+    request: EvaluationRequest,
+    session_id: str,
+    attachment_text: str,
+    actor,
+):
+    """默认状态下先进入意图识别与功能路由。
+
+    规划阶段失败回退既有链路；执行阶段失败按评审决策返回明确错误，不回退。
+    """
+    ctx = RouteContext(
+        question=request.query,
+        session_id=session_id,
+        database_id=request.database_id,
+        database_name=request.database_name,
+        attachment_text=attachment_text,
+        ontology_id=request.ontology_id or "",
+        dimensions=dict(request.dimensions or {}),
+        metric_keys=list(request.metric_keys or []),
+        actor=actor,
+        actor_id=str(getattr(actor, "user_id", "") or ""),
+        timeout_seconds=request.timeout_seconds,
+    )
+    try:
+        async for event in run_evaluation_router(ctx, async_llm_call):
+            yield event
+        return
+    except RouterPlanningError as exc:
+        logger.warning("路由规划失败，回退既有链路：%s", exc)
+    except RouteExecutionError as exc:
+        logger.warning("路由执行失败：%s", exc.describe())
+        yield {
+            "type": "error",
+            "message": f"评估路由执行失败：{exc.describe()}",
+            "session_id": session_id,
+        }
+        return
+
+    yield {
+        "type": "step",
+        "step": {
+            "step": "route-fallback",
+            "description": "路由规划未完成，切换标准分析",
+            "status": "completed",
+            "detail": "已回退到既有分析链路，结果不受影响",
+            "progress": 100,
+        },
+        "session_id": session_id,
+    }
+    async for event in _legacy_metric_then_react(
+        request=request,
+        session_id=session_id,
+        attachment_text=attachment_text,
+    ):
+        yield event
+
+
 @evaluation_router.post("/analyze/stream")
 async def analyze_stream(request: EvaluationRequest, http_request: Request):
     logger.info(
@@ -630,6 +805,14 @@ async def analyze_stream(request: EvaluationRequest, http_request: Request):
         except Exception:
             pass
 
+    # 默认状态（未显式选择 Skill 或动态本体）先进入意图识别与功能路由。
+    # 显式选择时保留既有确定性流程，避免路由改写用户已经确认的口径。
+    use_router = (
+        router_enabled()
+        and not selected_skill
+        and not (request.ontology_id or "").strip()
+    )
+
     async def generate():
         final_answer = ""
         final_result = {}
@@ -641,17 +824,18 @@ async def analyze_stream(request: EvaluationRequest, http_request: Request):
         try:
             # 命中动态本体指标时，直接按本体口径在案例库上计算，避免被通用编排误判为知识问答
             metric_answer = None
-            try:
-                metric_answer = await asyncio.to_thread(
-                    try_answer_metric_question,
-                    request.query,
-                    request.ontology_id or "",
-                    "v1.2",
-                    request.metric_keys,
-                    request.dimensions,
-                )
-            except Exception as metric_error:
-                logger.warning("数据库指标问答降级到通用编排：%s", metric_error)
+            if not use_router:
+                try:
+                    metric_answer = await asyncio.to_thread(
+                        try_answer_metric_question,
+                        request.query,
+                        request.ontology_id or "",
+                        "v1.2",
+                        request.metric_keys,
+                        request.dimensions,
+                    )
+                except Exception as metric_error:
+                    logger.warning("数据库指标问答降级到通用编排：%s", metric_error)
 
             if metric_answer:
                 for step in metric_answer["steps"]:
@@ -712,6 +896,21 @@ async def analyze_stream(request: EvaluationRequest, http_request: Request):
                     timeout_seconds=request.timeout_seconds,
                     ontology_id=request.ontology_id or "",
                 )
+            elif use_router:
+                logger.info("评估路由已启用，进入意图识别与功能路由路径")
+                workflow = _router_with_fallback(
+                    request=request,
+                    session_id=session_id,
+                    attachment_text=attachment_text,
+                    actor=actor,
+                )
+            elif agent_loop_enabled():
+                logger.info("全局 Agent 循环已启用，进入受限调度路径")
+                workflow = _agent_loop_with_fallback(
+                    request=request,
+                    session_id=session_id,
+                    attachment_text=attachment_text,
+                )
             else:
                 workflow = run_react_workflow(
                     question=request.query,
@@ -745,7 +944,12 @@ async def analyze_stream(request: EvaluationRequest, http_request: Request):
                     # 评估主查询多为聚合统计，行内没有经纬度；在落库与下发前额外执行
                     # 一条只读坐标明细查询，供态势页面地图渲染。失败或超时均降级跳过，
                     # 不影响评估主结果。
-                    if final_result and request.database_id and not geo_enriched:
+                    if (
+                        final_result
+                        and request.database_id
+                        and not geo_enriched
+                        and str(final_result.get("query_type") or "") != "metric_query"
+                    ):
                         geo_enriched = True
                         try:
                             geo_artifact = await asyncio.wait_for(
@@ -792,7 +996,8 @@ async def analyze_stream(request: EvaluationRequest, http_request: Request):
                                     session_id,
                                     request.query,
                                     final_answer,
-                                    request.skill_id or "",
+                                    request.skill_id
+                                    or str(final_result.get("executedSkillId") or ""),
                                     final_result,
                                     execution_steps,
                                     request.database_id,

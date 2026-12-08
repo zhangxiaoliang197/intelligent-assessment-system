@@ -63,6 +63,11 @@ python/knowledge-service/models/
 *.sqlite3-shm
 *.sqlite3-wal
 
+# 外网演示库（红蓝对抗案例库）SQL 脚本必须入库，任何情况下不得忽略
+!sql/red-blue-case/
+!sql/red-blue-case/*.sql
+!sql/red-blue-case/*.ps1
+
 # Docker
 docker/images/
 
