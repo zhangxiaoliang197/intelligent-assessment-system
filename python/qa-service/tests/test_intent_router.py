@@ -9,6 +9,7 @@
 import os
 import sys
 import asyncio
+import json
 import unittest
 from unittest.mock import patch
 
@@ -18,11 +19,15 @@ if SERVICE_ROOT not in sys.path:
 
 from agents.intent_router import (  # noqa: E402
     Candidate,
+    RouteClarificationRequired,
     RouteContext,
     RoutePlan,
     RouteStep,
     RouterPlanningError,
+    _apply_mcp_strong_match,
+    _check_mcp_arguments,
     _parse_plan,
+    _resume_plan_from_clarification,
     _validate_plan,
     _enrich_data_query_plan,
     _expand_compound_data_plan,
@@ -252,6 +257,131 @@ class CompoundDataPlanTest(unittest.TestCase):
             RouteContext(question="统计案例总数"),
         )
         self.assertEqual(1, len(expanded.steps))
+
+
+class McpRoutingTest(unittest.TestCase):
+    """MCP 强匹配、参数缺失与参数恢复测试。"""
+
+    def _tool(self):
+        return {
+            "name": "killchain_events",
+            "description": "杀伤链时间详情。查询装备杀伤链事件明细。",
+            "scenario": "还原某台装备在指定时间段内的杀伤链过程。",
+            "category": "装备",
+            "inputSchema": json.dumps(
+                {
+                    "type": "object",
+                    "properties": {
+                        "equipmentNames": {"type": "array", "items": {"type": "string"}},
+                        "timeRanges": {"type": "array", "items": {"type": "object"}},
+                    },
+                    "required": ["equipmentNames", "timeRanges"],
+                },
+                ensure_ascii=False,
+            ),
+        }
+
+    def test_candidate_mcp_strong_match(self):
+        ctx = RouteContext(question="分析装备杀伤链")
+        with patch("mcp_client.list_mcp_tools", return_value=[self._tool()]):
+            candidates = asyncio.run(intent_router._candidate_mcp(ctx))
+        self.assertEqual("mcp_call", candidates[0].name)
+        self.assertEqual("killchain_events", candidates[0].hint["recommendedToolId"])
+        self.assertEqual(
+            "killchain_events",
+            ctx.cache["mcp_strong_match"]["toolId"],
+        )
+
+    def test_strong_match_overrides_data_query(self):
+        ctx = RouteContext(question="分析装备杀伤链")
+        ctx.cache["mcp_strong_match"] = {"toolId": "killchain_events"}
+        plan = RoutePlan(
+            needs_tools=True,
+            steps=[RouteStep(id="s1", tool="data_query")],
+        )
+        result = _apply_mcp_strong_match(plan, ctx)
+        self.assertEqual(1, len(result.steps))
+        self.assertEqual("mcp_call", result.steps[0].tool)
+        self.assertEqual("killchain_events", result.steps[0].input["toolId"])
+
+    def test_missing_arguments_raise_clarification(self):
+        ctx = RouteContext(question="分析装备杀伤链")
+        ctx.cache["mcp_tools"] = [self._tool()]
+        plan = RoutePlan(
+            needs_tools=True,
+            steps=[
+                RouteStep(
+                    id="s1",
+                    tool="mcp_call",
+                    input={"query": "分析装备杀伤链", "toolId": "killchain_events"},
+                )
+            ],
+        )
+        with self.assertRaises(RouteClarificationRequired) as context:
+            _check_mcp_arguments(plan, ctx)
+        labels = [item["label"] for item in context.exception.fields]
+        self.assertIn("装备名称", labels)
+        self.assertIn("时间范围", labels)
+
+    def test_placeholder_arguments_raise_clarification(self):
+        ctx = RouteContext(question="分析装备杀伤链")
+        ctx.cache["mcp_tools"] = [self._tool()]
+        plan = RoutePlan(
+            needs_tools=True,
+            steps=[
+                RouteStep(
+                    id="s1",
+                    tool="mcp_call",
+                    input={
+                        "query": "分析装备杀伤链",
+                        "toolId": "killchain_events",
+                        "arguments": {
+                            "equipmentNames": ["{{s1.summary.equipment}}"],
+                            "timeRanges": [
+                                {"startTime": "{{s1.summary.time_start}}", "stopTime": "{{s1.summary.time_end}}"}
+                            ],
+                            "sides": ["红方", "蓝方"],
+                        },
+                    },
+                )
+            ],
+        )
+        with self.assertRaises(RouteClarificationRequired) as context:
+            _check_mcp_arguments(plan, ctx)
+        labels = [item["label"] for item in context.exception.fields]
+        self.assertIn("装备名称", labels)
+        self.assertIn("时间范围", labels)
+        # 自造字段 sides 应被过滤掉
+        self.assertNotIn("sides", plan.steps[0].input["arguments"])
+
+    def test_resume_plan_fills_arguments(self):
+        original = RoutePlan(
+            needs_tools=True,
+            steps=[
+                RouteStep(
+                    id="s1",
+                    tool="mcp_call",
+                    input={"query": "分析装备杀伤链", "toolId": "killchain_events"},
+                )
+            ],
+        )
+        ctx = RouteContext(
+            question="分析装备杀伤链",
+            clarification={
+                "toolId": "killchain_events",
+                "arguments": {
+                    "equipmentNames": ["J-20"],
+                    "timeRanges": [
+                        {"startTime": "2026-11-18 00:00:00", "stopTime": "2026-11-22 23:59:59"}
+                    ],
+                },
+                "plan": original.to_public_dict(),
+            },
+        )
+        resumed = _resume_plan_from_clarification(ctx)
+        arguments = resumed.steps[0].input["arguments"]
+        self.assertEqual(["J-20"], arguments["equipmentNames"])
+        self.assertEqual(1, len(arguments["timeRanges"]))
 
 
 class AnalysisHintTest(unittest.TestCase):

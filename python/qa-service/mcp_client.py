@@ -24,6 +24,35 @@ def _http_json(url: str, *, method: str = "GET", body: dict | None = None, timeo
         return json.loads(resp.read().decode("utf-8"))
 
 
+def normalize_mcp_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """清理 MCP 工具名并去重。
+
+    后台历史配置可能存在前导空格/Tab、重复工具或场景描述不一致，
+    路由与匹配统一使用清理后的名称，避免 toolId 精确匹配失败。
+    """
+    normalized: dict[str, dict[str, Any]] = {}
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        name = str(tool.get("name") or "").strip()
+        if not name:
+            continue
+        item = dict(tool)
+        item["name"] = name
+        existing = normalized.get(name)
+        if existing is None or _tool_richness(item) > _tool_richness(existing):
+            normalized[name] = item
+    return list(normalized.values())
+
+
+def _tool_richness(tool: dict[str, Any]) -> int:
+    """衡量工具元数据完整度，用于同名工具去重时保留信息更全的一条。"""
+    return sum(
+        len(str(tool.get(key) or ""))
+        for key in ("description", "scenario", "inputSchema", "outputSchema")
+    )
+
+
 def list_mcp_tools() -> list[dict[str, Any]]:
     """从 admin-service 获取已启用的 MCP 工具结构列表。"""
     try:
@@ -31,7 +60,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
     except Exception:
         return []
     tools = payload.get("tools") or []
-    return [t for t in tools if isinstance(t, dict)]
+    return normalize_mcp_tools([t for t in tools if isinstance(t, dict)])
 
 
 async def _llm_match_name(

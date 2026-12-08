@@ -65,62 +65,62 @@ export default defineConfig(({ mode }) => {
       host: '127.0.0.1',
       proxy: {
       '/api/config': {
-        target: 'http://localhost:10253',
+        target: 'http://127.0.0.1:10253',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
       '/api/qa': {
-        target: 'http://localhost:10253',
+        target: 'http://127.0.0.1:10253',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
       '/api/knowledge': {
-        target: 'http://localhost:10252',
+        target: 'http://127.0.0.1:10252',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
       '/api/indicator': {
-        target: 'http://localhost:10254',
+        target: 'http://127.0.0.1:10254',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
       '/api/evaluation': {
-        target: 'http://localhost:10253',
+        target: 'http://127.0.0.1:10253',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
       '/api/attachment': {
-        target: 'http://localhost:10253',
+        target: 'http://127.0.0.1:10253',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
       '/api/image': {
-        target: 'http://localhost:10253',
+        target: 'http://127.0.0.1:10253',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
       '/api/model': {
-        target: 'http://localhost:10253',
+        target: 'http://127.0.0.1:10253',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
       '/api/ontology': {
-        target: 'http://localhost:10256',
+        target: 'http://127.0.0.1:10256',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
       '/api/ipage': {
-        target: 'http://localhost:10257',
+        target: 'http://127.0.0.1:10257',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
       '/api/topic': {
-        target: 'http://localhost:10253',
+        target: 'http://127.0.0.1:10253',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
       '/api/unified': {
-        target: 'http://localhost:10253',
+        target: 'http://127.0.0.1:10253',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       },

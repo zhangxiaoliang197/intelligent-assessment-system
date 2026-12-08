@@ -6,7 +6,9 @@
         <div class="sidebar-section">
           <div class="sidebar-section-header">
             <h3 class="sidebar-title">导航</h3>
-            <el-button class="new-session-btn" type="primary" @click="onNewSession">
+            <el-button class="new-session-btn" type="primary"
+                       :loading="creatingSession" :disabled="creatingSession"
+                       @click="onNewSession">
               <el-icon><Plus /></el-icon> 新会话
             </el-button>
           </div>
@@ -455,7 +457,12 @@ function confirmDataSource() {
 }
 
 // ── 会话 ──
+// 新建会话请求期间锁定按钮，避免重复点击产生大量空会话
+const creatingSession = ref(false)
+
 async function onNewSession() {
+  if (creatingSession.value) return
+  creatingSession.value = true
   // 新建会话时清空上一页面的执行过程，避免面板残留旧步骤
   store.resetRound()
   try {
@@ -463,6 +470,8 @@ async function onNewSession() {
     showExecPanel.value = false
   } catch (e: any) {
     ElMessage.error(e?.serverMessage || '新建会话失败')
+  } finally {
+    creatingSession.value = false
   }
 }
 

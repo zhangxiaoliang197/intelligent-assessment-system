@@ -804,14 +804,24 @@ export const useInteractiveStore = defineStore('interactive', () => {
     }
   }
 
+  // 会话列表并发去重：页面挂载、生成结束等多处都会触发刷新，
+  // 同一时刻只发一个请求，避免重复的慢查询互相叠加
+  let sessionsLoading: Promise<void> | null = null
+
   async function loadSessions() {
-    try {
-      const resp: any = await api.get('/ipage/sessions?pageNo=1&size=50')
-      const data = resp?.data || resp
-      sessions.value = data.items || []
-    } catch (error: any) {
-      console.error('态势页面会话列表加载失败', error?.message)
-    }
+    if (sessionsLoading) return sessionsLoading
+    sessionsLoading = (async () => {
+      try {
+        const resp: any = await api.get('/ipage/sessions?pageNo=1&size=50')
+        const data = resp?.data || resp
+        sessions.value = data.items || []
+      } catch (error: any) {
+        console.error('态势页面会话列表加载失败', error?.message)
+      } finally {
+        sessionsLoading = null
+      }
+    })()
+    return sessionsLoading
   }
 
   /** 加载技能目录（供技能选择器；失败静默降级为空列表，不影响生成） */

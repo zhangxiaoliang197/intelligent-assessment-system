@@ -97,6 +97,11 @@ def init_db() -> None:
                 conn.execute("ALTER TABLE ipage_page ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
             except sqlite3.OperationalError:
                 pass  # 列已存在，忽略
+            # 会话列表按 session_id 统计页面数；没有该索引会反复全表扫描数万行的
+            # data_bundle，历史页面越多越慢。必须放在 ALTER 之后，兼容老库补列。
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ipage_page_session ON ipage_page(session_id)"
+            )
             conn.commit()
             _migrate_legacy_pages(conn)
             _backfill_session_titles(conn)
@@ -264,17 +269,17 @@ def upsert_page(page: Dict[str, Any]) -> bool:
 def get_page(page_id: str) -> Optional[Dict[str, Any]]:
     """按 id 读取单个产物；不存在返回 None。"""
     init_db()
-    with _lock:
-        conn = _connect()
-        try:
-            row = conn.execute(
-                "SELECT * FROM ipage_page WHERE id = ?", (page_id,)
-            ).fetchone()
-            if not row:
-                return None
-            return _row_to_dict(row)
-        finally:
-            conn.close()
+    # 只读查询不占用全局写锁：否则大查询会把新建会话/落库等写操作一起堵住
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM ipage_page WHERE id = ?", (page_id,)
+        ).fetchone()
+        if not row:
+            return None
+        return _row_to_dict(row)
+    finally:
+        conn.close()
 
 
 def list_pages(user_id: str, team_ids: List[str], page_no: int = 1, size: int = 20,
@@ -294,21 +299,21 @@ def list_pages(user_id: str, team_ids: List[str], page_no: int = 1, size: int = 
         clauses.append("(" + " OR ".join(or_parts) + ")")
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
 
-    with _lock:
-        conn = _connect()
-        try:
-            total = conn.execute(
-                f"SELECT COUNT(1) AS c FROM ipage_page{where}", params
-            ).fetchone()["c"]
-            rows = conn.execute(
-                f"""SELECT id, title, query, user_id, status, intent, parent_id,
-                           created_at, updated_at, LENGTH(html) AS html_length
-                    FROM ipage_page{where}
-                    ORDER BY created_at DESC LIMIT ? OFFSET ?""",
-                params + [size, (page_no - 1) * size],
-            ).fetchall()
-        finally:
-            conn.close()
+    # 只读查询不占用全局写锁，避免列表查询阻塞会话创建与页面落库
+    conn = _connect()
+    try:
+        total = conn.execute(
+            f"SELECT COUNT(1) AS c FROM ipage_page{where}", params
+        ).fetchone()["c"]
+        rows = conn.execute(
+            f"""SELECT id, title, query, user_id, status, intent, parent_id,
+                       created_at, updated_at, LENGTH(html) AS html_length
+                FROM ipage_page{where}
+                ORDER BY created_at DESC LIMIT ? OFFSET ?""",
+            params + [size, (page_no - 1) * size],
+        ).fetchall()
+    finally:
+        conn.close()
 
     items = [{
         "pageId": r["id"],
@@ -385,22 +390,22 @@ def list_sessions(user_id: str, team_ids: List[str], page_no: int = 1, size: int
         clauses.append("(" + " OR ".join(or_parts) + ")")
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
 
-    with _lock:
-        conn = _connect()
-        try:
-            total = conn.execute(
-                f"SELECT COUNT(1) AS c FROM ipage_session s{where}", params
-            ).fetchone()["c"]
-            rows = conn.execute(
-                f"""SELECT s.id, s.title, s.user_id, s.created_at, s.updated_at,
-                           (SELECT COUNT(1) FROM ipage_message m WHERE m.session_id = s.id) AS message_count,
-                           (SELECT COUNT(1) FROM ipage_page p WHERE p.session_id = s.id AND p.html != '') AS page_count
-                    FROM ipage_session s{where}
-                    ORDER BY s.updated_at DESC LIMIT ? OFFSET ?""",
-                params + [size, (page_no - 1) * size],
-            ).fetchall()
-        finally:
-            conn.close()
+    # 只读查询不占用全局写锁：会话列表本身耗时较长，不能让它堵住新建会话
+    conn = _connect()
+    try:
+        total = conn.execute(
+            f"SELECT COUNT(1) AS c FROM ipage_session s{where}", params
+        ).fetchone()["c"]
+        rows = conn.execute(
+            f"""SELECT s.id, s.title, s.user_id, s.created_at, s.updated_at,
+                       (SELECT COUNT(1) FROM ipage_message m WHERE m.session_id = s.id) AS message_count,
+                       (SELECT COUNT(1) FROM ipage_page p WHERE p.session_id = s.id AND p.html != '') AS page_count
+                FROM ipage_session s{where}
+                ORDER BY s.updated_at DESC LIMIT ? OFFSET ?""",
+            params + [size, (page_no - 1) * size],
+        ).fetchall()
+    finally:
+        conn.close()
 
     items = [{
         "sessionId": r["id"],
@@ -417,40 +422,40 @@ def list_sessions(user_id: str, team_ids: List[str], page_no: int = 1, size: int
 def get_session(session_id: str) -> Optional[Dict[str, Any]]:
     """读取会话详情：基本信息 + 全部消息 + 关联页面摘要；不存在返回 None。"""
     init_db()
-    with _lock:
-        conn = _connect()
-        try:
-            srow = conn.execute(
-                "SELECT * FROM ipage_session WHERE id = ?", (session_id,)
-            ).fetchone()
-            if not srow:
-                return None
-            messages = [{
-                "messageId": m["id"],
-                "sessionId": m["session_id"],
-                "role": m["role"],
-                "kind": m["kind"],
-                "content": m["content"],
-                "pageId": m["page_id"],
-                "createdAt": m["created_at"],
-            } for m in conn.execute(
-                "SELECT * FROM ipage_message WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
-                (session_id,),
-            ).fetchall()]
-            pages = [{
-                "pageId": p["id"],
-                "title": p["title"],
-                "query": p["query"],
-                "status": p["status"],
-                "intent": p["intent"],
-                "createdAt": p["created_at"],
-            } for p in conn.execute(
-                """SELECT id, title, query, status, intent, created_at FROM ipage_page
-                   WHERE session_id = ? AND status != 'generating' ORDER BY created_at ASC, rowid ASC""",
-                (session_id,),
-            ).fetchall()]
-        finally:
-            conn.close()
+    # 只读查询不占用全局写锁，避免会话详情读取阻塞其他写入
+    conn = _connect()
+    try:
+        srow = conn.execute(
+            "SELECT * FROM ipage_session WHERE id = ?", (session_id,)
+        ).fetchone()
+        if not srow:
+            return None
+        messages = [{
+            "messageId": m["id"],
+            "sessionId": m["session_id"],
+            "role": m["role"],
+            "kind": m["kind"],
+            "content": m["content"],
+            "pageId": m["page_id"],
+            "createdAt": m["created_at"],
+        } for m in conn.execute(
+            "SELECT * FROM ipage_message WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
+            (session_id,),
+        ).fetchall()]
+        pages = [{
+            "pageId": p["id"],
+            "title": p["title"],
+            "query": p["query"],
+            "status": p["status"],
+            "intent": p["intent"],
+            "createdAt": p["created_at"],
+        } for p in conn.execute(
+            """SELECT id, title, query, status, intent, created_at FROM ipage_page
+               WHERE session_id = ? AND status != 'generating' ORDER BY created_at ASC, rowid ASC""",
+            (session_id,),
+        ).fetchall()]
+    finally:
+        conn.close()
     return {
         "sessionId": srow["id"],
         "title": srow["title"],

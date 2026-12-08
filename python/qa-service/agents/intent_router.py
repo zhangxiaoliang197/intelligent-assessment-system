@@ -68,6 +68,17 @@ class RouterPlanningError(RuntimeError):
     """路由规划失败，入口应回退既有链路。"""
 
 
+class RouteClarificationRequired(RuntimeError):
+    """MCP 工具缺少必填参数，需要向用户补充。"""
+
+    def __init__(self, tool: dict[str, Any], fields: list[dict[str, Any]], plan: "RoutePlan"):
+        self.tool = tool
+        self.fields = fields
+        self.plan = plan
+        labels = "、".join(str(item.get("label") or item.get("name")) for item in fields)
+        super().__init__(f"需要补充 MCP 参数：{labels}")
+
+
 @dataclass
 class RouteContext:
     """一次路由请求的上下文。
@@ -88,6 +99,7 @@ class RouteContext:
     timeout_seconds: int | None = None
     llm_call_fn: Callable[..., Any] | None = None
     cache: dict[str, Any] = field(default_factory=dict)
+    clarification: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -274,7 +286,11 @@ async def build_candidates(ctx: RouteContext) -> list[Candidate]:
         elif isinstance(item, Candidate):
             candidates.append(item)
 
-    candidates.sort(key=lambda candidate: _CANDIDATE_ORDER.get(candidate.name, 99))
+    order = dict(_CANDIDATE_ORDER)
+    if ctx.cache.get("mcp_strong_match"):
+        # 强匹配时把 mcp_call 排到最前，减少模型被 data_query 抢占
+        order["mcp_call"] = -1
+    candidates.sort(key=lambda candidate: order.get(candidate.name, 99))
     return candidates
 
 
@@ -596,12 +612,33 @@ async def _candidate_mcp(ctx: RouteContext) -> list[Candidate]:
         }
         for tool in tools[:8]
     ]
+
+    matched = _match_mcp_tools(ctx.question, tools)
+    matched_names = [item[2].get("name", "") for item in matched[:3]]
+    recommended = matched[0][2].get("name", "") if matched else ""
+    if matched:
+        ctx.cache["mcp_strong_match"] = {
+            "toolId": recommended,
+            "keywords": matched[0][3][:5],
+            "matchedTools": matched_names,
+        }
+
+    summaries = "；".join(
+        f"{tool.get('name', '')}：{str(tool.get('description') or '')[:80]}"
+        for tool in tools[:5]
+    )
     return [
         Candidate(
             name="mcp_call",
             display_name="外部 MCP 工具",
-            description="按问题匹配并调用后台登记的 HTTP MCP 工具，返回结构化结果。",
-            scenario="需要气象、地理边界、外部系统数据等本系统数据库之外的信息时使用。",
+            description=(
+                "按问题匹配并调用后台登记的 MCP 工具。当前可用："
+                + (summaries or "无")
+            ),
+            scenario=(
+                "当问题与上述 MCP 工具的名称、描述或场景强匹配时使用；"
+                "不要因为本地库存在相似事件表就默认改用通用数据查询。"
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -611,9 +648,59 @@ async def _candidate_mcp(ctx: RouteContext) -> list[Candidate]:
                 },
                 "required": ["query"],
             },
-            hint={"availableTools": brief},
+            hint={
+                "availableTools": brief,
+                "matchedTools": matched_names,
+                "recommendedToolId": recommended,
+            },
         )
     ]
+
+
+_MCP_STOPWORDS = {
+    "分析", "查询", "统计", "数据", "需要", "使用", "进行",
+    "问题", "时间", "查看", "一下", "帮我", "关于",
+}
+_MCP_WEAK_KEYWORDS = {"装备", "任务", "事件", "目标", "时间", "数据"}
+
+
+def _question_tokens(text: str) -> set[str]:
+    """中英文混合分词：英文单词 + 中文 2-gram。"""
+    lowered = str(text or "").lower()
+    english = set(re.findall(r"[a-z0-9_]{2,}", lowered))
+    chinese = re.findall(r"[\u4e00-\u9fff]", lowered)
+    bigrams = {"".join(pair) for pair in zip(chinese, chinese[1:])}
+    return english | bigrams
+
+
+def _match_mcp_tools(
+    question: str,
+    tools: list[dict[str, Any]],
+) -> list[tuple[int, int, dict[str, Any], list[str]]]:
+    """按问题关键词匹配 MCP 工具，返回按相关度排序的候选。"""
+    tokens = {
+        token for token in _question_tokens(question)
+        if token and token not in _MCP_STOPWORDS
+    }
+    matched: list[tuple[int, int, dict[str, Any], list[str]]] = []
+    for tool in tools:
+        text = " ".join(
+            str(tool.get(key) or "")
+            for key in ("name", "description", "scenario", "category")
+        ).lower()
+        hits = sorted(
+            {token for token in tokens if token in text and len(token) >= 2},
+            key=len,
+            reverse=True,
+        )
+        # 只命中“装备/任务/事件”等泛词时不算强匹配
+        specific = [hit for hit in hits if hit not in _MCP_WEAK_KEYWORDS]
+        if specific:
+            matched.append(
+                (len(specific), len(str(tool.get("description") or "")), tool, specific)
+            )
+    matched.sort(key=lambda item: (-item[0], -item[1]))
+    return matched
 
 
 def _schema_brief(value: Any) -> Any:
@@ -652,6 +739,18 @@ async def plan_route(
     Raises:
         RouterPlanningError: 两次规划都无法得到合法计划时抛出。
     """
+    if ctx.clarification:
+        resumed = _resume_plan_from_clarification(ctx)
+        if resumed:
+            errors = _validate_plan(resumed, candidates, ctx)
+            if errors:
+                raise RouterPlanningError(
+                    "补充参数后的计划校验失败：" + "；".join(errors[:3])
+                )
+            resumed = _enrich_data_query_plan(resumed, ctx)
+            _check_mcp_arguments(resumed, ctx)
+            return resumed
+
     system_prompt = _build_system_prompt(ctx, candidates)
     user_message = _build_user_message(ctx)
     raw = await _call_llm(llm_call_fn, system_prompt, user_message)
@@ -663,8 +762,229 @@ async def plan_route(
         plan, errors = _parse_and_validate(raw_repaired, candidates, ctx)
     if errors:
         raise RouterPlanningError("路由计划校验失败：" + "；".join(errors[:3]))
+    plan = _apply_mcp_strong_match(plan, ctx)
     plan = _expand_compound_data_plan(plan, candidates, ctx)
-    return _enrich_data_query_plan(plan, ctx)
+    plan = _enrich_data_query_plan(plan, ctx)
+    _check_mcp_arguments(plan, ctx)
+    return plan
+
+
+def _resume_plan_from_clarification(ctx: RouteContext) -> RoutePlan | None:
+    """用户补充 MCP 参数后，恢复原计划并填入 arguments。"""
+    payload = ctx.clarification.get("plan")
+    answers = ctx.clarification.get("arguments")
+    if not isinstance(answers, dict):
+        answers = {}
+
+    if isinstance(payload, dict):
+        plan = _plan_from_public_dict(payload)
+    else:
+        tool_id = str(ctx.clarification.get("toolId") or "").strip()
+        plan = RoutePlan(
+            intent="外部工具查询",
+            needs_tools=True,
+            steps=[
+                RouteStep(
+                    id="s1",
+                    tool="mcp_call",
+                    input={"query": ctx.question, "toolId": tool_id},
+                    purpose="调用 MCP 工具",
+                )
+            ],
+            assembly={"mode": "primary_with_summary", "primaryStep": "s1"},
+        )
+
+    for step in plan.steps:
+        if step.tool != "mcp_call":
+            continue
+        existing = step.input.get("arguments")
+        if not isinstance(existing, dict):
+            existing = {}
+        step.input["arguments"] = {**existing, **answers}
+        if ctx.clarification.get("toolId"):
+            step.input["toolId"] = str(ctx.clarification["toolId"]).strip()
+    return plan
+
+
+def _plan_from_public_dict(payload: dict[str, Any]) -> RoutePlan:
+    """把 clarification 回传的公开计划还原为 RoutePlan。"""
+    steps: list[RouteStep] = []
+    for index, item in enumerate(payload.get("steps") or []):
+        if not isinstance(item, dict):
+            continue
+        tool = str(item.get("tool") or "").strip().lower()
+        if not tool:
+            continue
+        inputs = item.get("input")
+        depends = item.get("dependsOn") or item.get("depends_on") or []
+        binds = item.get("bind") or {}
+        steps.append(
+            RouteStep(
+                id=str(item.get("id") or f"s{index + 1}"),
+                tool=tool,
+                input=inputs if isinstance(inputs, dict) else {},
+                depends_on=[str(value) for value in depends] if isinstance(depends, list) else [],
+                bind={str(key): str(value) for key, value in binds.items()} if isinstance(binds, dict) else {},
+                purpose=str(item.get("purpose") or ""),
+            )
+        )
+    try:
+        confidence = float(payload.get("confidence") or 0.7)
+    except (TypeError, ValueError):
+        confidence = 0.7
+    return RoutePlan(
+        intent=str(payload.get("intent") or "外部工具查询"),
+        needs_tools=bool(payload.get("needsTools", True)),
+        reason=str(payload.get("reason") or "用户已补充 MCP 参数"),
+        confidence=max(0.0, min(1.0, confidence)),
+        steps=steps,
+        parallel_groups=[],
+        assembly=payload.get("assembly") if isinstance(payload.get("assembly"), dict) else {},
+        final_answer=str(payload.get("finalAnswer") or ""),
+    )
+
+
+def _apply_mcp_strong_match(plan: RoutePlan, ctx: RouteContext) -> RoutePlan:
+    """问题与 MCP 工具强匹配且模型未选 MCP 时，强制切换为 MCP 计划。"""
+    match = ctx.cache.get("mcp_strong_match")
+    if not match:
+        return plan
+    if any(step.tool == "mcp_call" for step in plan.steps):
+        return plan
+    # 有非 data_query 步骤时尊重原计划，避免把知识问答等误改成 MCP
+    if plan.steps and any(step.tool != "data_query" for step in plan.steps):
+        return plan
+    tool_id = str(match.get("toolId") or "").strip()
+    if not tool_id:
+        return plan
+
+    plan.intent = plan.intent or "外部工具查询"
+    plan.needs_tools = True
+    plan.final_answer = ""
+    plan.steps = [
+        RouteStep(
+            id="s1",
+            tool="mcp_call",
+            input={"query": ctx.question, "toolId": tool_id},
+            purpose=f"调用匹配的 MCP 工具：{tool_id}",
+        )
+    ]
+    plan.parallel_groups = []
+    plan.assembly = {
+        "mode": "primary_with_summary",
+        "primaryStep": "s1",
+        "instruction": "基于 MCP 工具返回结果分析，不得编造缺失数据。",
+    }
+    logger.info("MCP 强匹配，路由计划切换为 mcp_call：%s", tool_id)
+    return plan
+
+
+def _check_mcp_arguments(plan: RoutePlan, ctx: RouteContext) -> None:
+    """检查 MCP 必填参数；缺失时抛出 RouteClarificationRequired。"""
+    tools = ctx.cache.get("mcp_tools") or []
+    for step in plan.steps:
+        if step.tool != "mcp_call":
+            continue
+        tool = _resolve_mcp_tool(step, ctx, tools)
+        if not tool:
+            continue
+        step.input["toolId"] = str(tool.get("name") or "")
+        arguments = step.input.get("arguments")
+        if not isinstance(arguments, dict):
+            arguments = {}
+        schema = _schema_brief(tool.get("inputSchema"))
+        properties = schema.get("properties") if isinstance(schema, dict) else {}
+        if isinstance(properties, dict) and properties:
+            # 只保留 inputSchema 声明的参数，丢弃模型自造的 sides/equipmentTypes 等
+            arguments = {
+                str(key): value for key, value in arguments.items()
+                if str(key) in properties
+            }
+            step.input["arguments"] = arguments
+        missing = [
+            item for item in _mcp_required_fields(tool)
+            if not _has_argument(arguments, item["name"])
+        ]
+        if missing:
+            raise RouteClarificationRequired(tool, missing, plan)
+
+
+def _resolve_mcp_tool(
+    step: RouteStep,
+    ctx: RouteContext,
+    tools: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """按 toolId 或强匹配推荐解析 MCP 工具。"""
+    tool_id = str(step.input.get("toolId") or "").strip()
+    if tool_id:
+        for tool in tools:
+            if str(tool.get("name") or "").strip() == tool_id:
+                return tool
+    match = ctx.cache.get("mcp_strong_match") or {}
+    recommended = str(match.get("toolId") or "").strip()
+    if recommended:
+        for tool in tools:
+            if str(tool.get("name") or "").strip() == recommended:
+                return tool
+    return tools[0] if tools else None
+
+
+def _mcp_required_fields(tool: dict[str, Any]) -> list[dict[str, Any]]:
+    """读取 MCP inputSchema 的必填字段定义。"""
+    schema = _schema_brief(tool.get("inputSchema"))
+    if not isinstance(schema, dict):
+        return []
+    required = schema.get("required") or []
+    properties = schema.get("properties") or {}
+    fields: list[dict[str, Any]] = []
+    for name in required:
+        prop = properties.get(name) if isinstance(properties, dict) else {}
+        if not isinstance(prop, dict):
+            prop = {}
+        fields.append(
+            {
+                "name": str(name),
+                "label": _mcp_field_label(str(name)),
+                "type": str(prop.get("type") or "string"),
+                "description": str(prop.get("description") or "")[:200],
+                "items": prop.get("items") if isinstance(prop.get("items"), dict) else {},
+                "required": True,
+            }
+        )
+    return fields
+
+
+def _mcp_field_label(name: str) -> str:
+    """MCP 参数字段转中文标签。"""
+    return {
+        "equipmentNames": "装备名称",
+        "equipmentName": "装备名称",
+        "timeRanges": "时间范围",
+        "startTime": "开始时间",
+        "stopTime": "结束时间",
+        "query": "查询问题",
+        "region": "区域",
+        "side": "阵营",
+    }.get(name, name)
+
+
+def _has_argument(arguments: dict[str, Any], name: str) -> bool:
+    """判断参数是否已提供且不是占位符。"""
+    return _argument_present(arguments.get(name))
+
+
+def _argument_present(value: Any) -> bool:
+    """递归判断参数值是否真实可用，过滤 {{...}} 占位符。"""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        text = value.strip()
+        return bool(text) and "{{" not in text and "}}" not in text
+    if isinstance(value, list):
+        return bool(value) and all(_argument_present(item) for item in value)
+    if isinstance(value, dict):
+        return bool(value) and all(_argument_present(item) for item in value.values())
+    return True
 
 
 def _parse_and_validate(
@@ -1007,8 +1327,13 @@ def _build_system_prompt(ctx: RouteContext, candidates: list[Candidate]) -> str:
         "5. 概念、定义、原理类问题优先 knowledge_qa。\n"
         "6. 只有候选里出现 metric_query 时才可使用；提示中的命中指标只是软引导，不强制选择。\n"
         "7. skill_run 只有在候选出现时才可选，必须填写候选中的 skillId。\n"
-        "8. mcp_call 只有在候选出现时才可使用；优先填写 toolId 与 arguments，"
-        "参数必须符合 inputSchema。\n"
+        "8. mcp_call：如果问题关键词与某个 MCP 工具的名称、描述或场景强匹配"
+        "（例如问题含“杀伤链”，工具描述也含“杀伤链”），应优先选择 mcp_call，"
+        "不要因为本地库存在相似事件表就默认改用 data_query；除非用户明确要求只用本地数据。\n"
+        "8.1 如果 MCP 工具需要必填参数而问题未给出，优先规划 data_query 获取参数，"
+        "或向用户提问补充；不要静默改用 data_query 替代 MCP。\n"
+        "8.2 MCP arguments 只能使用 inputSchema 中声明的字段，不得编造字段，"
+        "不得使用 {{...}} 占位符；缺少必填参数时不要猜测，交给系统向用户提问。\n"
         "9. 追问结果怎么算的用 ontology_trace，追问原因用 ontology_attribution。\n"
         '10. 下游步骤可用 bind 引用上游摘要，例如 {"context": "s1.summary"}。\n'
         "11. 多工具结果冲突时不要合并数字，在 assembly.instruction 中要求并列标注。\n"

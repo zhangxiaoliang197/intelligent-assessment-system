@@ -235,7 +235,7 @@
                     <!-- AI 等待态：与智能问答保持一致 -->
                     <div v-if="msg.querying && !msg.content && !msg.result" class="message-loading">分析中...</div>
                     <!-- 结果展示区（SQL + 数据表格）放在建议前面 -->
-                    <div v-if="msg.result" class="result-section">
+                    <div v-if="msg.result && msg.result.type !== 'clarification'" class="result-section">
                       <div v-if="msg.result.type === 'skill'" class="skill-result">
                         <div class="skill-result-header">
                           <div>
@@ -505,6 +505,39 @@
                           <li v-for="(ref, idx) in msg.result.knowledgeReference" :key="idx">{{ ref }}</li>
                         </ul>
                       </div>
+                    </div>
+                    <!-- MCP 参数补充：路由匹配到 MCP 工具但缺少必填参数时展示 -->
+                    <div
+                      v-if="msg.result?.type === 'clarification' && msg.result.clarification"
+                      class="mcp-clarify"
+                    >
+                      <div class="mcp-clarify-title">需要补充 MCP 参数</div>
+                      <div class="mcp-clarify-question">{{ msg.result.final_answer }}</div>
+                      <div
+                        v-for="field in msg.result.clarification.fields"
+                        :key="field.name"
+                        class="mcp-clarify-field"
+                      >
+                        <label>{{ field.label || field.name }}</label>
+                        <el-date-picker
+                          v-if="field.name === 'timeRanges'"
+                          v-model="msg.clarifyValues[field.name]"
+                          type="datetimerange"
+                          value-format="YYYY-MM-DD HH:mm:ss"
+                          range-separator="至"
+                          start-placeholder="开始时间"
+                          end-placeholder="结束时间"
+                          style="width: 100%"
+                        />
+                        <el-input
+                          v-else
+                          v-model="msg.clarifyValues[field.name]"
+                          :placeholder="field.type === 'array' ? '多个值用逗号分隔' : (field.description || '请输入')"
+                        />
+                      </div>
+                      <el-button type="primary" size="small" @click="submitMcpClarification(msg)">
+                        提交并继续
+                      </el-button>
                     </div>
                     <!-- 分析建议（2-3条） -->
                     <div v-if="msg.content" class="message-text" v-html="renderMarkdown(msg.content)"></div>
@@ -1075,7 +1108,7 @@ const persistState = () => {
   localStorage.setItem(LS_SESSION_ID, sessionId.value)
 }
 
-// 制空权分析示例
+// 制空权与装备杀伤链分析示例
 const airSuperiorityExamples = [
   {
     text: '分析A区域的红蓝双方制空权优势对比',
@@ -1090,9 +1123,9 @@ const airSuperiorityExamples = [
     color: '#ef4444'
   },
   {
-    text: '对比红蓝双方的制空能力',
-    desc: '双方制空能力综合对比',
-    icon: 'TrendCharts',
+    text: '查询J-20的杀伤链事件明细',
+    desc: '按装备查询杀伤链事件明细',
+    icon: 'DataAnalysis',
     color: '#8b5cf6'
   }
 ]
@@ -1585,12 +1618,12 @@ const jumpToOntologyGraph = (followup: any) => {
   router.push(`/ontology-graph/${followup.ontologyId}?mode=${mode}`)
 }
 
-const sendMessage = async () => {
+const runSend = async (query: string, clarificationPayload?: any) => {
   if (_newSessionPending) {
     ElMessage.warning('正在创建新会话，请稍候')
     return
   }
-  if (!inputMessage.value.trim()) {
+  if (!query) {
     ElMessage.warning('请输入评估需求')
     return
   }
@@ -1599,7 +1632,6 @@ const sendMessage = async () => {
     return
   }
 
-  const query = inputMessage.value.trim()
   if (selectedSkillId.value && selectedDataSourceId.value) {
     try {
       const preflight = await preflightEvaluationSkill(
@@ -1648,7 +1680,7 @@ const sendMessage = async () => {
   // 添加用户消息
   messages.value.push({
     role: 'user',
-    content: query
+    content: clarificationPayload?.summary || query
   })
   
   // 添加AI等待消息
@@ -1665,7 +1697,8 @@ const sendMessage = async () => {
     skillId: selectedSkillId.value,
     databaseId: selectedDataSourceId.value || '',
     databaseName: selectedDataSourceName.value,
-    question: query
+    question: query,
+    clarifyValues: {} as Record<string, any>
   })
   messages.value.push(aiMessage)
 
@@ -1694,7 +1727,8 @@ const sendMessage = async () => {
         session_id: sessionId.value || undefined,
         dataSourceId: selectedDataSourceId.value || '',
         database_name: selectedDataSourceName.value,
-        skillId: selectedSkillId.value || null
+        skillId: selectedSkillId.value || null,
+        clarification: clarificationPayload?.clarification || undefined
       })
     })
     
@@ -1754,6 +1788,13 @@ const sendMessage = async () => {
           ? ''
           : stripMapAnnotationBlock(answerText)
         aiMessage.result = result
+        // MCP 参数补充：为每个必填字段准备表单值
+        if (result.type === 'clarification') {
+          aiMessage.clarifyValues = {}
+          for (const field of result.clarification?.fields || []) {
+            aiMessage.clarifyValues[field.name] = field.name === 'timeRanges' ? [] : ''
+          }
+        }
         // 提取坐标并设置地图状态
         // 来源1: result.map_annotations（后端直接生成，优先级最高）
         // 来源2: final_answer 文本中的 map_annotations/DMS格式坐标（兼容旧版）
@@ -1862,6 +1903,55 @@ const scrollToBottom = () => {
     const chatArea = document.querySelector('.chat-area') as HTMLElement
     if (chatArea) {
       chatArea.scrollTop = chatArea.scrollHeight
+    }
+  })
+}
+
+// 模板与键盘事件使用的无参入口；MCP 参数补充时走 runSend(原问题, clarificationPayload)
+const sendMessage = async () => {
+  await runSend(inputMessage.value.trim())
+}
+
+const submitMcpClarification = (msg: any) => {
+  const clarification = msg.result?.clarification
+  if (!clarification) return
+  const args: Record<string, any> = {}
+  for (const field of clarification.fields || []) {
+    const raw = msg.clarifyValues?.[field.name]
+    if (field.name === 'timeRanges') {
+      if (!Array.isArray(raw) || raw.length !== 2) {
+        ElMessage.warning('请选择完整的开始与结束时间')
+        return
+      }
+      args[field.name] = [{ startTime: raw[0], stopTime: raw[1] }]
+    } else if (field.type === 'array' || field.name === 'equipmentNames') {
+      const list = String(raw || '')
+        .split(/[,，]/)
+        .map((item: string) => item.trim())
+        .filter(Boolean)
+      if (!list.length) {
+        ElMessage.warning(`请填写${field.label || field.name}`)
+        return
+      }
+      args[field.name] = list
+    } else {
+      const value = typeof raw === 'string' ? raw.trim() : raw
+      if (value === '' || value === null || value === undefined) {
+        ElMessage.warning(`请填写${field.label || field.name}`)
+        return
+      }
+      args[field.name] = value
+    }
+  }
+  const summary = '补充参数：' + Object.entries(args)
+    .map(([key, value]) => `${key}=${typeof value === 'object' ? JSON.stringify(value) : value}`)
+    .join('，')
+  runSend(clarification.originalQuestion || msg.question || '', {
+    summary,
+    clarification: {
+      plan: clarification.plan,
+      toolId: clarification.toolId,
+      arguments: args
     }
   })
 }
@@ -2654,6 +2744,34 @@ onMounted(async () => {
 .mcp-answer-desc {
   font-size: 12px;
   color: #6b7280;
+}
+
+.mcp-clarify {
+  margin: 8px 0;
+  padding: 12px;
+  border: 1px solid #fde68a;
+  border-radius: 10px;
+  background: #fffbeb;
+}
+.mcp-clarify-title {
+  font-weight: 600;
+  color: #92400e;
+  margin-bottom: 6px;
+}
+.mcp-clarify-question {
+  font-size: 13px;
+  color: #78350f;
+  margin-bottom: 10px;
+}
+.mcp-clarify-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+.mcp-clarify-field label {
+  font-size: 12px;
+  color: #92400e;
 }
 
 .message-text {

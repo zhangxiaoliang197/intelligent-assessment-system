@@ -201,6 +201,8 @@ class EvaluationRequest(BaseModel):
     # 用户在前端确认过的口径：指标与维度取值。确认值优先于从问题文本推断。
     metric_keys: list[str] = Field(default_factory=list, alias="metricKeys")
     dimensions: dict[str, str] = Field(default_factory=dict)
+    # MCP 参数补充后回传：包含原计划、toolId 与用户填写的 arguments
+    clarification: Optional[dict] = None
 
 
 class SkillRecommendRequest(BaseModel):
@@ -743,6 +745,7 @@ async def _router_with_fallback(
         actor=actor,
         actor_id=str(getattr(actor, "user_id", "") or ""),
         timeout_seconds=request.timeout_seconds,
+        clarification=dict(request.clarification or {}),
     )
     try:
         async for event in run_evaluation_router(ctx, async_llm_call):

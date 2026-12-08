@@ -25,6 +25,7 @@ from agents.intent_router import (
     RouteContext,
     RoutePlan,
     RouteStep,
+    RouteClarificationRequired,
     RouterPlanningError,
     build_candidates,
     max_retries,
@@ -146,6 +147,25 @@ async def run_evaluation_router(
     try:
         candidates = await build_candidates(ctx)
         plan = await plan_route(ctx, candidates, llm_call_fn)
+    except RouteClarificationRequired as exc:
+        yield step_event(
+            {
+                "step": "route-plan",
+                "description": "意图识别与任务规划",
+                "status": "completed",
+                "detail": "已匹配 MCP 工具，需要补充参数",
+                "progress": 100,
+            },
+            session_id=ctx.session_id,
+        )
+        result = _clarification_result(ctx, exc)
+        _attach_schema_context(result, ctx)
+        yield result_event(
+            result,
+            str(result.get("final_answer") or ""),
+            session_id=ctx.session_id,
+        )
+        return
     except RouterPlanningError as exc:
         yield step_event(
             {
@@ -858,6 +878,7 @@ async def _adapter_mcp(
     arguments = inputs.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
+    arguments = _filter_mcp_arguments(tool, arguments)
     _validate_mcp_arguments(tool, arguments)
 
     payload = await asyncio.to_thread(call_mcp_tool, tool, arguments)
@@ -996,27 +1017,59 @@ def _semantic_request(inputs: dict[str, Any], ctx: RouteContext):
     )
 
 
-def _validate_mcp_arguments(tool: dict[str, Any], arguments: dict[str, Any]) -> None:
-    """按 inputSchema 做最小必填参数校验。"""
+def _mcp_schema(tool: dict[str, Any]) -> dict[str, Any]:
+    """解析 MCP inputSchema。"""
     schema = tool.get("inputSchema")
     if isinstance(schema, str):
         try:
             schema = json.loads(schema)
         except json.JSONDecodeError:
-            return
-    if not isinstance(schema, dict):
-        return
+            return {}
+    return schema if isinstance(schema, dict) else {}
+
+
+def _filter_mcp_arguments(
+    tool: dict[str, Any],
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    """只保留 inputSchema 声明的参数，避免模型自造字段导致 400。"""
+    properties = _mcp_schema(tool).get("properties")
+    if not isinstance(properties, dict) or not properties:
+        return arguments
+    return {
+        str(key): value for key, value in arguments.items()
+        if str(key) in properties
+    }
+
+
+def _argument_present(value: Any) -> bool:
+    """递归判断参数值是否真实可用，过滤 {{...}} 占位符。"""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        text = value.strip()
+        return bool(text) and "{{" not in text and "}}" not in text
+    if isinstance(value, list):
+        return bool(value) and all(_argument_present(item) for item in value)
+    if isinstance(value, dict):
+        return bool(value) and all(_argument_present(item) for item in value.values())
+    return True
+
+
+def _validate_mcp_arguments(tool: dict[str, Any], arguments: dict[str, Any]) -> None:
+    """按 inputSchema 做必填参数校验，并拒绝未解析占位符。"""
+    schema = _mcp_schema(tool)
     required = schema.get("required")
     if not isinstance(required, list):
         return
     missing = [
         str(name)
         for name in required
-        if str(name) not in arguments
+        if not _argument_present(arguments.get(str(name)))
     ]
     if missing:
         raise RouteStepError(
-            "MCP 工具缺少必填参数：" + "、".join(missing),
+            "MCP 工具缺少必填参数或参数含未解析占位符：" + "、".join(missing),
             retryable=False,
         )
 
@@ -1069,6 +1122,43 @@ def _tool_label(tool: str) -> str:
     """读取能力中文名。"""
     spec = get_tool(tool)
     return spec.display_name if spec else tool
+
+
+def _clarification_result(ctx: RouteContext, exc: RouteClarificationRequired) -> dict[str, Any]:
+    """构造 MCP 参数补充结果。"""
+    tool = exc.tool or {}
+    tool_name = str(tool.get("name") or "")
+    labels = "、".join(
+        str(item.get("label") or item.get("name")) for item in exc.fields
+    )
+    answer = f"调用「{tool_name}」还需要补充参数：{labels}。请填写后继续。"
+    return {
+        "type": "clarification",
+        "final_answer": answer,
+        "analysis": answer,
+        "intent": "补充 MCP 工具参数",
+        "query_type": "route_clarification",
+        "need_conclusion": True,
+        "clarification": {
+            "kind": "mcp_arguments",
+            "toolId": tool_name,
+            "toolDescription": str(tool.get("description") or "")[:200],
+            "fields": exc.fields,
+            "originalQuestion": ctx.question,
+            "plan": exc.plan.to_public_dict(),
+        },
+        "routePlan": {
+            "intent": "补充 MCP 工具参数",
+            "confidence": exc.plan.confidence,
+            "reason": f"问题匹配 MCP 工具 {tool_name}，但缺少必填参数",
+            "needsTools": False,
+            "primaryTool": "",
+            "steps": [],
+            "conflicts": [],
+            "directAnswerWithNumbers": False,
+            "executedSkillId": "",
+        },
+    }
 
 
 def _attach_schema_context(result: dict[str, Any], ctx: RouteContext) -> None:

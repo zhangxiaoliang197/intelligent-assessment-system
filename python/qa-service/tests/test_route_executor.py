@@ -29,6 +29,7 @@ from agents.route_executor import (  # noqa: E402
     StepOutcome,
     _apply_bind,
     _data_query_failure_reason,
+    _filter_mcp_arguments,
     _retryable_tool,
     _validate_mcp_arguments,
 )
@@ -387,6 +388,49 @@ class ExecutorHelperTest(unittest.TestCase):
             _validate_mcp_arguments(tool, {})
         self.assertFalse(context.exception.retryable)
         _validate_mcp_arguments(tool, {"city": "北京"})
+
+    def test_mcp_placeholder_arguments_rejected(self):
+        tool = {
+            "inputSchema": json.dumps(
+                {
+                    "required": ["equipmentNames", "timeRanges"],
+                    "properties": {
+                        "equipmentNames": {"type": "array"},
+                        "timeRanges": {"type": "array"},
+                    },
+                }
+            )
+        }
+        with self.assertRaises(RouteStepError):
+            _validate_mcp_arguments(
+                tool,
+                {
+                    "equipmentNames": ["{{s1.summary}}"],
+                    "timeRanges": [{"startTime": "{{a}}", "stopTime": "{{b}}"}],
+                },
+            )
+
+    def test_mcp_unknown_arguments_are_filtered(self):
+        tool = {
+            "inputSchema": json.dumps(
+                {
+                    "properties": {
+                        "equipmentNames": {"type": "array"},
+                        "timeRanges": {"type": "array"},
+                    }
+                }
+            )
+        }
+        filtered = _filter_mcp_arguments(
+            tool,
+            {
+                "equipmentNames": ["J-20"],
+                "timeRanges": [],
+                "sides": ["红方"],
+                "equipmentTypes": ["J-20"],
+            },
+        )
+        self.assertEqual({"equipmentNames", "timeRanges"}, set(filtered))
 
 
 async def _fake_llm(system_prompt: str, user_message: str) -> str:
