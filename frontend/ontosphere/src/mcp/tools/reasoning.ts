@@ -76,6 +76,9 @@ const runReasoning: McpTool = {
       if (stall) {
         return { success: false, error: `Reasoning did not complete: ${stall.message ?? 'reasoner error'}` };
       }
+      if ((result as any)?.warnings?.some((entry: { rule?: string }) => entry.rule === 'reasoner-missing')) {
+        return { success: false, error: '规则推理未能完成，请检查推理引擎与规则文件。' };
+      }
       const inferredTriples = (result as any)?.meta?.addedCount ?? (result as any)?.inferences?.length ?? 0;
 
       return {

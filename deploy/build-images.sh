@@ -35,7 +35,7 @@ if [[ "${SKIP_FRONTEND_BUILD:-0}" == "1" ]]; then
     echo "[跳过] SKIP_FRONTEND_BUILD=1"
 else
     # frontend Dockerfile 直接 COPY frontend/dist，必须先把最新源码构建成 dist
-    ( cd "$PROJECT_DIR/frontend" && npm ci && npm run build )
+    ( cd "$PROJECT_DIR/frontend" && npm ci && npm --prefix ontosphere ci && npm run build )
 fi
 
 echo "=== 第1步: 构建前端 ==="

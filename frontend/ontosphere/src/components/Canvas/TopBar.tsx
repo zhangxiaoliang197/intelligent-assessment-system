@@ -181,6 +181,9 @@ export const TopBar: React.FC<TopBarProps> = ({
               if (!consistent) {
                 return <span>⊗ 逻辑矛盾 · {errs > 0 ? `${errs} 项错误` : `${warns} 项警告`}</span>;
               }
+              if (currentReasoning.isConsistent == null) {
+                return <span>{errs > 0 ? `${errs} 项错误` : '未执行完整一致性检查'}</span>;
+              }
               if (errs > 0) {
                 return <span>⚠ 逻辑一致 · {errs} 项错误</span>;
               }

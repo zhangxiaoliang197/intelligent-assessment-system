@@ -1,6 +1,7 @@
 // Modified: project persistence bridge and an upstream type correction. See ASSESSMENT-INTEGRATION.md.
 import { abbreviateIri } from '@/utils/iriAbbreviation';
 import { installAssessmentBridge, requestProjectSave } from '@/integration/assessmentBridge';
+import { assessmentReasoningOptions } from '@/integration/reasonerEnvironment';
 import { chineseReactodia } from '@/integration/chineseUi';
 import { entriesToRecord } from '@/constants/namespaces';
 import React from 'react';
@@ -1568,8 +1569,7 @@ export default function ReactodiaCanvas() {
     try {
       const cfg = useAppConfigStore.getState().config;
       const rulesets = Array.isArray(cfg?.reasoningRulesets) ? cfg.reasoningRulesets : [];
-      const backend = reasonerBackend ?? cfg?.reasonerBackend ?? 'konclude';
-      const result = await rdfManager.runReasoning({ rulesets, reasonerBackend: backend });
+      const result = await rdfManager.runReasoning(assessmentReasoningOptions(reasonerBackend ?? cfg?.reasonerBackend ?? 'konclude', rulesets));
       setCurrentReasoning(result);
       setReasoningHistory(h => [...h, result]);
 
@@ -1733,8 +1733,7 @@ export default function ReactodiaCanvas() {
     try {
       const cfg = useAppConfigStore.getState().config;
       const rulesets = Array.isArray(cfg?.reasoningRulesets) ? cfg.reasoningRulesets : [];
-      const backend = cfg?.reasonerBackend ?? 'konclude';
-      const result = await rdfManager.runReasoning({ rulesets, reasonerBackend: backend });
+      const result = await rdfManager.runReasoning(assessmentReasoningOptions(cfg?.reasonerBackend ?? 'konclude', rulesets));
       setCurrentReasoning(result);
       setReasoningHistory(h => [...h, result]);
       setIsInconsistentDetected(result.isConsistent === false);

@@ -73,6 +73,7 @@ services:
       - LOG_MAX_SIZE_MB=${LOG_MAX_SIZE_MB:-100}
     volumes:
       - knowledge-data:/app/data
+      - knowledge-uploads:/app/uploads
       - ./logs/knowledge-service:/app/logs
     logging:
       driver: json-file
@@ -296,6 +297,7 @@ networks:
 volumes:
   qdrant-data:
   knowledge-data:
+  knowledge-uploads:
   qa-data:
   indicator-data:
   evaluation-data:

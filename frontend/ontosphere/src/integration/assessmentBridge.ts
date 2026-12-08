@@ -5,8 +5,8 @@ import { rdfManager } from '@/utils/rdfManager';
 import { getWorkspaceRefs, applyViewMode } from '@/mcp/workspaceContext';
 import { isStartupComplete } from '@/utils/startupReady';
 import { useOntologyStore } from '@/stores/ontologyStore';
+import { embedded, koncludeAvailable } from './reasonerEnvironment';
 
-export const embedded = new URLSearchParams(location.search).has('assessment');
 const channel = 'assessment-ontosphere-v1';
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const send = (type: string, data?: unknown, id?: string) => {
@@ -148,7 +148,7 @@ export function installAssessmentBridge(hooks: Hooks) {
     if (disposed) return;
     editor = getWorkspaceRefs().ctx.editor;
     editor.events.on('changeAuthoringState', dirty);
-    send('ready', { version: '1.8.1', isolated: crossOriginIsolated });
+    send('ready', { version: '1.8.1', isolated: crossOriginIsolated, koncludeAvailable });
   })();
   return () => {
     disposed = true;

@@ -104,6 +104,31 @@ curl -fsS http://127.0.0.1:10253/evaluation/skills
 > 新镜像。更新后请运行 `bash scripts/start.sh`，脚本会强制重建容器并
 > 校验 30 个内置 Skill。
 
+### 换机部署验收
+
+- 构建机先准备知识库的本地 BGE 模型文件，再生成并导出镜像。目标机只负责 `docker load` 和启动，不需要装 Node.js、Maven 或重新下载嵌入模型；两台机器的容器平台（如 Linux x86-64）需匹配。使用 `deploy/package.sh` 得到的是**构建输入包**，不是可直接 `docker load` 的镜像包。
+- 镜像不带运行数据和密码。使用空卷会得到空知识库。需要原库时，先备份再恢复 MySQL、Qdrant、知识库数据和上传原件、本体和其他要保留的持久化数据。PDF 全文在知识库数据目录里，Qdrant 只保存向量；两者都要迁移。首次升级到带上传卷的版本前，从仍在运行的旧知识库容器备份 `/app/uploads`，再恢复到新挂载目录，随后重建容器。
+- 目标机单独配置 `.env`（从 `.env.example` 开始）、MySQL 地址和大模型端点。容器里 `localhost` 指容器自身；MySQL 或 GeoServer 如果装在 Docker 宿主机上，使用可从容器访问的地址，例如 `host.docker.internal`。离线地图需要带数据的 GeoServer，线上高德瓦片和外部大模型不会因打包而变为离线服务。
+- 在运行 Docker 的那台电脑浏览器打开 `http://localhost:10086`，即可使用完整 OWL 推理。其他电脑通过局域网 IP 明文访问时只执行规则推理。要从其他电脑运行完整 OWL 2 DL，使用受客户端信任的 HTTPS，证书的 SAN 必须包含访问的域名或 IP。
+
+Compose 部署可选的 HTTPS 配置（只在可信内网使用；配置中现有管理接口没有登录网关，不要暴露到公网）：
+
+```dotenv
+ASSESSMENT_TLS_CERT_FILE=./local-certs/assessment-fullchain.pem
+ASSESSMENT_TLS_KEY_FILE=./local-certs/assessment-key.pem
+ASSESSMENT_HTTPS_PORT=10443
+```
+
+把这些值放到**目标机**的 `.env`，证书及私钥单独部署，不要放进镜像或构建输入包。使用 `docker compose -f docker-compose.yml -f docker-compose.https.yml up -d` 启动，然后访问 `https://证书中的域名:10443`。已有受信任的 HTTPS 反向代理也可以继续使用，须保留页面和 Worker 的跨源隔离响应头。
+
+镜像启动后，在能访问目标地址的电脑运行：
+
+```sh
+python deploy/verify-portable.py https://assessment.example.net:10443 --require-dl
+```
+
+如需确认离线地图及已迁移的 100 份 PDF 全文原件，再加 `--require-map --min-fulltext 100`。脚本验证真实 API 响应、N3 规则和 WASM、BGE 编码、Qdrant 索引数量及服务连通性，不向业务库写入数据。最后用目标电脑浏览器打开动态本体，执行一次「OWL 推理」及「约束验证」，并用已配置的模型做一次实际问答；HTTP 健康检查不能替代这两项。
+
 ## 方式二：本地开发模式
 
 ### 前端开发

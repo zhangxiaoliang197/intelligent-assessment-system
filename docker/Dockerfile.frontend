@@ -1,6 +1,13 @@
 FROM nginx:1.24-alpine
 RUN apk add --no-cache apache2-utils
 COPY frontend/dist /usr/share/nginx/html
+RUN test -s /usr/share/nginx/html/ontosphere/index.html \
+    && test -s /usr/share/nginx/html/ontosphere/rdf-reasoner-konclude/worker.js \
+    && test -s /usr/share/nginx/html/ontosphere/rdf-reasoner-konclude/konclude.mjs \
+    && test -s /usr/share/nginx/html/ontosphere/rdf-reasoner-konclude/konclude.wasm \
+    && test -s /usr/share/nginx/html/ontosphere/reasoning-rules/best-practice.n3 \
+    && test -s /usr/share/nginx/html/ontosphere/reasoning-rules/owl-rl.n3
 COPY docker/nginx.conf /etc/nginx/templates/default.conf.template
-EXPOSE 80
+RUN mkdir -p /etc/nginx/tls-enabled
+EXPOSE 80 443
 CMD ["nginx", "-g", "daemon off;"]
