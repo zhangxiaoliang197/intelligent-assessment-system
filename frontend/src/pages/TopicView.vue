@@ -12,7 +12,7 @@
         </div>
       </div>
       <div v-loading="loading" class="view-body">
-        <TopicBoard :blocks="topic?.blocks || []" readonly />
+        <TopicBoard :blocks="topic?.blocks || []" :theme="topic?.theme || 'light'" readonly />
       </div>
     </div>
   </Layout>
