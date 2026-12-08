@@ -1,164 +1,695 @@
 <template>
-  <div class="topic-board">
+  <div class="topic-board" :class="`theme-${theme}`" ref="boardRef">
     <div v-if="!blocks.length" class="topic-empty">
-      <el-icon :size="40" color="#cbd5e1"><DataAnalysis /></el-icon>
-      <p>右侧将实时展示你定制的可视化板块</p>
-      <span>在左侧输入，例如「展示红方各基地战备完好率柱状图」</span>
+      <el-icon :size="44" :color="theme === 'command' ? '#38bdf8' : '#cbd5e1'"><DataAnalysis /></el-icon>
+      <p>右侧实时呈现您定制的多板块 BI 可视化分析画布</p>
+      <span>{{ readonly ? '此专题暂无可展示的板块' : '添加板块后，可拖动标题栏调整位置，或拖动边角调整大小' }}</span>
     </div>
-    <div v-else class="topic-grid">
-      <div v-for="block in blocks" :key="block.id" class="topic-block" :class="`block-${block.type}`">
-        <div class="topic-block-head">
-          <span class="topic-block-title">{{ block.title }}</span>
-          <el-button v-if="!readonly" link size="small" type="danger" :icon="Delete" @click="$emit('remove', block.id)" />
+
+    <GridLayout
+      v-else
+      v-model:layout="localLayout"
+      :col-num="12"
+      :row-height="38"
+      :margin="[12, 12]"
+      :is-draggable="!readonly"
+      :is-resizable="!readonly"
+      :vertical-compact="true"
+      :use-css-transforms="true"
+      @layout-updated="onLayoutUpdated"
+    >
+      <GridItem
+        v-for="(item, index) in localLayout"
+        :key="item.i"
+        :x="item.x"
+        :y="item.y"
+        :w="item.w"
+        :h="item.h"
+        :i="item.i"
+        :min-w="3"
+        :min-h="3"
+        drag-allow-from=".topic-drag-handle"
+        drag-ignore-from=".topic-head-actions, .el-select, button, input"
+        @resized="onItemResized(item.i)"
+      >
+        <div v-if="blockById(item.i)" class="topic-block" :class="`block-${blockById(item.i).type}`">
+          <div class="topic-block-head topic-drag-handle" :title="readonly ? '' : '按住标题栏可拖拽调整位置'">
+            <div class="topic-head-left">
+              <span v-if="!readonly" class="drag-dots" aria-hidden="true">⋮⋮</span>
+              <span class="block-index-badge">{{ index + 1 }}</span>
+              <span class="topic-block-title">{{ blockById(item.i).title }}</span>
+              <el-tag
+                v-if="blockById(item.i).source"
+                size="small"
+                :type="blockById(item.i).sql ? 'success' : 'info'"
+                effect="plain"
+                class="block-source-tag"
+              >
+                {{ blockById(item.i).source }}
+              </el-tag>
+            </div>
+            <div v-if="!readonly" class="topic-head-actions">
+              <el-select
+                v-if="canUpdateBlock && canSwitchChart(blockById(item.i))"
+                :model-value="blockById(item.i).type"
+                size="small"
+                style="width: 82px"
+                @change="(val: string) => $emit('update', { id: item.i, patch: { type: val } })"
+              >
+                <el-option v-if="hasMapData(blockById(item.i))" label="地图" value="map" />
+                <el-option v-if="hasRadarData(blockById(item.i))" label="雷达图" value="radar" />
+                <el-option label="柱状图" value="bar" />
+                <el-option label="折线图" value="line" />
+                <el-option label="饼图" value="pie" />
+                <el-option label="表格" value="table" />
+              </el-select>
+              <el-button
+                v-if="canInspectBlock"
+                link
+                size="small"
+                type="primary"
+                title="配置面板 / 查看与编辑 SQL"
+                @click="$emit('inspect', blockById(item.i))"
+              >
+                配置/SQL
+              </el-button>
+              <el-button
+                link
+                size="small"
+                type="danger"
+                :icon="Delete"
+                title="删除板块"
+                @click="$emit('remove', item.i)"
+              />
+            </div>
+          </div>
+
+          <div v-if="blockById(item.i).summary && blockById(item.i).type !== 'summary'" class="block-subtitle">
+            {{ blockById(item.i).summary }}
+          </div>
+
+          <div class="topic-block-body">
+            <!-- 多 KPI 指标卡组 -->
+            <div v-if="blockById(item.i).type === 'kpi_group'" class="block-kpi-grid">
+              <div v-for="(k, ki) in blockById(item.i).kpis || []" :key="ki" class="kpi-tile" :class="k.status || 'info'">
+                <div class="kpi-label">{{ k.label }}</div>
+                <div class="kpi-value">{{ k.value }}<small v-if="k.unit"> {{ k.unit }}</small></div>
+                <div v-if="k.delta" class="kpi-delta">{{ k.delta }}</div>
+              </div>
+            </div>
+
+            <!-- 单指标卡 -->
+            <div v-else-if="blockById(item.i).type === 'metric'" class="block-metric">
+              <div class="metric-value">{{ blockById(item.i).value }}<small v-if="blockById(item.i).unit"> {{ blockById(item.i).unit }}</small></div>
+              <div v-if="blockById(item.i).extra" class="metric-extra">{{ blockById(item.i).extra }}</div>
+            </div>
+
+            <!-- 表格 -->
+            <div v-else-if="blockById(item.i).type === 'table'" class="block-table-wrap">
+              <el-table :data="blockById(item.i).rows || []" size="small" border stripe height="100%">
+                <el-table-column
+                  v-for="col in resolveColumns(blockById(item.i))"
+                  :key="col"
+                  :prop="col"
+                  :label="col"
+                  min-width="100"
+                  show-overflow-tooltip
+                />
+              </el-table>
+            </div>
+
+            <!-- ECharts 图表（柱 / 折线 / 饼 / 雷达 / 仪表盘） -->
+            <div
+              v-else-if="['bar', 'line', 'pie', 'radar', 'gauge'].includes(blockById(item.i).type)"
+              class="block-chart"
+              :ref="el => setChartRef(item.i, el)"
+            ></div>
+
+            <!-- 地理态势地图 -->
+            <div v-else-if="blockById(item.i).type === 'map'" class="block-map">
+              <GeoMap
+                v-if="hasMapData(blockById(item.i))"
+                :points="blockById(item.i).geoPoints || []"
+                :routes="blockById(item.i).routes || []"
+                :areas="blockById(item.i).areas || []"
+                :circles="normalizeCircles(blockById(item.i).circles)"
+              />
+              <div v-else class="map-hint">{{ blockById(item.i).hint || '暂无地理数据' }}</div>
+            </div>
+
+            <!-- 研判摘要 -->
+            <div v-else-if="blockById(item.i).type === 'summary'" class="block-summary-card">
+              {{ blockById(item.i).text }}
+            </div>
+            <div v-else class="block-text">{{ blockById(item.i).text }}</div>
+          </div>
         </div>
-
-        <!-- 指标卡 -->
-        <div v-if="block.type === 'metric'" class="block-metric">
-          <div class="metric-value">{{ block.value }}<small v-if="block.unit"> {{ block.unit }}</small></div>
-          <div v-if="block.extra" class="metric-extra">{{ block.extra }}</div>
-        </div>
-
-        <!-- 表格 -->
-        <el-table v-else-if="block.type === 'table'" :data="block.rows || []" size="small" border max-height="260">
-          <el-table-column
-            v-for="col in block.columns"
-            :key="col"
-            :prop="col"
-            :label="col"
-            min-width="110"
-            show-overflow-tooltip
-          />
-        </el-table>
-
-        <!-- 图表（柱/折线/饼） -->
-        <div v-else-if="['bar', 'line', 'pie'].includes(block.type)" class="block-chart" :ref="el => setChartRef(block.id, el)"></div>
-
-        <!-- 地图态势 -->
-        <div v-else-if="block.type === 'map'" class="block-map">
-          <GeoMap
-            v-if="hasMapData(block)"
-            :points="block.geoPoints || []"
-            :routes="block.routes || []"
-            :areas="block.areas || []"
-            :circles="block.circles || []"
-          />
-          <div v-else class="map-hint">{{ block.hint || '暂无地理数据' }}</div>
-        </div>
-
-        <!-- 文本 -->
-        <div v-else class="block-text">{{ block.text }}</div>
-      </div>
-    </div>
+      </GridItem>
+    </GridLayout>
   </div>
 </template>
 
 <script setup lang="ts">
-import { nextTick, onMounted, watch } from 'vue'
+import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { GridLayout, GridItem } from 'grid-layout-plus'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
-import { BarChart, PieChart, LineChart } from 'echarts/charts'
-import { GridComponent, TooltipComponent, LegendComponent, TitleComponent } from 'echarts/components'
+import { BarChart, PieChart, LineChart, RadarChart, GaugeChart } from 'echarts/charts'
+import {
+  GridComponent,
+  TooltipComponent,
+  LegendComponent,
+  TitleComponent,
+  RadarComponent
+} from 'echarts/components'
 import * as echarts from 'echarts/core'
 import { DataAnalysis, Delete } from '@element-plus/icons-vue'
 import GeoMap from '@/components/GeoMap.vue'
 
-use([CanvasRenderer, BarChart, PieChart, LineChart, GridComponent, TooltipComponent, LegendComponent, TitleComponent])
+use([
+  CanvasRenderer,
+  BarChart,
+  PieChart,
+  LineChart,
+  RadarChart,
+  GaugeChart,
+  GridComponent,
+  TooltipComponent,
+  LegendComponent,
+  TitleComponent,
+  RadarComponent
+])
 
-const props = withDefaults(defineProps<{ blocks: any[]; readonly?: boolean }>(), { readonly: false })
-defineEmits<{ (e: 'remove', id: string): void }>()
+const props = withDefaults(defineProps<{
+  blocks: any[]
+  readonly?: boolean
+  theme?: 'light' | 'command' | 'slate'
+}>(), {
+  readonly: false,
+  theme: 'light'
+})
 
+const emit = defineEmits<{
+  (e: 'remove', id: string): void
+  (e: 'update', payload: { id: string; patch: Record<string, any> }): void
+  (e: 'inspect', block: any): void
+  (e: 'layout-change', layout: Array<{ i: string; x: number; y: number; w: number; h: number }>): void
+}>()
+const boardListeners = getCurrentInstance()?.vnode.props
+const canUpdateBlock = !!boardListeners?.onUpdate
+const canInspectBlock = !!boardListeners?.onInspect
+
+const boardRef = ref<HTMLElement | null>(null)
 const chartInstances = new Map<string, echarts.ECharts>()
+const chartEls = new Map<string, HTMLElement>()
+let resizeObserver: ResizeObserver | null = null
 
-function hasMapData(block: any): boolean {
-  return !!(block.geoPoints?.length || block.routes?.length || block.areas?.length || block.circles?.length)
+const isDark = computed(() => props.theme === 'command')
+const PALETTE = computed(() =>
+  isDark.value
+    ? ['#38bdf8', '#34d399', '#fbbf24', '#f87171', '#a78bfa', '#22d3ee']
+    : ['#2563eb', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4']
+)
+
+const blockMap = computed(() => {
+  const m = new Map<string, any>()
+  for (const b of props.blocks || []) m.set(b.id, b)
+  return m
+})
+
+function blockById(id: string | number) {
+  return blockMap.value.get(String(id))
 }
 
-function setChartRef(id: string, el: any) {
+interface LayoutItem {
+  i: string
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+const localLayout = ref<LayoutItem[]>([])
+
+function computeLayoutFromBlocks(blocks: any[]): LayoutItem[] {
+  let curX = 0
+  let curY = 0
+  let rowMaxH = 0
+  return (blocks || []).map(b => {
+    if (b.layout && typeof b.layout.x === 'number' && typeof b.layout.y === 'number') {
+      return {
+        i: String(b.id),
+        x: Math.max(0, Math.min(12 - Number(b.layout.w || 6), Number(b.layout.x))),
+        y: Math.max(0, Number(b.layout.y)),
+        w: Math.max(3, Math.min(12, Number(b.layout.w || 6))),
+        h: Math.max(3, Math.min(16, Number(b.layout.h || 8)))
+      }
+    }
+    const w = (b.span || 1) >= 2 || ['kpi_group', 'map', 'summary'].includes(b.type) ? 12 : 6
+    const h = b.type === 'kpi_group' || b.type === 'summary' ? 4 : (b.type === 'map' ? 10 : 8)
+    if (curX + w > 12) {
+      curX = 0
+      curY += rowMaxH
+      rowMaxH = 0
+    }
+    const item = { i: String(b.id), x: curX, y: curY, w, h }
+    curX += w
+    rowMaxH = Math.max(rowMaxH, h)
+    if (curX >= 12) {
+      curX = 0
+      curY += rowMaxH
+      rowMaxH = 0
+    }
+    return item
+  })
+}
+
+function layoutSignature(items: LayoutItem[]): string {
+  return items.map(it => `${it.i}:${it.x},${it.y},${it.w},${it.h}`).join('|')
+}
+
+let lastEmittedSig = ''
+
+watch(
+  () => computeLayoutFromBlocks(props.blocks),
+  (next) => {
+    const nextSig = layoutSignature(next)
+    if (nextSig !== layoutSignature(localLayout.value)) {
+      lastEmittedSig = nextSig
+      localLayout.value = next
+    }
+  },
+  { immediate: true }
+)
+
+function onLayoutUpdated(newLayout: any[]) {
+  if (props.readonly) return
+  const normalized: LayoutItem[] = newLayout.map(l => ({
+    i: String(l.i),
+    x: Number(l.x),
+    y: Number(l.y),
+    w: Number(l.w),
+    h: Number(l.h)
+  }))
+  const sig = layoutSignature(normalized)
+  if (sig === lastEmittedSig) return
+  lastEmittedSig = sig
+  emit('layout-change', normalized)
+  nextTick(() => {
+    chartInstances.forEach(inst => inst.resize())
+  })
+}
+
+function onItemResized(id: string | number) {
+  nextTick(() => {
+    chartInstances.get(String(id))?.resize()
+  })
+}
+
+function hasMapData(block: any): boolean {
+  return !!(block?.geoPoints?.length || block?.routes?.length || block?.areas?.length || block?.circles?.length)
+}
+
+function normalizeCircles(circles: any): any[] {
+  if (!Array.isArray(circles)) return []
+  return circles
+    .map(c => {
+      if (!c) return null
+      const center = c.center && typeof c.center.lng === 'number'
+        ? c.center
+        : (typeof c.lng === 'number' && typeof c.lat === 'number' ? { lng: c.lng, lat: c.lat } : null)
+      if (!center) return null
+      return {
+        ...c,
+        center,
+        radiusKm: Number(c.radiusKm ?? c.radius_km ?? (c.radius ? c.radius / 1000 : 100))
+      }
+    })
+    .filter(Boolean)
+}
+
+function hasRadarData(block: any): boolean {
+  return !!(block?.indicators?.length && block?.series?.length)
+}
+
+function canSwitchChart(block: any): boolean {
+  return Array.isArray(block?.rows) && block.rows.length > 0 && !['kpi_group', 'summary', 'metric'].includes(block.type)
+}
+
+function resolveColumns(block: any): string[] {
+  if (Array.isArray(block?.columns) && block.columns.length) return block.columns
+  if (Array.isArray(block?.rows) && block.rows.length) return Object.keys(block.rows[0])
+  return []
+}
+
+function setChartRef(id: string | number, el: any) {
+  const key = String(id)
   if (!el) {
-    chartInstances.get(id)?.dispose()
-    chartInstances.delete(id)
+    chartInstances.get(key)?.dispose()
+    chartInstances.delete(key)
+    chartEls.delete(key)
     return
   }
-  const block = props.blocks.find(b => b.id === id)
+  chartEls.set(key, el)
+  const block = blockById(key)
   if (!block) return
   const option = buildChartOption(block)
   if (!option) return
-  let instance = chartInstances.get(id)
-  if (!instance) {
+  let instance = chartInstances.get(key)
+  if (!instance || instance.getDom() !== el) {
+    instance?.dispose()
     instance = echarts.init(el)
-    chartInstances.set(id, instance)
+    chartInstances.set(key, instance)
   }
   instance.setOption(option, true)
+  instance.resize()
 }
 
 function buildChartOption(block: any): any {
   const rows = block.rows || []
   const config = block.config || {}
-  const xField = config.xField || '基地'
-  const yField = config.yField || '数值'
-  const unit = config.unit || ''
+  const unit = config.unit || block.unit || ''
+  const textColor = isDark.value ? '#cbd5e1' : '#374151'
+  const splitColor = isDark.value ? 'rgba(148, 163, 184, 0.16)' : '#e5e7eb'
+
+  if (block.type === 'gauge') {
+    const val = Number(block.value ?? rows[0]?.[config.yField] ?? 0)
+    return {
+      series: [{
+        type: 'gauge',
+        min: 0,
+        max: 100,
+        progress: { show: true, width: 12 },
+        axisLine: { lineStyle: { width: 12 } },
+        detail: { valueAnimation: true, formatter: `{value}${unit}`, fontSize: 20, color: isDark.value ? '#38bdf8' : '#1d4ed8' },
+        data: [{ value: val, name: block.title.slice(0, 12) }]
+      }]
+    }
+  }
+
+  if (block.type === 'radar' && hasRadarData(block)) {
+    return {
+      color: isDark.value ? ['#f87171', '#38bdf8', '#34d399'] : ['#dc2626', '#2563eb', '#10b981'],
+      tooltip: { trigger: 'item' },
+      legend: { bottom: 0, textStyle: { color: textColor } },
+      radar: {
+        indicator: block.indicators,
+        radius: '60%',
+        center: ['50%', '45%'],
+        axisName: { color: textColor, fontSize: 11.5 },
+        splitLine: { lineStyle: { color: splitColor } },
+        splitArea: { areaStyle: { color: isDark.value ? ['rgba(15,23,42,0.4)', 'rgba(30,41,59,0.4)'] : ['rgba(248,250,252,0.5)', '#fff'] } }
+      },
+      series: [{
+        type: 'radar',
+        data: block.series.map((s: any, idx: number) => ({
+          name: s.name,
+          value: s.values || s.value || [],
+          areaStyle: { opacity: idx === 0 ? 0.24 : 0.15 }
+        }))
+      }]
+    }
+  }
+
   if (!rows.length) return null
+  const cols = resolveColumns(block)
+  const xField = config.xField && cols.includes(config.xField) ? config.xField : cols[0]
+  const yFields: string[] = Array.isArray(config.yFields) && config.yFields.length
+    ? config.yFields.filter((f: string) => cols.includes(f))
+    : [config.yField && cols.includes(config.yField) ? config.yField : (cols[1] || cols[0])]
 
   if (block.type === 'pie') {
+    const yField = yFields[0]
     return {
+      color: PALETTE.value,
       tooltip: { trigger: 'item', formatter: `{b}: {c}${unit} ({d}%)` },
-      legend: { bottom: 0 },
+      legend: { bottom: 0, type: 'scroll', textStyle: { color: textColor } },
       series: [{
         type: 'pie',
         radius: ['40%', '68%'],
+        center: ['50%', '43%'],
+        label: { color: textColor },
+        itemStyle: { borderRadius: 6, borderColor: isDark.value ? '#0f172a' : '#fff', borderWidth: 2 },
         data: rows.map((r: any) => ({ name: String(r[xField] ?? ''), value: Number(r[yField] ?? 0) }))
       }]
     }
   }
 
   const chartType = block.type === 'line' ? 'line' : 'bar'
+  const xData = rows.map((r: any) => String(r[xField] ?? ''))
   return {
-    tooltip: { trigger: 'axis', valueFormatter: (v: any) => `${v}${unit}` },
-    grid: { left: 44, right: 20, top: 30, bottom: 40 },
-    xAxis: { type: 'category', data: rows.map((r: any) => String(r[xField] ?? '')), axisLabel: { rotate: rows.length > 5 ? 25 : 0 } },
-    yAxis: { type: 'value' },
-    series: [{
+    color: PALETTE.value,
+    tooltip: { trigger: 'axis' },
+    legend: yFields.length > 1 ? { bottom: 0, type: 'scroll', textStyle: { color: textColor } } : undefined,
+    grid: { left: 42, right: 16, top: 20, bottom: yFields.length > 1 ? 42 : 30, containLabel: true },
+    xAxis: {
+      type: 'category',
+      data: xData,
+      axisLabel: { rotate: xData.length > 5 ? 22 : 0, fontSize: 11, color: textColor },
+      axisLine: { lineStyle: { color: splitColor } }
+    },
+    yAxis: {
+      type: 'value',
+      axisLabel: { color: textColor, fontSize: 11 },
+      splitLine: { lineStyle: { color: splitColor } }
+    },
+    series: yFields.map(yf => ({
+      name: yf,
       type: chartType,
-      data: rows.map((r: any) => Number(r[yField] ?? 0)),
-      barMaxWidth: 40,
-      smooth: chartType === 'line'
-    }]
+      data: rows.map((r: any) => Number(r[yf] ?? 0)),
+      barMaxWidth: 32,
+      smooth: chartType === 'line',
+      areaStyle: chartType === 'line' ? { opacity: 0.16 } : undefined,
+      itemStyle: chartType === 'bar' ? { borderRadius: [4, 4, 0, 0] } : undefined
+    }))
   }
 }
 
 const renderAll = () => {
   nextTick(() => {
+    const activeIds = new Set(props.blocks.map(b => String(b.id)))
+    for (const [id, inst] of chartInstances.entries()) {
+      if (!activeIds.has(id)) {
+        inst.dispose()
+        chartInstances.delete(id)
+      }
+    }
     props.blocks.forEach(block => {
-      if (!['bar', 'line', 'pie'].includes(block.type)) return
-      const instance = chartInstances.get(block.id)
-      if (instance) instance.setOption(buildChartOption(block) || {}, true)
+      if (!['bar', 'line', 'pie', 'radar', 'gauge'].includes(block.type)) return
+      const el = chartEls.get(String(block.id))
+      if (el) setChartRef(block.id, el)
     })
   })
 }
 
-onMounted(renderAll)
-watch(() => props.blocks.map(b => b.id), renderAll)
-watch(() => props.blocks, renderAll, { deep: true })
+onMounted(() => {
+  renderAll()
+  if (typeof ResizeObserver !== 'undefined' && boardRef.value) {
+    resizeObserver = new ResizeObserver(() => {
+      chartInstances.forEach(inst => inst.resize())
+    })
+    resizeObserver.observe(boardRef.value)
+  }
+})
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+  chartInstances.forEach(inst => inst.dispose())
+  chartInstances.clear()
+})
+
+watch([() => props.blocks, () => props.theme], renderAll, { deep: true })
 </script>
 
 <style scoped>
-.topic-board { min-width: 0; max-width: 100%; height: 100%; overflow-y: auto; }
-.topic-empty { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: #94a3b8; text-align: center; }
-.topic-empty p { margin: 0; font-size: 14px; color: #64748b; }
-.topic-empty span { font-size: 12px; color: #94a3b8; }
-.topic-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; padding: 4px; }
-.topic-block { min-width: 0; border: 1px solid #e5e7eb; border-radius: 12px; background: #fff; padding: 12px 14px; box-shadow: 0 1px 3px rgba(17,24,39,.04); }
-.topic-block-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
-.topic-block-title { font-size: 13px; font-weight: 600; color: #111827; }
-.block-metric { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; }
+.topic-board {
+  min-width: 0;
+  max-width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  border-radius: 12px;
+  padding: 6px;
+  transition: background 0.25s;
+}
+.topic-board.theme-light {
+  background: #f8fafc;
+}
+.topic-board.theme-slate {
+  background: linear-gradient(180deg, #eef2f6, #e2e8f0);
+}
+.topic-board.theme-command {
+  background: radial-gradient(circle at top left, #0f2544, #071326 68%);
+  color: #e2e8f0;
+}
+.topic-empty {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: #94a3b8;
+  text-align: center;
+  padding: 30px;
+}
+.topic-empty p { margin: 0; font-size: 15px; font-weight: 600; color: #475569; }
+.theme-command .topic-empty p { color: #e2e8f0; }
+.topic-empty span { font-size: 12.5px; color: #94a3b8; max-width: 480px; line-height: 1.6; }
+
+.topic-block {
+  height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  background: #fff;
+  padding: 10px 12px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+  overflow: hidden;
+}
+.theme-command .topic-block {
+  background: rgba(15, 23, 42, 0.88);
+  border-color: rgba(56, 189, 248, 0.35);
+  box-shadow: 0 0 18px rgba(14, 165, 233, 0.14);
+}
+.topic-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  flex-shrink: 0;
+  cursor: move;
+  user-select: none;
+}
+.topic-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+.drag-dots {
+  color: #94a3b8;
+  font-size: 13px;
+  letter-spacing: -2px;
+  flex-shrink: 0;
+}
+.block-index-badge {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: #eff6ff;
+  color: #2563eb;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.theme-command .block-index-badge {
+  background: rgba(56, 189, 248, 0.2);
+  color: #38bdf8;
+}
+.topic-block-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #111827;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.theme-command .topic-block-title { color: #f1f5f9; }
+.block-source-tag { font-size: 10.5px; flex-shrink: 0; }
+.topic-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.block-subtitle {
+  font-size: 11.5px;
+  color: #64748b;
+  margin-bottom: 6px;
+  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.theme-command .block-subtitle { color: #94a3b8; }
+.topic-block-body {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.block-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+  height: 100%;
+  align-items: stretch;
+}
+.kpi-tile {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-left: 3.5px solid #3b82f6;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.kpi-tile.good { border-left-color: #10b981; background: #f0fdf4; }
+.kpi-tile.warn { border-left-color: #f59e0b; background: #fffbeb; }
+.theme-command .kpi-tile {
+  background: rgba(30, 41, 59, 0.72);
+  border-color: rgba(56, 189, 248, 0.25);
+}
+.kpi-label { font-size: 11.5px; color: #64748b; }
+.theme-command .kpi-label { color: #94a3b8; }
+.kpi-value { margin-top: 4px; font-size: 22px; font-weight: 700; color: #0f172a; line-height: 1.1; }
+.theme-command .kpi-value { color: #38bdf8; }
+.kpi-value small { font-size: 12px; font-weight: 500; color: #64748b; }
+.kpi-delta { margin-top: 4px; font-size: 11px; color: #475569; }
+.theme-command .kpi-delta { color: #cbd5e1; }
+.block-metric { display: flex; flex-direction: column; justify-content: center; gap: 4px; flex: 1; }
 .metric-value { font-size: 30px; font-weight: 700; color: #1d4ed8; line-height: 1; }
+.theme-command .metric-value { color: #38bdf8; }
 .metric-value small { font-size: 13px; font-weight: 500; color: #6b7280; }
 .metric-extra { font-size: 12px; color: #6b7280; }
-.block-chart { width: 100%; height: 240px; }
-.block-map { width: 100%; height: 260px; border-radius: 8px; overflow: hidden; }
+.block-table-wrap { flex: 1; min-height: 0; width: 100%; }
+.block-chart { flex: 1; min-height: 140px; width: 100%; }
+.block-map { flex: 1; min-height: 180px; width: 100%; border-radius: 8px; overflow: hidden; border: 1px solid #e2e8f0; }
 .map-hint { height: 100%; display: flex; align-items: center; justify-content: center; color: #94a3b8; font-size: 12px; }
+.block-summary-card {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #f5f3ff, #eff6ff);
+  border: 1px solid #ddd6fe;
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: #1e293b;
+  white-space: pre-wrap;
+}
+.theme-command .block-summary-card {
+  background: rgba(30, 41, 59, 0.72);
+  border-color: rgba(56, 189, 248, 0.3);
+  color: #e2e8f0;
+}
 .block-text { font-size: 13px; line-height: 1.7; color: #374151; white-space: pre-wrap; }
-@media (max-width: 900px) {
-  .topic-grid { grid-template-columns: 1fr; }
+:deep(.vgl-item__resizer) {
+  opacity: 0.55;
+}
+:deep(.vgl-item--placeholder) {
+  background: rgba(59, 130, 246, 0.16) !important;
+  border: 1px dashed #3b82f6;
+  border-radius: 12px;
 }
 </style>
