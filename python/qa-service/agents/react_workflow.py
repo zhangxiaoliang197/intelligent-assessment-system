@@ -117,6 +117,16 @@ class ReactWorkflowState(TypedDict, total=False):
     error: str
 
 
+# 用户显式要求可视化时，不必等模型判断 need_chart
+_CHART_WORDS = ("柱状图", "柱形图", "柱型图", "条形图", "饼图", "饼状图", "环形图",
+                "折线图", "趋势图", "曲线图", "图表", "可视化", "画个图", "画图")
+
+
+def _question_wants_chart(question: str) -> bool:
+    text = str(question or "")
+    return any(word in text for word in _CHART_WORDS)
+
+
 def _empty_state() -> dict:
     """返回所有非输入字段的默认值"""
     return {
@@ -1343,6 +1353,9 @@ async def synthesizer_node(state: ReactWorkflowState, config: RunnableConfig) ->
     # ── 图表规划（need_chart + 有结果时）──
     chart_config = {"vizType": "table"}
     need_chart = state.get("need_chart", False)
+    # 用户显式要求图表时，基于数据查询结果出图；不走独立图表 Skill（它自行选表易选错）
+    if not need_chart and _question_wants_chart(question):
+        need_chart = True
     if need_chart and route == "data_query" and raw_results:
         chart_step = last_step_num + 1
         _add_step(steps, chart_step, "图表规划", "in_progress",
