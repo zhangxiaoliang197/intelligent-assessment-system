@@ -500,6 +500,11 @@ async def orchestrator_execute_node(state: WorkflowState, config: RunnableConfig
     query_type = es.entities.get("query_type", "")
     need_conclusion = es.entities.get("need_conclusion", True)
     need_chart = es.entities.get("need_chart", False)
+    # 用户显式要求图表（柱状图/饼图/折线…）时直接置为需要图表，避免模型漏判
+    from .chart_intent import wants_chart
+    if not need_chart and wants_chart(state.get("question", "")):
+        need_chart = True
+        es.entities["need_chart"] = True
 
     # ── 路由修正：作战效能降级──
     # 如果 LLM 判为 combat_effectiveness 但用户问题中没有"整体评估"类关键词，
@@ -1148,7 +1153,15 @@ async def chart_agent_node(state: WorkflowState, config: RunnableConfig) -> Work
                 llm_call_fn=llm_call_fn,
             )
             viz = chart_config.get("vizType", "table")
-            if viz != "table":
+            # 用户点名图表类型时以用户为准（模型常把"分类多/无时间维度"判成表格）
+            from .chart_intent import explicit_viz_type, ensure_chart_fields
+            forced = explicit_viz_type(state.get("question", ""))
+            if forced and viz != forced and len(raw) >= 2:
+                chart_config = ensure_chart_fields(chart_config, raw, forced)
+                viz = forced
+                _add_step(steps, 6.5, "图表规划", "completed",
+                          detail=f"按用户要求生成 {viz} 图表")
+            elif viz != "table":
                 _add_step(steps, 6.5, "图表规划", "completed",
                           detail=f"已规划 {viz} 图表")
             else:

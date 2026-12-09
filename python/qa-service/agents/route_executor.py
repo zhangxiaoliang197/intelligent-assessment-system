@@ -674,6 +674,23 @@ async def _adapter_data_query(
         captured.get("final_answer") or result.get("final_answer") or ""
     )
 
+    # 图表补全：下游工作流拿到的是改写后的 SQL 式问题（"柱状图"等字样常被丢掉），
+    # 这里用路由上下文的原始提问判断，必要时按用户要求生成 chartConfig。
+    try:
+        from agents.chart_intent import ensure_chart_fields, explicit_viz_type, wants_chart
+
+        rows = result.get("rawResults") or []
+        if wants_chart(ctx.question) and len(rows) >= 2:
+            viz_type = explicit_viz_type(ctx.question) or "bar"
+            current = result.get("chartConfig") or {}
+            if current.get("vizType") != viz_type:
+                result["chartConfig"] = ensure_chart_fields(current, rows, viz_type)
+                result["need_chart"] = True
+                logger.info("按用户要求补图表: viz=%s rows=%d q=%r",
+                            viz_type, len(rows), ctx.question[:40])
+    except Exception as exc:
+        logger.warning("图表补全失败: %s", exc)
+
     # SQL 生成失败时 ReAct 仍可能产出“0 行”结论，必须在这里拦截，
     # 否则会把“查询未执行”误报成“数据库没有数据”。
     failure_reason = _data_query_failure_reason(result)

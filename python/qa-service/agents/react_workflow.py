@@ -127,6 +127,35 @@ def _question_wants_chart(question: str) -> bool:
     return any(word in text for word in _CHART_WORDS)
 
 
+def _explicit_viz_type(question: str) -> str:
+    """从问题里解析用户点名的图表类型；没说返回空串。"""
+    text = str(question or "")
+    if any(w in text for w in ("饼图", "饼状图", "环形图", "占比")):
+        return "pie"
+    if any(w in text for w in ("折线", "趋势", "走势", "曲线")):
+        return "line"
+    if any(w in text for w in ("柱状", "柱形", "柱型", "条形", "柱")):
+        return "bar"
+    return ""
+
+
+def _ensure_chart_fields(config: dict, rows: list, viz_type: str) -> dict:
+    """强制图表类型时补齐 xAxis/yAxis，避免前端拿不到字段名。"""
+    result = dict(config or {})
+    if rows and isinstance(rows[0], dict):
+        keys = list(rows[0].keys())
+        numeric = [k for k in keys if all(
+            isinstance(r.get(k), (int, float)) or str(r.get(k, "")).replace(".", "", 1).isdigit()
+            for r in rows[:5]
+        )]
+        result.setdefault("xAxis", keys[0])
+        if not result.get("yAxis"):
+            result["yAxis"] = numeric[:2] or keys[1:2]
+    result["vizType"] = viz_type
+    result.setdefault("chartTitle", "结果可视化")
+    return result
+
+
 def _empty_state() -> dict:
     """返回所有非输入字段的默认值"""
     return {
@@ -1372,7 +1401,14 @@ async def synthesizer_node(state: ReactWorkflowState, config: RunnableConfig) ->
                     llm_call_fn=llm_call_fn,
                 )
                 viz = chart_config.get("vizType", "table")
-                if viz != "table":
+                # 用户点名了图表类型时以用户为准：规划模型常把"分类多/无时间维度"判成表格
+                forced = _explicit_viz_type(question)
+                if forced and viz != forced and len(raw_results) >= 2:
+                    chart_config = _ensure_chart_fields(chart_config, raw_results, forced)
+                    viz = forced
+                    _add_step(steps, chart_step, "图表规划", "completed",
+                              detail=f"按用户要求生成 {viz} 图表")
+                elif viz != "table":
                     _add_step(steps, chart_step, "图表规划", "completed",
                               detail=f"已规划 {viz} 图表")
                 else:
