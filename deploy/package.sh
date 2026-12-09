@@ -60,6 +60,7 @@ PACKAGE_FILES=(
     "docker-compose.yml"
     "docker-compose.https.yml"
     "init-mysql.sql"
+    "sql/red-blue-case"
     "tests/fixtures/semantic_cases.json"
     "docs/ontology-workbench.md"
     "QUICKSTART.md"

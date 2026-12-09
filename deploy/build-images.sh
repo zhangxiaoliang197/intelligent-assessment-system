@@ -80,6 +80,12 @@ docker save -o "$IMAGES_DIR/assessment-qdrant.tar" qdrant/qdrant:latest
 echo "[导出] qdrant/qdrant:latest -> $IMAGES_DIR/assessment-qdrant.tar"
 
 echo ""
+echo "=== 第5步: 保存 MySQL 客户端镜像（内网无 mysql 客户端时用于建演示库） ==="
+docker pull mysql:8.0
+docker save -o "$IMAGES_DIR/assessment-mysql-client.tar" mysql:8.0
+echo "[导出] mysql:8.0 -> $IMAGES_DIR/assessment-mysql-client.tar"
+
+echo ""
 echo "========================================"
 echo "所有镜像构建完成!"
 echo "========================================"

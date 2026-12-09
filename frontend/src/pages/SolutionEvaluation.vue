@@ -349,7 +349,7 @@
                         </div>
                         <div class="summary-section skill-summary">
                           <h6>综合评估结论</h6>
-                          <p>{{ msg.result.final_answer }}</p>
+                          <div class="markdown-body" v-html="renderMarkdown(msg.result.final_answer)"></div>
                         </div>
                       </div>
 
@@ -375,7 +375,7 @@
                         </div>
                         <div v-if="msg.result.need_conclusion && msg.result.final_answer" class="summary-section">
                           <h6>综合评估</h6>
-                          <p>{{ msg.result.final_answer }}</p>
+                          <div class="markdown-body" v-html="renderMarkdown(msg.result.final_answer)"></div>
                         </div>
                       </div>
 
@@ -401,7 +401,7 @@
                         </div>
                         <div v-if="msg.result.need_conclusion && msg.result.final_answer" class="summary-section">
                           <h6>综合评估</h6>
-                          <p>{{ msg.result.final_answer }}</p>
+                          <div class="markdown-body" v-html="renderMarkdown(msg.result.final_answer)"></div>
                         </div>
                       </div>
                       
@@ -495,7 +495,7 @@
                         <!-- 结论（仅 need_conclusion=true 时显示） -->
                         <div v-if="msg.result.need_conclusion && msg.result.final_answer" class="summary-section">
                           <h6>评估结论</h6>
-                          <p>{{ msg.result.final_answer }}</p>
+                          <div class="markdown-body" v-html="renderMarkdown(msg.result.final_answer)"></div>
                         </div>
                       </div>
                       
@@ -540,7 +540,7 @@
                       </el-button>
                     </div>
                     <!-- 分析建议（2-3条） -->
-                    <div v-if="msg.content" class="message-text" v-html="renderMarkdown(msg.content)"></div>
+                    <div v-if="msg.content" class="message-text markdown-body" v-html="renderMarkdown(msg.content)"></div>
 
                     <!-- 结果后的推荐追问：先出结果，再跳转动态本体展示 -->
                     <FollowupAnalysis
@@ -820,6 +820,7 @@ import McpResultView from '@/components/evaluation/McpResultView.vue'
 import GeoMap from '@/components/GeoMap.vue'
 import { processMapData, extractGeoFromResults } from '@/composables/useMapPrompt'
 import { stripMapAnnotationBlock } from '@/utils/mapAnnotationParser'
+import { renderMarkdown } from '@/utils/markdown'
 import {
   hasUsableArtifacts,
   type EvaluationArtifactPayload,
@@ -881,19 +882,6 @@ const sessionId = ref(localStorage.getItem(LS_SESSION_ID) || '')
 let _newSessionPending = false  // 防止新会话创建期间发送消息到旧会话
 
 console.log('[SolutionEvaluation] component loaded')
-
-// 简单 markdown 渲染（处理 **加粗**、换行、列表）
-function renderMarkdown(text: string): string {
-  if (!text) return ''
-  let html = text
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/\*(.+?)\*/g, '<em>$1</em>')
-    .replace(/\n/g, '<br/>')
-    .replace(/^(\d+)\.\s(.+)$/gm, '<div class="md-list-item"><span class="md-num">$1.</span> $2</div>')
-    .replace(/<br\/>(\d+)\.\s/g, '<br/><span class="md-num">$1.</span> ')
-  return html
-}
 
 /**
  * 判断结果卡中是否已经渲染了综合结论。
@@ -2848,16 +2836,6 @@ onMounted(async () => {
   font-weight: 600;
 }
 
-.md-list-item {
-  margin-bottom: 0.35rem;
-  padding-left: 0.5rem;
-}
-
-.md-num {
-  font-weight: 600;
-  color: #409eff;
-}
-
 .result-section {
   margin-top: 1rem;
   padding: 1rem;
@@ -2984,10 +2962,6 @@ onMounted(async () => {
   margin-top: 14px;
 }
 
-.skill-summary p {
-  white-space: pre-wrap;
-}
-
 .result-header {
   margin-bottom: 1rem;
   padding-bottom: 0.5rem;
@@ -3039,11 +3013,108 @@ onMounted(async () => {
   font-size: 14px;
 }
 
-.summary-section p {
-  margin: 0;
+/* 结论区 Markdown 渲染：复用全局 markdown-body，并按浅蓝卡片基调收敛配色与间距 */
+.summary-section .markdown-body {
+  color: #075985;
+  font-size: 14px;
+  line-height: 1.8;
+}
+
+/* v-html 注入的节点不带 scoped 属性，内部元素样式必须走 :deep() */
+.summary-section :deep(.markdown-body > *:first-child) {
+  margin-top: 0;
+}
+
+.summary-section :deep(.markdown-body > *:last-child) {
+  margin-bottom: 0;
+}
+
+.summary-section :deep(.markdown-body p) {
+  margin: 8px 0;
   color: #075985;
   line-height: 1.8;
   font-size: 14px;
+}
+
+.summary-section :deep(.markdown-body h2),
+.summary-section :deep(.markdown-body h3) {
+  margin: 12px 0 8px;
+  padding: 0;
+  border: none;
+  color: #0369a1;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.summary-section :deep(.markdown-body strong) {
+  color: #0c4a6e;
+}
+
+.summary-section :deep(.markdown-body ul),
+.summary-section :deep(.markdown-body ol) {
+  margin: 8px 0;
+  padding-left: 20px;
+}
+
+.summary-section :deep(.markdown-body li) {
+  margin: 4px 0;
+}
+
+.summary-section :deep(.markdown-body table) {
+  width: 100%;
+  margin: 10px 0;
+  border-collapse: collapse;
+  font-size: 13px;
+  background: #fff;
+}
+
+.summary-section :deep(.markdown-body th),
+.summary-section :deep(.markdown-body td) {
+  padding: 6px 10px;
+  border: 1px solid #bae6fd;
+  text-align: left;
+}
+
+.summary-section :deep(.markdown-body thead th) {
+  background: #e0f2fe;
+  color: #0369a1;
+  font-weight: 600;
+}
+
+.summary-section :deep(.markdown-body blockquote) {
+  margin: 10px 0;
+  padding: 6px 12px;
+  border-left: 3px solid #38bdf8;
+  background: #f0f9ff;
+  color: #075985;
+}
+
+.summary-section :deep(.markdown-body blockquote p) {
+  margin: 2px 0;
+}
+
+.summary-section :deep(.markdown-body code) {
+  padding: 1px 5px;
+  font-size: 13px;
+  background: #e0f2fe;
+  border: 1px solid #bae6fd;
+  border-radius: 3px;
+  color: #0369a1;
+}
+
+.summary-section :deep(.markdown-body pre) {
+  margin: 10px 0;
+  padding: 10px 12px;
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  border-radius: 4px;
+  overflow-x: auto;
+}
+
+.summary-section :deep(.markdown-body pre code) {
+  padding: 0;
+  background: none;
+  border: none;
 }
 
 .no-data {
