@@ -173,7 +173,8 @@ METRICS: dict[str, dict[str, Any]] = {
         "columns": [("时间", "event_time"), ("舰船", "ship_name"), ("属方", "faction"),
                     ("武器", "weapon_type"), ("攻击方", "attacker"), ("毁伤", "damage_level")],
         "keywords": ["对舰船打击事件", "舰船打击事件详情", "舰船被打击详情",
-                     "舰船被打击列表", "舰船打击明细", "舰船战损明细"],
+                     "舰船被打击列表", "舰船打击明细", "舰船战损明细",
+                     "舰船被谁打", "对舰打击详情", "被谁打得最狠"],
     },
     # ── 飞机毁伤等级分布（严重/中等/轻伤）──
     "damage_severity": {
@@ -198,7 +199,7 @@ METRICS: dict[str, dict[str, Any]] = {
         "stat": "latest_distinct", "count_field": "aircraft_id", "time_field": "record_time",
         "unit": "架",
         "keywords": ["当前在空", "在空飞机数", "现在多少架在空", "当前空中飞机",
-                     "在空数量", "空中飞机数"],
+                     "在空数量", "空中飞机数", "在天上飞", "还在飞", "空中还有几架"],
     },
 }
 
