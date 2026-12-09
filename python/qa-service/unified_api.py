@@ -230,16 +230,28 @@ async def unified_chat_stream(payload: UnifiedRequest, request: Request):
         # 先发 meta，让前端拿到会话 ID 与场景标签
         yield json.dumps({"type": "meta", "scene": scene, "references": [], "sessionId": session_id}, ensure_ascii=False) + "\n"
         captured = ""
+        downstream_sid = ""
         for line in _forward(target, body, headers):
             yield line
             try:
                 obj = json.loads(line.strip())
             except Exception:
                 continue
+            # 记录下游自建会话 ID（评估/指标服务会为同一问题另建会话）
+            sid = obj.get("session_id") or (obj.get("result") or {}).get("session_id")
+            if sid and not downstream_sid:
+                downstream_sid = str(sid)
             if obj.get("type") == "result":
                 captured = str(obj.get("final_answer") or (obj.get("result") or {}).get("final_answer") or "")[:50000]
             elif obj.get("type") == "delta" and obj.get("content"):
                 captured += str(obj.get("content"))
+        # 下游为同一问题另建的会话不保留，否则该问题会同时出现在
+        # “统一问答”和“评估分析/指标分析”的历史里
+        if downstream_sid and downstream_sid != session_id:
+            try:
+                delete_session(downstream_sid)
+            except Exception:
+                pass
         if captured:
             _save_message(session_id, "assistant", captured, scene)
         else:

@@ -970,6 +970,18 @@ def _aggregate(rows: list[dict], side: str, metric: str, dimension: str) -> list
     return result
 
 
+def _battle_damage_by_type(side: str) -> list[dict[str, Any]]:
+    """按机型统计战损架次，数据来自真实战损表快照（含阵营与机型）。"""
+    counts: dict[str, int] = {}
+    for row in _load_csv("map_battle_damage.csv"):
+        if not _match_side(row.get("faction", ""), side):
+            continue
+        type_name = row.get("type_name") or row.get("aircraft_name") or "未知"
+        counts[type_name] = counts.get(type_name, 0) + 1
+    return [{"机型": name, "数值": float(cnt)}
+            for name, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
 def fetch_result(intent: dict[str, Any]) -> dict[str, Any]:
     """取指标结果：返回 rows + 可选的地理数据。"""
     metric = intent.get("metric")
@@ -1034,6 +1046,14 @@ def fetch_result(intent: dict[str, Any]) -> dict[str, Any]:
                 "x_field": "阵营", "y_field": "数值", "unit": spec["unit"],
                 "title": f"红蓝双方{spec['name']}对比"}
 
+    # 机型维度的战损走真实战损表：airpower_case_daily.aircraft_type 是随机填充的，
+    # 会把对方机型算进本方（曾出现"红方战损 F-16V 41 架"的错数）。
+    if metric == "losses" and dimension == "type":
+        rows = _battle_damage_by_type(side)
+        return {"kind": "numeric", "rows": rows, "dimension": "type",
+                "x_field": "机型", "y_field": "数值", "unit": "架次",
+                "title": f"{_SIDE_LABELS.get(side, '')}各机型战损数"}
+
     rows = _aggregate(load_rows(), side, metric, dimension)
     dim_label = DIMENSIONS[dimension]["label"]
     result: dict[str, Any] = {
@@ -1063,8 +1083,11 @@ def fetch_result(intent: dict[str, Any]) -> dict[str, Any]:
 
 # ─────────────────────────── 选模板 + 渲染 ───────────────────────────
 
-def _validate_template(template: str, result: dict[str, Any]) -> str:
-    """按结果形态修正模板：模型或关键词给出的模板若与数据不匹配，降级到合适模板。"""
+def _validate_template(template: str, result: dict[str, Any], max_pie: int = 8) -> str:
+    """按结果形态修正模板：模型或关键词给出的模板若与数据不匹配，降级到合适模板。
+
+    max_pie 默认 8；用户显式要求饼图时放宽到 12，尊重用户选择。
+    """
     rows = result.get("rows") or []
     has_geo = bool(result.get("geo_points") or result.get("geo_routes"))
     kind = result.get("kind")
@@ -1075,7 +1098,7 @@ def _validate_template(template: str, result: dict[str, Any]) -> str:
         return "table" if kind == "status" else "bar"
     if template == "metric" and len(rows) != 1:
         return "bar"
-    if template == "pie" and len(rows) > 8:
+    if template == "pie" and len(rows) > max_pie:
         return "bar"
     if template == "line" and len(rows) < 2:
         return "bar"
@@ -1110,7 +1133,9 @@ def choose_template(result: dict[str, Any], hint: str | None, hint_source: str |
     else:
         candidate = "bar"
 
-    return _validate_template(candidate, result)
+    # 用户显式要饼图时放宽分类上限（10~12 类仍可读），否则维持 8 类
+    max_pie = 12 if (hint_source == "rule" and candidate == "pie") else 8
+    return _validate_template(candidate, result, max_pie)
 
 
 def _geo_points_table(result: dict[str, Any]) -> list[dict[str, Any]]:
