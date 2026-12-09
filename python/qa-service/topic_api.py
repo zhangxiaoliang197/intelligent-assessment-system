@@ -1365,10 +1365,17 @@ def render_block(result: dict[str, Any], template: str, intent: dict[str, Any], 
         return block
 
     block["rows"] = rows
-    block["columns"] = [result.get("x_field", "项目"), result.get("y_field", "数值")]
+    row_keys = list(rows[0].keys())
+    x_field = result.get("x_field", "项目")
+    y_field = result.get("y_field", "数值")
+    # 明细类结果（如打击事件列表）column 不止两列，直接按行字段给全量列
+    if len(row_keys) > 2 or y_field not in row_keys:
+        block["columns"] = row_keys
+    else:
+        block["columns"] = [x_field, y_field]
     block["config"] = {
-        "xField": result.get("x_field", "项目"),
-        "yField": result.get("y_field", "数值"),
+        "xField": x_field,
+        "yField": y_field,
         "unit": result.get("unit", ""),
     }
     hints: list[str] = []

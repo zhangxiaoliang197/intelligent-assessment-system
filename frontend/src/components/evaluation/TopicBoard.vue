@@ -245,8 +245,9 @@ function computeLayoutFromBlocks(blocks: any[]): LayoutItem[] {
         h: Math.max(3, Math.min(16, Number(b.layout.h || 8)))
       }
     }
-    const w = (b.span || 1) >= 2 || ['kpi_group', 'map', 'summary'].includes(b.type) ? 12 : 6
-    const h = b.type === 'kpi_group' || b.type === 'summary' ? 4 : (b.type === 'map' ? 10 : 8)
+    // 明细表格默认占满整行：5~6 列在 6 栅格宽度下会被截断
+    const w = (b.span || 1) >= 2 || ['kpi_group', 'map', 'summary', 'table'].includes(b.type) ? 12 : 6
+    const h = b.type === 'kpi_group' || b.type === 'summary' ? 4 : (b.type === 'map' ? 10 : (b.type === 'table' ? 10 : 8))
     if (curX + w > 12) {
       curX = 0
       curY += rowMaxH
