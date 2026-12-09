@@ -141,6 +141,44 @@ METRICS: dict[str, dict[str, Any]] = {
         "count_field": "radar_type", "label": "雷达类型", "unit": "部",
         "keywords": ["雷达数量", "各类雷达", "各型雷达", "雷达总数", "多少部雷达"],
     },
+    # ── 弹药消耗：按武器类型统计打击次数 ──
+    "ammo_consumption": {
+        "name": "弹药消耗", "kind": "count", "csv": "map_events.csv",
+        "count_field": "weapon_type", "label": "弹药类型", "unit": "枚",
+        "filter": {"field": "kind", "value": "打击"},
+        "keywords": ["弹药消耗", "弹药数", "消耗弹药", "投放弹药", "弹药使用"],
+    },
+    # ── 舰船战损数量：按毁伤等级统计 ──
+    "ship_strike_count": {
+        "name": "舰船战损数量", "kind": "count", "csv": "map_ship_strikes.csv",
+        "count_field": "damage_level", "label": "毁伤等级", "unit": "起",
+        "default_template": "pie",
+        "keywords": ["舰船战损数量", "舰船战损数", "舰船毁伤数量", "舰船被打击数量",
+                     "舰船损失数量", "舰船战损"],
+    },
+    # ── 明细列表类 ──
+    "strike_list": {
+        "name": "打击事件详情", "kind": "list", "csv": "map_events.csv",
+        "filter": {"field": "kind", "value": "打击"},
+        "columns": [("时间", "event_time"), ("打击机", "aircraft_name"),
+                    ("目标", "target_name"), ("武器", "weapon_type"), ("结果", "hit_result")],
+        "keywords": ["打击事件详情", "打击事件列表", "打击记录", "打击明细", "打击事件明细"],
+    },
+    "ship_strike_list": {
+        "name": "对舰船打击事件详情", "kind": "list", "csv": "map_ship_strikes.csv",
+        "columns": [("时间", "event_time"), ("舰船", "ship_name"), ("属方", "faction"),
+                    ("武器", "weapon_type"), ("攻击方", "attacker"), ("毁伤", "damage_level")],
+        "keywords": ["对舰船打击事件", "舰船打击事件详情", "舰船被打击详情",
+                     "舰船被打击列表", "舰船打击明细", "舰船战损明细"],
+    },
+    # ── 当前在空飞机数（单值）──
+    "airborne_now": {
+        "name": "当前在空飞机数", "kind": "stat", "csv": "map_tracks.csv",
+        "stat": "latest_distinct", "count_field": "aircraft_id", "time_field": "record_time",
+        "unit": "架",
+        "keywords": ["当前在空", "在空飞机数", "现在多少架在空", "当前空中飞机",
+                     "在空数量", "空中飞机数"],
+    },
 }
 
 DIMENSIONS: dict[str, dict[str, str]] = {
@@ -699,7 +737,7 @@ def _event_chain(mission_id: str) -> list[dict[str, Any]]:
 
 
 def _detect_side(query: str) -> str:
-    if any(k in query for k in ("红蓝", "双方", "对比", "两边")):
+    if any(k in query for k in ("红蓝", "双方", "对比", "两边", "各方")):
         return "both"
     if any(k in query for k in ("蓝方", "敌方", "对手")):
         return "blue"
@@ -868,6 +906,17 @@ def _match_metric_any(query: str) -> tuple[str | None, str | None]:
 
 def parse_intent(query: str) -> dict[str, Any]:
     """先匹配统计型问题；再匹配指标；都没有时让大模型现生成一个指标定义。"""
+    # 专有指标优先（关键词足够独特）：如"当前在空数"应出单值卡片，而不是走时间序列统计
+    # ship_strike_list 必须排在 strike_list 之前："对舰船打击事件详情"含"打击事件详情"子串
+    for special_key in ("airborne_now", "ship_strike_list", "strike_list",
+                        "ammo_consumption", "ship_strike_count"):
+        spec = METRICS[special_key]
+        if any(word in query for word in spec["keywords"]):
+            return {"side": _detect_side(query), "metric": special_key, "matched": True,
+                    "dimension": "type", "template_hint": _detect_template_hint(query),
+                    "hint_source": "rule" if _detect_template_hint(query) else None,
+                    "source": "rule", "title": spec["name"]}
+
     analytic = _match_analytic(query)
     if analytic:
         return {"analytic": analytic, "side": _detect_side(query), "metric": None,
@@ -885,6 +934,7 @@ def parse_intent(query: str) -> dict[str, Any]:
     if not intent:
         intent = _rule_intent(query)
 
+    
     # 数量类问题优先走数量指标：模型容易把"各类飞机数"误判成"兵力驻地/态势"
     if any(k in query for k in ("数量", "多少", "总数", "统计", "几架", "几艘", "几部")):
         for count_key in ("aircraft_count", "ship_count", "radar_count"):
@@ -910,7 +960,7 @@ def parse_intent(query: str) -> dict[str, Any]:
                 intent["source"] = "generated"
 
     # 显式阵营词以规则为准（模型的 side 判断偶尔会漏）
-    if any(k in query for k in ("红蓝", "双方", "对比")):
+    if any(k in query for k in ("红蓝", "双方", "对比", "各方")):
         intent["side"] = "both"
     elif any(k in query for k in ("蓝方", "敌方", "对手")):
         intent["side"] = "blue"
@@ -1067,7 +1117,7 @@ def fetch_result(intent: dict[str, Any]) -> dict[str, Any]:
         return {"kind": "numeric", "rows": rows, "dimension": "side",
                 "x_field": "阵营", "y_field": "数值", "unit": spec["unit"], "title": title}
 
-    if side == "both":
+    if side == "both" and spec.get("kind") not in ("count", "list", "stat"):
         values = []
         all_rows = load_rows()
         for s in ("red", "blue"):
@@ -1079,26 +1129,64 @@ def fetch_result(intent: dict[str, Any]) -> dict[str, Any]:
                 continue
             values.append({"阵营": _SIDE_LABELS[s], "数值": _fmt_value(spec, value)})
         return {"kind": "numeric", "rows": values, "dimension": "side",
-                "x_field": "阵营", "y_field": "数值", "unit": spec["unit"],
+                "x_field": "阵营", "y_field": "数值", "unit": spec.get("unit", ""),
                 "title": f"红蓝双方{spec['name']}对比"}
 
-    # 数量类指标：按机型/舰种/雷达类型计数
+    # 数量类指标：按类型/毁伤等级/武器/阵营计数
     if spec.get("kind") == "count":
-        want_base = dimension == "base" and any(k in str(spec.get("csv")) for k in ("aircraft", "bases"))
-        count_field = "base_name" if want_base else spec["count_field"]
-        dim_key = "base" if want_base else "type"
+        filter_cfg = spec.get("filter") or {}
+        rows_all = _load_csv(spec["csv"])
+        has_faction = bool(rows_all) and "faction" in rows_all[0]
+        group_by_side = side == "both" and has_faction
         counts: dict[str, int] = {}
-        for row in _load_csv(spec["csv"]):
-            if not _match_side(row.get("faction", ""), side):
+        for row in rows_all:
+            if filter_cfg and str(row.get(filter_cfg["field"], "")) != filter_cfg["value"]:
                 continue
-            key = row.get(count_field) or row.get(spec["count_field"]) or "未知"
+            if has_faction and not _match_side(row.get("faction", ""), side):
+                continue
+            if group_by_side:
+                key = _SIDE_LABELS.get(_faction_key(row.get("faction", "")), row.get("faction", ""))
+            else:
+                key = row.get(spec["count_field"]) or "未知"
             counts[key] = counts.get(key, 0) + 1
-        dim_label = DIMENSIONS.get(dim_key, {}).get("label", spec["label"])
+        dim_label = "阵营" if group_by_side else spec.get("label", "项目")
         rows = [{dim_label: name, "数值": float(cnt)}
                 for name, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
-        return {"kind": "numeric", "rows": rows, "dimension": dim_key,
-                "x_field": dim_label, "y_field": "数值", "unit": spec["unit"],
-                "title": f"{_SIDE_LABELS.get(side, '')}各{dim_label}{spec['name']}"}
+        result = {"kind": "numeric", "rows": rows, "dimension": "side" if group_by_side else "type",
+                  "x_field": dim_label, "y_field": "数值", "unit": spec["unit"],
+                  "title": f"{_SIDE_LABELS.get(side, '') if not group_by_side else ''}"
+                           f"{'各方' if group_by_side else '各' + dim_label}{spec['name']}"}
+        if spec.get("default_template"):
+            result["forced_template"] = spec["default_template"]
+        return result
+
+    # 明细列表类：直接给表格
+    if spec.get("kind") == "list":
+        filter_cfg = spec.get("filter") or {}
+        columns = spec.get("columns") or []
+        rows = []
+        for row in _load_csv(spec["csv"]):
+            if filter_cfg and str(row.get(filter_cfg["field"], "")) != filter_cfg["value"]:
+                continue
+            if "faction" in row and not _match_side(row.get("faction", ""), side):
+                continue
+            rows.append({label: row.get(field, "") for label, field in columns})
+        rows.sort(key=lambda item: str(item.get("时间", "")), reverse=True)
+        return {"kind": "list", "rows": rows, "dimension": "type",
+                "x_field": columns[0][0] if columns else "项目", "y_field": "",
+                "unit": "", "title": spec["name"], "forced_template": "table"}
+
+    # 单值统计类（如当前在空飞机数）
+    if spec.get("kind") == "stat":
+        rows_all = _load_csv(spec["csv"])
+        value = 0
+        if spec.get("stat") == "latest_distinct" and rows_all:
+            latest = max(str(r.get(spec["time_field"], "")) for r in rows_all)
+            value = len({r.get(spec["count_field"]) for r in rows_all
+                         if str(r.get(spec["time_field"], "")) == latest})
+        return {"kind": "numeric", "rows": [{"项目": spec["name"], "数值": float(value)}],
+                "dimension": "type", "x_field": "项目", "y_field": "数值",
+                "unit": spec["unit"], "title": spec["name"], "forced_template": "metric"}
 
     # 机型维度的战损走真实战损表：airpower_case_daily.aircraft_type 是随机填充的，
     # 会把对方机型算进本方（曾出现"红方战损 F-16V 41 架"的错数）。
@@ -1363,7 +1451,19 @@ def _generate(query: str) -> tuple[dict[str, Any], dict[str, Any]]:
         # 只有问"覆盖/探测范围"时才画雷达/威胁源的影响圈，否则点位过多会糊住地图
         intent["with_circles"] = any(k in query for k in ("覆盖", "探测范围", "侦察范围", "影响范围"))
         result = fetch_result(intent)
-        template = choose_template(result, intent.get("template_hint"), intent.get("hint_source"))
+        hint = intent.get("template_hint")
+        hint_source = intent.get("hint_source")
+        if hint_source == "rule" and hint:
+            template = hint
+        elif result.get("forced_template"):
+            template = result["forced_template"]
+        else:
+            template = choose_template(result, hint, hint_source)
+        max_pie = 12 if (hint_source == "rule" and template == "pie") else 8
+        template = _validate_template(template, result, max_pie)
+        # 状态类指标（跑道/雷达状态等）默认饼图：分类少、看占比更直观
+        if result.get("kind") == "status" and hint_source != "rule" and len(result.get("rows") or []) <= 8:
+            template = "pie"
         intent["template"] = template
         block = render_block(result, template, intent, query)
 
