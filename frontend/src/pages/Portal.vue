@@ -220,7 +220,7 @@ const tools = [
   },
   {
     id: 5,
-    name: '专题制定',
+    name: '专题定制',
     icon: DataAnalysis,
     color: '#8b5cf6',
     path: '/topic-customize'

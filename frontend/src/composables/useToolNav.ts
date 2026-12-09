@@ -19,7 +19,7 @@ const TOOL_DEFS: Array<Omit<ToolItem, 'current'>> = [
   { id: 2, name: '指标分析', icon: PieChart, color: '#67c23a', path: '/indicator' },
   { id: 3, name: '评估分析', icon: Document, color: '#e6a23c', path: '/evaluation' },
   { id: 4, name: '态势页面', icon: MapLocation, color: '#10b981', path: '/situation-page' },
-  { id: 5, name: '专题制定', icon: DataAnalysis, color: '#8b5cf6', path: '/topic-customize' }
+  { id: 5, name: '专题定制', icon: DataAnalysis, color: '#8b5cf6', path: '/topic-customize' }
 ]
 
 /**

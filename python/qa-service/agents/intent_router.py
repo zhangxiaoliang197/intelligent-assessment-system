@@ -661,7 +661,14 @@ _MCP_STOPWORDS = {
     "分析", "查询", "统计", "数据", "需要", "使用", "进行",
     "问题", "时间", "查看", "一下", "帮我", "关于",
 }
-_MCP_WEAK_KEYWORDS = {"装备", "任务", "事件", "目标", "时间", "数据"}
+_MCP_WEAK_KEYWORDS = {
+    "装备", "任务", "事件", "目标", "时间", "数据",
+    # 阵营/统计类泛词：几乎每个工具描述里都有，单凭它们不能算强匹配
+    "红蓝", "双方", "我方", "敌方", "数量", "统计", "分析", "对比", "结果",
+    "情况", "信息", "能力", "类型", "指标", "评估", "查询", "查看",
+}
+# 强匹配最低分：非弱词命中长度合计（"红蓝"=2 不足以绑定工具，"打击"+"平台"=4 可以）
+_MCP_MIN_MATCH_SCORE = 4
 
 
 def _question_tokens(text: str) -> set[str]:
@@ -693,9 +700,10 @@ def _match_mcp_tools(
             key=len,
             reverse=True,
         )
-        # 只命中“装备/任务/事件”等泛词时不算强匹配
+        # 只命中“装备/任务/事件/红蓝”等泛词时不算强匹配
         specific = [hit for hit in hits if hit not in _MCP_WEAK_KEYWORDS]
-        if specific:
+        score = sum(len(hit) for hit in specific)
+        if specific and score >= _MCP_MIN_MATCH_SCORE:
             matched.append(
                 (len(specific), len(str(tool.get("description") or "")), tool, specific)
             )
@@ -901,6 +909,14 @@ def _check_mcp_arguments(plan: RoutePlan, ctx: RouteContext) -> None:
                 if str(key) in properties
             }
             step.input["arguments"] = arguments
+        # 先用 schema/描述/领域默认值把参数补全，仍缺才向用户澄清
+        try:
+            from agents.route_executor import _complete_mcp_arguments
+
+            arguments = _complete_mcp_arguments(ctx.question, tool, arguments)
+            step.input["arguments"] = arguments
+        except Exception as exc:  # 补全失败不阻断，走澄清
+            logger.info("MCP 参数自动补全跳过：%s", exc)
         missing = [
             item for item in _mcp_required_fields(tool)
             if not _has_argument(arguments, item["name"])

@@ -30,7 +30,7 @@ python main.py                 # 0.0.0.0:10300
 PORT=10301 python main.py      # 换端口
 ```
 
-Windows 上也可以用 `run.ps1`（会用 `D:\zxl\venvs\mock-mcp` 的虚拟环境启动）。
+Windows 上也可以用 `run.ps1`（优先用模块内 `.venv` / `venv`，否则用 PATH 上的 `python`）。
 
 ### 验证
 

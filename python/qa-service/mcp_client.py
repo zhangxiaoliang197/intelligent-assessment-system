@@ -9,10 +9,47 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.request
 from typing import Any, Awaitable, Callable
 
 ADMIN_SERVICE_URL = os.getenv("ADMIN_SERVICE_URL", "http://localhost:10258").rstrip("/")
+
+# 中文问法与工具描述做关键词回退时使用的停用词/弱词
+_MCP_STOPWORDS = {
+    "分析", "查询", "统计", "数据", "需要", "使用", "进行", "问题", "时间",
+    "查看", "一下", "帮我", "关于", "调用", "工具", "结果", "内容",
+}
+_MCP_WEAK_KEYWORDS = {"装备", "任务", "事件", "目标", "时间", "数据", "平台", "情况"}
+
+
+def _bigrams(text: str) -> set[str]:
+    """中英混合 2-gram 分词，用于中文关键词回退（中文无空格）。"""
+    lowered = str(text or "").lower()
+    english = set(re.findall(r"[a-z0-9_]{2,}", lowered))
+    chars = re.findall(r"[\u4e00-\u9fff]", lowered)
+    return english | {"".join(pair) for pair in zip(chars, chars[1:])}
+
+
+def _keyword_match_tool(question: str, tools: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """按中文 2-gram 命中工具描述/场景，作为 LLM 匹配失败后的回退。"""
+    tokens = {t for t in _bigrams(question) if t not in _MCP_STOPWORDS}
+    if not tokens:
+        return None
+    best: dict[str, Any] | None = None
+    best_score = 0
+    for tool in tools:
+        haystack = " ".join(
+            str(tool.get(key) or "") for key in ("name", "description", "scenario", "category")
+        ).lower()
+        specific = [t for t in tokens if t in haystack and t not in _MCP_WEAK_KEYWORDS]
+        if not specific:
+            continue
+        score = sum(len(t) for t in specific)
+        if score > best_score:
+            best, best_score = tool, score
+    # 至少命中两个汉字的有效词才认为匹配，避免"红方/基地"这类泛词误触发
+    return best if best_score >= 4 else None
 
 
 def _http_json(url: str, *, method: str = "GET", body: dict | None = None, timeout: int = 30) -> dict:
@@ -102,7 +139,11 @@ async def match_mcp_tool(
         for tool in tools:
             if str(tool.get("name", "")).strip() == name:
                 return tool
-    # 关键词回退：问题命中工具名/描述/场景
+    # 关键词回退：中文 2-gram 命中工具名/描述/场景
+    matched = _keyword_match_tool(question, tools)
+    if matched is not None:
+        return matched
+    # 英文空格分词的兜底（保留原逻辑）
     lowered = question.lower()
     for tool in tools:
         haystack = " ".join(

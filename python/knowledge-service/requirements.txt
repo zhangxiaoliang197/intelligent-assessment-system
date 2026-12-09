@@ -5,9 +5,14 @@ PyPDF2==3.0.1
 python-docx==1.1.0
 python-dotenv>=1.0.0
 python-json-logger>=2.0.8
+# BM25 关键词检索：main.py 顶部直接 import jieba / rank_bm25，缺失会导致服务启动即 ModuleNotFoundError
+jieba>=0.42.1
+rank-bm25>=0.2.2
 sentence-transformers>=3.0.0
 # 锁定 huggingface-hub 主版本：transformers 5.x 与 tokenizers 均要求 <2.0，避免检索时模型加载失败
 huggingface-hub>=1.5.0,<2.0
 qdrant-client>=1.11.0
 pypdf>=6,<8
 fonttools>=4.60,<5
+# 加密 PDF（AES）解析所需，pypdf 检测到加密时会要求此包
+pycryptodome>=3.19.0

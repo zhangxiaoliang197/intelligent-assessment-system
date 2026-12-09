@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator
@@ -878,8 +880,15 @@ async def _adapter_mcp(
     arguments = inputs.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
+    # 先按 inputSchema 补全必填项并归一化枚举，再过滤/校验，避免工具收不到合法参数
+    arguments = _complete_mcp_arguments(ctx.question, tool, arguments)
     arguments = _filter_mcp_arguments(tool, arguments)
     _validate_mcp_arguments(tool, arguments)
+    logger.info(
+        "MCP 调用准备: tool=%s args=%s",
+        tool.get("name", ""),
+        json.dumps(arguments, ensure_ascii=False)[:300],
+    )
 
     payload = await asyncio.to_thread(call_mcp_tool, tool, arguments)
     if not payload.get("success"):
@@ -1054,6 +1063,137 @@ def _argument_present(value: Any) -> bool:
     if isinstance(value, dict):
         return bool(value) and all(_argument_present(item) for item in value.values())
     return True
+
+
+def _enum_of(prop: Any) -> list[str]:
+    """取参数的枚举取值（兼容数组项的 enum）。"""
+    if not isinstance(prop, dict):
+        return []
+    enum = prop.get("enum")
+    if isinstance(enum, list):
+        return [str(item) for item in enum]
+    items = prop.get("items")
+    if isinstance(items, dict) and isinstance(items.get("enum"), list):
+        return [str(item) for item in items["enum"]]
+    return []
+
+
+def _first_date(question: str) -> str:
+    """从问题里抽取日期（支持 2026-07-16 / 2026/7/16 / 2026年7月16日）。"""
+    match = re.search(r"(20\d{2})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})", question)
+    if not match:
+        return ""
+    return f"{match.group(1)}-{int(match.group(2)):02d}-{int(match.group(3)):02d}"
+
+
+def _enum_from_description(prop: Any) -> list[str]:
+    """部分工具的枚举只写在描述里（"枚举：南部方向 / 中部方向 / 北部方向"），从描述解析。"""
+    if not isinstance(prop, dict):
+        return []
+    text = str(prop.get("description") or "")
+    match = re.search(r"枚举[：:]\s*([^。；;\n]+)", text)
+    if not match:
+        return []
+    parts = re.split(r"[/、,，|]", match.group(1))
+    return [item.strip() for item in parts if item.strip()]
+
+
+def _resolve_mcp_date(question: str) -> str:
+    """问题里的日期优先；没有时用 EVALUATION_MCP_DEFAULT_DATE（默认数据档期）。"""
+    date = _first_date(question)
+    if date:
+        return date
+    return os.getenv("EVALUATION_MCP_DEFAULT_DATE", "2026-07-16").strip() or "2026-07-16"
+
+
+_EQUIPMENT_WORDS = ("歼击机", "战斗机", "轰炸机", "无人机", "预警机", "运输机", "直升机", "侦察机", "加油机")
+
+# 部分工具的参数没有在 schema/描述里声明枚举，按字段名给领域默认值
+_MCP_PARAM_DEFAULTS: dict[str, Any] = {
+    "areaNames": ["南部方向"],
+    "equipmentTypes": ["歼击机"],
+    "equipmentNames": ["歼击机01"],
+    "sides": ["红方"],
+}
+
+
+def _pick_equipment_types(question: str) -> list[str]:
+    return [word for word in _EQUIPMENT_WORDS if word in question][:3]
+
+
+def _complete_mcp_arguments(
+    question: str,
+    tool: dict[str, Any],
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    """按 inputSchema 补全并归一化 MCP 参数。
+
+    路由规划出的参数常见两类问题：必填项没给、给的值不在枚举内（如"南部" vs "南部方向"），
+    后者会让工具返回业务 400。这里统一补默认值并把枚举值纠正到合法取值。
+    """
+    schema = _mcp_schema(tool)
+    required = schema.get("required") or []
+    properties = schema.get("properties") or {}
+    if not isinstance(required, list) or not isinstance(properties, dict):
+        return arguments
+
+    completed = dict(arguments or {})
+
+    for raw_name in required:
+        name = str(raw_name)
+        prop = properties.get(name) or {}
+        enum = _enum_of(prop)
+        current = completed.get(name)
+
+        if _argument_present(current):
+            # 已有值：把非法枚举纠正到合法取值
+            if enum:
+                if isinstance(current, list):
+                    fixed = [str(item) for item in current if str(item) in enum]
+                    completed[name] = fixed or [enum[0]]
+                elif str(current) not in enum:
+                    completed[name] = enum[0]
+            continue
+
+        if enum:
+            picked = next((value for value in enum if value in question), enum[0])
+            completed[name] = [picked] if isinstance(prop.get("items"), dict) else picked
+            continue
+
+        if name == "timeRanges":
+            date = _resolve_mcp_date(question)
+            if not date:
+                raise RouteStepError(
+                    "调用该 MCP 工具需要时间范围，请在问题里补充日期（例如 2026-07-16）",
+                    retryable=False,
+                )
+            completed[name] = [{"startTime": f"{date} 08:00:00", "stopTime": f"{date} 20:00:00"}]
+            continue
+
+        if name == "equipmentTypes":
+            completed[name] = _pick_equipment_types(question) or ["歼击机"]
+            continue
+
+        if name == "equipmentNames":
+            types = _pick_equipment_types(question)
+            completed[name] = [f"{types[0]}01" if types else "歼击机01"]
+            continue
+
+        # 数组型字符串参数：优先用描述里的枚举，再退回问题里的词/领域默认值
+        if str(prop.get("type") or "") == "array":
+            desc_enum = _enum_from_description(prop)
+            if desc_enum:
+                picked = next((value for value in desc_enum if value in question), desc_enum[0])
+                completed[name] = [picked]
+                continue
+            if name in _MCP_PARAM_DEFAULTS:
+                completed[name] = list(_MCP_PARAM_DEFAULTS[name])
+                continue
+
+        if str(prop.get("type") or "") == "string":
+            completed[name] = question[:60]
+
+    return completed
 
 
 def _validate_mcp_arguments(tool: dict[str, Any], arguments: dict[str, Any]) -> None:

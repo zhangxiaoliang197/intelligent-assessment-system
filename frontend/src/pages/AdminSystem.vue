@@ -2502,7 +2502,7 @@ const synonymForm = ref<any>({
 async function loadSynonyms() {
   synonymsLoading.value = true
   try {
-    const params: any = { limit: 500 }
+    const params: any = { limit: 1000 }
     if (catalogFilterDb.value) params.databaseId = catalogFilterDb.value
     if (catalogKeyword.value.trim()) params.keyword = catalogKeyword.value.trim()
     const res = await api.get('/admin/catalog/synonyms', { params })
@@ -2994,6 +2994,17 @@ onMounted(() => {
   loadLlmConfigs()
   loadMapConfigs()
   loadMcpTools()
+  // 语义目录：进页面就加载，避免切到该页签时表格为空
+  loadSynonyms()
+  loadCatalog()
+})
+
+// 切到语义目录页签时重新拉一次（数据源/注解可能刚改过）
+watch(activeTab, (tab) => {
+  if (tab === 'catalog') {
+    loadSynonyms()
+    loadCatalog()
+  }
 })
 </script>
 

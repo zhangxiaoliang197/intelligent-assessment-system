@@ -28,7 +28,7 @@ public class ChatMessage {
     @Column(name = "sequence_num")
     private Integer sequenceNum;
 
-    @Column(columnDefinition = "text")
+    @Column(columnDefinition = "mediumtext")
     private String metadata;                 // JSON: 三类对话的差异数据
 
     @Column(name = "create_time")
