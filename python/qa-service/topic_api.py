@@ -137,12 +137,14 @@ METRICS: dict[str, dict[str, Any]] = {
         "name": "舰船数量", "kind": "count", "csv": "map_ships.csv",
         "count_field": "ship_type", "label": "舰种", "unit": "艘",
         "keywords": ["舰船数量", "各类舰船", "各型舰船", "舰艇数量", "舰船总数",
-                     "多少艘", "几艘船", "多少艘船", "船有几艘", "各有几艘", "谁舰种更全"],
+                     "多少艘", "几艘船", "多少艘船", "船有几艘", "各有几艘", "谁舰种更全",
+                     "编成规模", "水面舰艇数量", "舰艇编成", "水面舰艇编成"],
     },
     "radar_count": {
         "name": "雷达数量", "kind": "count", "csv": "map_radars.csv",
         "count_field": "radar_type", "label": "雷达类型", "unit": "部",
-        "keywords": ["雷达数量", "各类雷达", "各型雷达", "雷达总数", "多少部雷达"],
+        "keywords": ["雷达数量", "各类雷达", "各型雷达", "雷达总数", "多少部雷达",
+                     "雷达部署数量", "雷达部署", "雷达编成"],
     },
     # ── 弹药消耗：按武器类型统计打击次数 ──
     "ammo_consumption": {
@@ -158,7 +160,8 @@ METRICS: dict[str, dict[str, Any]] = {
         "count_field": "damage_level", "label": "毁伤等级", "unit": "起",
         "default_template": "pie",
         "keywords": ["舰船战损数量", "舰船战损数", "舰船毁伤数量", "舰船被打击数量",
-                     "舰船损失数量", "舰船战损", "舰船被打成", "舰船受伤", "舰船毁伤等级"],
+                     "舰船损失数量", "舰船战损", "舰船被打成", "舰船受伤", "舰船毁伤等级",
+                     "水面舰艇战损", "舰艇战损", "舰艇毁伤情况"],
     },
     # ── 明细列表类 ──
     "strike_list": {
@@ -166,7 +169,8 @@ METRICS: dict[str, dict[str, Any]] = {
         "filter": {"field": "kind", "value": "打击"},
         "columns": [("时间", "event_time"), ("打击机", "aircraft_name"),
                     ("目标", "target_name"), ("武器", "weapon_type"), ("结果", "hit_result")],
-        "keywords": ["打击事件详情", "打击事件列表", "打击记录", "打击明细", "打击事件明细"],
+        "keywords": ["打击事件详情", "打击事件列表", "打击记录", "打击明细", "打击事件明细",
+                     "打击行动明细", "打击行动详情", "打击效果明细"],
     },
     "ship_strike_list": {
         "name": "对舰船打击事件详情", "kind": "list", "csv": "map_ship_strikes.csv",
@@ -174,7 +178,8 @@ METRICS: dict[str, dict[str, Any]] = {
                     ("武器", "weapon_type"), ("攻击方", "attacker"), ("毁伤", "damage_level")],
         "keywords": ["对舰船打击事件", "舰船打击事件详情", "舰船被打击详情",
                      "舰船被打击列表", "舰船打击明细", "舰船战损明细",
-                     "舰船被谁打", "对舰打击详情", "被谁打得最狠"],
+                     "舰船被谁打", "对舰打击详情", "被谁打得最狠",
+                     "遭袭事件", "遭袭明细", "被袭事件", "舰艇遭袭"],
     },
     # ── 飞机毁伤等级分布（严重/中等/轻伤）──
     "damage_severity": {
@@ -966,6 +971,10 @@ def parse_intent(query: str) -> dict[str, Any]:
         intent = _rule_intent(query)
 
     
+    # 明确要求按类型分组（按舰种/按机型/按雷达类型）时记下来，供取数阶段使用
+    if any(k in query for k in ("按舰种", "按机型", "按类型", "各舰种", "各机型", "按装备类型")):
+        intent["group_by_type"] = True
+
     # 数量类问题优先走数量指标：模型容易把"各类飞机数"误判成"兵力驻地/态势"
     if any(k in query for k in ("数量", "多少", "总数", "统计", "几架", "几艘", "几部")):
         for count_key in ("aircraft_count", "ship_count", "radar_count"):
@@ -1170,7 +1179,9 @@ def fetch_result(intent: dict[str, Any]) -> dict[str, Any]:
         filter_cfg = spec.get("filter") or {}
         rows_all = _load_csv(spec["csv"])
         has_faction = bool(rows_all) and "faction" in rows_all[0]
-        group_by_side = side == "both" and has_faction
+        # 明确说"按舰种/按类型/按机型"时，即使双方对比也按类型分组
+        group_by_type = bool(intent.get("group_by_type"))
+        group_by_side = side == "both" and has_faction and not group_by_type
         counts: dict[str, int] = {}
         for row in rows_all:
             if filter_cfg and str(row.get(filter_cfg["field"], "")) != filter_cfg["value"]:
