@@ -35,6 +35,7 @@
   5. `.sh` / `.json` / `.py` / `.yml` 换行符为 LF（`.gitattributes` 已配置）
   6. 所有受影响的服务 JAR/dist 都已重新编译，**然后一次性** `docker build + save` 全部 8 个镜像（7 应用 + Qdrant，Qdrant 使用官方镜像无需构建）
   7. **Java 服务必须 commit 之后、打包之前重新 compile**。严格顺序: 改代码→commit→编译JAR→docker build。禁止用旧JAR打包新镜像
+  8. 构建前要检查每个镜像的依赖清单和实际使用的依赖是否一致，避免镜像缺少依赖
 
 
 

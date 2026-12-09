@@ -17,6 +17,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # 完整复制知识库服务源码（含 models/bge-small-zh-v1.5 嵌入模型）
 COPY python/knowledge-service/ .
+# ── 启动自检：真实导入 main 模块，漏装 jieba / rank_bm25 等第三方包时构建直接失败，
+#    避免依赖缺失的镜像流入交付包后在现场表现为知识库服务反复重启 ──
+RUN python -c "import main"
 RUN test -s /app/models/bge-small-zh-v1.5/modules.json \
     && test -s /app/models/bge-small-zh-v1.5/config.json \
     && (test -s /app/models/bge-small-zh-v1.5/model.safetensors || test -s /app/models/bge-small-zh-v1.5/pytorch_model.bin) \
