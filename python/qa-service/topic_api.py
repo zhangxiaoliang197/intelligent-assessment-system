@@ -17,6 +17,8 @@
 """
 from __future__ import annotations
 
+import re
+
 import csv
 import json
 import os
@@ -134,7 +136,8 @@ METRICS: dict[str, dict[str, Any]] = {
     "ship_count": {
         "name": "舰船数量", "kind": "count", "csv": "map_ships.csv",
         "count_field": "ship_type", "label": "舰种", "unit": "艘",
-        "keywords": ["舰船数量", "各类舰船", "各型舰船", "舰艇数量", "舰船总数", "多少艘"],
+        "keywords": ["舰船数量", "各类舰船", "各型舰船", "舰艇数量", "舰船总数",
+                     "多少艘", "几艘船", "多少艘船", "船有几艘", "各有几艘", "谁舰种更全"],
     },
     "radar_count": {
         "name": "雷达数量", "kind": "count", "csv": "map_radars.csv",
@@ -146,7 +149,8 @@ METRICS: dict[str, dict[str, Any]] = {
         "name": "弹药消耗", "kind": "count", "csv": "map_events.csv",
         "count_field": "weapon_type", "label": "弹药类型", "unit": "枚",
         "filter": {"field": "kind", "value": "打击"},
-        "keywords": ["弹药消耗", "弹药数", "消耗弹药", "投放弹药", "弹药使用"],
+        "keywords": ["弹药消耗", "弹药数", "消耗弹药", "投放弹药", "弹药使用",
+                     "投了多少弹药", "投弹", "用弹量", "弹药"],
     },
     # ── 舰船战损数量：按毁伤等级统计 ──
     "ship_strike_count": {
@@ -154,7 +158,7 @@ METRICS: dict[str, dict[str, Any]] = {
         "count_field": "damage_level", "label": "毁伤等级", "unit": "起",
         "default_template": "pie",
         "keywords": ["舰船战损数量", "舰船战损数", "舰船毁伤数量", "舰船被打击数量",
-                     "舰船损失数量", "舰船战损"],
+                     "舰船损失数量", "舰船战损", "舰船被打成", "舰船受伤", "舰船毁伤等级"],
     },
     # ── 明细列表类 ──
     "strike_list": {
@@ -170,6 +174,23 @@ METRICS: dict[str, dict[str, Any]] = {
                     ("武器", "weapon_type"), ("攻击方", "attacker"), ("毁伤", "damage_level")],
         "keywords": ["对舰船打击事件", "舰船打击事件详情", "舰船被打击详情",
                      "舰船被打击列表", "舰船打击明细", "舰船战损明细"],
+    },
+    # ── 飞机毁伤等级分布（严重/中等/轻伤）──
+    "damage_severity": {
+        "name": "飞机毁伤等级", "kind": "count", "csv": "map_battle_damage.csv",
+        "count_field": "severity", "label": "毁伤等级", "unit": "架",
+        "default_template": "pie",
+        "keywords": ["被打掉", "被打伤", "毁伤程度", "飞机毁伤等级", "战损等级",
+                     "重伤轻伤", "毁伤分布"],
+    },
+    # ── 未命中/未摧毁的打击明细 ──
+    "strike_miss_list": {
+        "name": "未命中打击明细", "kind": "list", "csv": "map_events.csv",
+        "filter": {"field": "kind", "value": "打击"},
+        "row_filter": {"field": "hit_result", "values": ["未命中"]},
+        "columns": [("时间", "event_time"), ("打击机", "aircraft_name"),
+                    ("目标", "target_name"), ("武器", "weapon_type"), ("结果", "hit_result")],
+        "keywords": ["没打中", "未命中", "脱靶", "没打掉", "打击失败", "未摧毁"],
     },
     # ── 当前在空飞机数（单值）──
     "airborne_now": {
@@ -678,13 +699,17 @@ ANALYTICS: dict[str, dict[str, Any]] = {
         "chart": "line", "reverse": True,
     },
     "available_equipment": {
-        "name": "可用装备", "keywords": ["可用装备", "装备可用", "完好装备", "装备状态"],
+        "name": "可用装备",
+          "keywords": ["可用装备", "装备可用", "完好装备", "装备状态",
+                       "还能出动", "能出动", "还能打", "可用飞机", "可用舰船", "可用数量"],
         "sql": (f"SELECT '舰船' AS 装备, {_SHIP_BAND} AS 状态, COUNT(*) AS 数量 "
                 "FROM mock_ship_situation WHERE record_time=(SELECT MAX(record_time) FROM mock_ship_situation) "
                 "GROUP BY 状态 UNION ALL "
                 f"SELECT '雷达' AS 装备, {_SHIP_BAND} AS 状态, COUNT(*) AS 数量 "
                 "FROM mock_radar_situation WHERE record_time=(SELECT MAX(record_time) FROM mock_radar_situation) "
-                "GROUP BY 状态"),
+                "GROUP BY 状态 UNION ALL "
+                "SELECT '飞机' AS 装备, CASE WHEN status='在役' THEN '在役(可用)' ELSE '战损' END AS 状态, "
+                "COUNT(*) AS 数量 FROM mock_aircraft GROUP BY 状态"),
         "x": "状态", "y": "数量", "unit": "个", "title": "可用装备（按实力值分档，最新时点）",
         "chart": "table",
     },
@@ -737,9 +762,13 @@ def _event_chain(mission_id: str) -> list[dict[str, Any]]:
 
 
 def _detect_side(query: str) -> str:
-    if any(k in query for k in ("红蓝", "双方", "对比", "两边", "各方")):
+    red_hit = any(k in query for k in ("红方", "我方", "己方", "红军"))
+    blue_hit = any(k in query for k in ("蓝方", "敌方", "对手", "对方", "蓝军"))
+    # 只有真的同时提到两方、或明确说"双方/各方/红蓝"时才算双方；
+    # "对比"单独出现不应把明确指定的红方/蓝方抹成双方
+    if any(k in query for k in ("红蓝", "双方", "两边", "各方")) or (red_hit and blue_hit):
         return "both"
-    if any(k in query for k in ("蓝方", "敌方", "对手")):
+    if blue_hit:
         return "blue"
     return "red"
 
@@ -908,8 +937,9 @@ def parse_intent(query: str) -> dict[str, Any]:
     """先匹配统计型问题；再匹配指标；都没有时让大模型现生成一个指标定义。"""
     # 专有指标优先（关键词足够独特）：如"当前在空数"应出单值卡片，而不是走时间序列统计
     # ship_strike_list 必须排在 strike_list 之前："对舰船打击事件详情"含"打击事件详情"子串
-    for special_key in ("airborne_now", "ship_strike_list", "strike_list",
-                        "ammo_consumption", "ship_strike_count"):
+    for special_key in ("airborne_now", "strike_miss_list", "ship_strike_list",
+                        "strike_list", "ammo_consumption", "damage_severity",
+                        "ship_strike_count"):
         spec = METRICS[special_key]
         if any(word in query for word in spec["keywords"]):
             return {"side": _detect_side(query), "metric": special_key, "matched": True,
@@ -960,11 +990,13 @@ def parse_intent(query: str) -> dict[str, Any]:
                 intent["source"] = "generated"
 
     # 显式阵营词以规则为准（模型的 side 判断偶尔会漏）
-    if any(k in query for k in ("红蓝", "双方", "对比", "各方")):
+    red_hit = any(k in query for k in ("红方", "我方", "己方", "红军"))
+    blue_hit = any(k in query for k in ("蓝方", "敌方", "对手", "对方", "蓝军"))
+    if any(k in query for k in ("红蓝", "双方", "两边", "各方")) or (red_hit and blue_hit):
         intent["side"] = "both"
-    elif any(k in query for k in ("蓝方", "敌方", "对手")):
+    elif blue_hit:
         intent["side"] = "blue"
-    elif any(k in query for k in ("红方", "我方", "己方")):
+    elif red_hit or "对比" in query:
         intent["side"] = "red"
 
     # 侦察 / 打击事件按提问拆开（模型统一返回 events 时按关键词细分）
@@ -1156,8 +1188,8 @@ def fetch_result(intent: dict[str, Any]) -> dict[str, Any]:
                   "x_field": dim_label, "y_field": "数值", "unit": spec["unit"],
                   "title": f"{_SIDE_LABELS.get(side, '') if not group_by_side else ''}"
                            f"{'各方' if group_by_side else '各' + dim_label}{spec['name']}"}
-        if spec.get("default_template"):
-            result["forced_template"] = spec["default_template"]
+        # 数量类默认柱状；用户显式要求饼图/表格时由规则意图覆盖
+        result["forced_template"] = spec.get("default_template") or "bar"
         return result
 
     # 明细列表类：直接给表格
@@ -1165,9 +1197,14 @@ def fetch_result(intent: dict[str, Any]) -> dict[str, Any]:
         filter_cfg = spec.get("filter") or {}
         columns = spec.get("columns") or []
         rows = []
+        row_filter = spec.get("row_filter") or {}
         for row in _load_csv(spec["csv"]):
             if filter_cfg and str(row.get(filter_cfg["field"], "")) != filter_cfg["value"]:
                 continue
+            if row_filter:
+                value = str(row.get(row_filter["field"], ""))
+                if value not in row_filter.get("values", []):
+                    continue
             if "faction" in row and not _match_side(row.get("faction", ""), side):
                 continue
             rows.append({label: row.get(field, "") for label, field in columns})
@@ -1182,8 +1219,23 @@ def fetch_result(intent: dict[str, Any]) -> dict[str, Any]:
         value = 0
         if spec.get("stat") == "latest_distinct" and rows_all:
             latest = max(str(r.get(spec["time_field"], "")) for r in rows_all)
-            value = len({r.get(spec["count_field"]) for r in rows_all
-                         if str(r.get(spec["time_field"], "")) == latest})
+
+            def _count(subset: list[dict[str, Any]]) -> int:
+                return len({r.get(spec["count_field"]) for r in subset
+                            if str(r.get(spec["time_field"], "")) == latest})
+
+            has_faction = "faction" in rows_all[0]
+            if side == "both" and has_faction:
+                rows = []
+                for fac in ("red", "blue"):
+                    subset = [r for r in rows_all if _faction_key(r.get("faction", "")) == fac]
+                    rows.append({"阵营": _SIDE_LABELS[fac], "数值": float(_count(subset))})
+                return {"kind": "numeric", "rows": rows, "dimension": "side",
+                        "x_field": "阵营", "y_field": "数值", "unit": spec["unit"],
+                        "title": f"{spec['name']}（红蓝对比）", "forced_template": "bar"}
+            subset = [r for r in rows_all if _match_side(r.get("faction", ""), side)] \
+                if has_faction else rows_all
+            value = _count(subset)
         return {"kind": "numeric", "rows": [{"项目": spec["name"], "数值": float(value)}],
                 "dimension": "type", "x_field": "项目", "y_field": "数值",
                 "unit": spec["unit"], "title": spec["name"], "forced_template": "metric"}
@@ -1315,6 +1367,52 @@ def _unsupported_notes(query: str, intent: dict[str, Any]) -> list[str]:
     if len(metrics_hit) > 1:
         notes.append("多指标并列（当前一次只展示一个指标）")
     return notes
+
+
+_RANKING_WORDS = ("最多", "最少", "最高", "最低", "最差", "最好", "最强", "最弱",
+                  "排名", "排序", "前几", "谁最", "哪个基地最", "最紧张", "最短",
+                  "最不足", "最严重", "排行", "哪个最")
+# 这些词表示"越少越靠前"
+_ASC_WORDS = ("最紧张", "最少", "最低", "最差", "最弱", "最短", "最不足")
+
+
+def _asks_ranking(query: str) -> bool:
+    return any(word in query for word in _RANKING_WORDS)
+
+
+_CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+           "六": 6, "七": 7, "八": 8, "九": 9, "十": 10, "两": 2}
+_TOP_N_RE = re.compile(r"前\s*([0-9]+|[一二三四五六七八九十两])\s*(?:个|名|项|位|类|种|条)?")
+
+
+def _top_n(query: str) -> int | None:
+    """从"前三/前 5 个"这类表述里取出条数，用于截断排行榜。"""
+    match = _TOP_N_RE.search(query or "")
+    if not match:
+        return None
+    token = match.group(1)
+    value = int(token) if token.isdigit() else _CN_NUM.get(token, 0)
+    return value if 1 <= value <= 20 else None
+
+
+def _geo_ranking_rows(result: dict[str, Any]) -> dict[str, Any] | None:
+    """把带数值的点位结果转成可排序的柱状数据（排名类问题用柱状比地图直观）。"""
+    points = result.get("geo_points") or []
+    if len(points) < 2:
+        return None
+    rows: list[dict[str, Any]] = []
+    unit = ""
+    for point in points:
+        props = point.get("props") or {}
+        value = props.get("数值")
+        if value is None:
+            return None
+        unit = unit or str(props.get("单位") or "")
+        rows.append({"基地": point.get("name", ""), "数值": float(value)})
+    rows.sort(key=lambda item: item["数值"], reverse=True)
+    return {"kind": "numeric", "rows": rows, "dimension": "base",
+            "x_field": "基地", "y_field": "数值", "unit": unit,
+            "title": result.get("title", "")}
 
 
 def render_block(result: dict[str, Any], template: str, intent: dict[str, Any], query: str) -> dict[str, Any]:
@@ -1458,6 +1556,23 @@ def _generate(query: str) -> tuple[dict[str, Any], dict[str, Any]]:
         # 只有问"覆盖/探测范围"时才画雷达/威胁源的影响圈，否则点位过多会糊住地图
         intent["with_circles"] = any(k in query for k in ("覆盖", "探测范围", "侦察范围", "影响范围"))
         result = fetch_result(intent)
+        # 排名/最值类问题：点位结果转成按数值排序的柱状，便于比较
+        wants_map = any(k in query for k in ("地图", "态势图", "上图", "圈出来", "标出来"))
+        if result.get("geo_points") and _asks_ranking(query) and not wants_map:
+            ranked = _geo_ranking_rows(result)
+            if ranked:
+                result = ranked
+        # "最紧张/最少"这类语义要升序，默认排行榜是降序
+        if result.get("rows") and any(w in query for w in _ASC_WORDS):
+            try:
+                result["rows"].sort(key=lambda item: float(item.get("数值") or 0))
+            except Exception:
+                pass
+        # 排行榜类问题截断到前 N 条（"前三个/前 5 名"）
+        if result.get("rows"):
+            limit = _top_n(query)
+            if limit:
+                result["rows"] = result["rows"][:limit]
         hint = intent.get("template_hint")
         hint_source = intent.get("hint_source")
         if hint_source == "rule" and hint:
