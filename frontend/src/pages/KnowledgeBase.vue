@@ -329,8 +329,28 @@
       </el-dialog>
 
       <!-- 查看详情对话框 -->
-      <el-dialog v-model="showViewDialog" title="文档详情" width="750px">
-        <el-descriptions :column="2" border v-if="viewData">
+      <el-dialog v-model="showViewDialog" :title="viewData?.title || '文档详情'" width="min(920px, 94vw)" @close="cancelPreview">
+        <el-tabs v-model="viewTab">
+          <el-tab-pane label="正文预览" name="preview">
+            <div v-if="previewLoading" class="preview-message" role="status">正在加载正文…</div>
+            <div v-else-if="previewError" class="preview-message" role="alert">
+              {{ previewError }}
+              <el-button link type="primary" @click="loadDocumentPreview">重试</el-button>
+            </div>
+            <template v-else-if="preview?.content">
+              <p v-if="preview.source === 'indexed'" class="preview-note">以下是已索引的文本分片，可能与原文件排版不同。</p>
+              <div class="preview-article" tabindex="0" aria-label="文档正文">
+                <div v-if="preview.format === 'markdown'" class="preview-markdown" v-html="previewHtml"></div>
+                <pre v-else class="preview-text">{{ preview.content }}</pre>
+              </div>
+              <p v-if="preview.truncated" class="preview-note">文档较长，仅显示前 10 万字符。</p>
+            </template>
+            <div v-else class="preview-message">
+              {{ previewPdfUrl ? '没有可预览的文本，可以直接打开 PDF 原件。' : '暂无可预览的正文。' }}
+            </div>
+          </el-tab-pane>
+          <el-tab-pane label="文档信息" name="details">
+          <el-descriptions :column="2" border v-if="viewData">
           <el-descriptions-item label="文档名称" :span="2">{{ viewData.title }}</el-descriptions-item>
           <el-descriptions-item label="文件名">{{ viewData.filename }}</el-descriptions-item>
           <el-descriptions-item label="文件类型">{{ viewData.file_type }}</el-descriptions-item>
@@ -351,8 +371,11 @@
             <el-tag v-for="tag in viewData.tags" :key="tag" size="small" style="margin-right: 0.5rem">{{ tag }}</el-tag>
             <span v-if="!viewData.tags || viewData.tags.length === 0" style="color: #c0c4cc">无</span>
           </el-descriptions-item>
-        </el-descriptions>
+          </el-descriptions>
+          </el-tab-pane>
+        </el-tabs>
         <template #footer>
+          <a v-if="previewPdfUrl" :href="previewPdfUrl" class="preview-pdf-link" target="_blank" rel="noopener noreferrer">打开 PDF 原件 ↗</a>
           <el-button @click="showViewDialog = false">关闭</el-button>
         </template>
       </el-dialog>
@@ -361,7 +384,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import {
   Document, Files, Folder, Connection, Cpu, Coin,
   Refresh, Upload, RefreshRight, Monitor, UploadFilled, FolderOpened
@@ -369,6 +392,7 @@ import {
 import { ElMessage, ElMessageBox } from 'element-plus'
 import Layout from '@/components/Layout.vue'
 import api from '@/services/api'
+import { renderMarkdown } from '@/utils/markdown'
 
 const searchQuery = ref('')
 const filterCategory = ref('')
@@ -401,6 +425,26 @@ const editForm = ref({
 })
 
 const viewData = ref<any>(null)
+type DocumentPreview = {
+  content: string
+  format: 'markdown' | 'text'
+  source: 'original' | 'indexed' | 'unavailable'
+  truncated: boolean
+}
+const viewTab = ref('preview')
+const preview = ref<DocumentPreview | null>(null)
+const previewLoading = ref(false)
+const previewError = ref('')
+let previewRequest: AbortController | undefined
+const previewHtml = computed(() => preview.value?.format === 'markdown'
+  ? renderMarkdown(preview.value.content, {
+    FORBID_TAGS: ['img', 'svg', 'math', 'form', 'input', 'audio', 'video', 'style'],
+    FORBID_ATTR: ['src', 'srcset', 'href', 'style']
+  })
+  : '')
+const previewPdfUrl = computed(() => viewData.value?.literature?.content_level === 'fulltext'
+  ? `/api/knowledge/literature/${encodeURIComponent(viewData.value.id.slice(3))}/pdf`
+  : '')
 const knowledgeList = ref<any[]>([])
 const currentPage = ref(1)
 const pageSize = 20
@@ -598,19 +642,37 @@ const uploadKnowledge = async () => {
   await loadData()
 }
 
-const viewKnowledge = async (row: any) => {
+function cancelPreview() {
+  previewRequest?.abort()
+}
+
+onBeforeUnmount(cancelPreview)
+
+async function loadDocumentPreview() {
+  if (!viewData.value) return
+  cancelPreview()
+  const request = new AbortController()
+  previewRequest = request
+  preview.value = null
+  previewLoading.value = true
+  previewError.value = ''
   try {
-    const res = await api.get(`/knowledge/${row.id}`)
-    if (res.success && res.data) {
-      viewData.value = res.data
-    } else {
-      viewData.value = row
-    }
-    showViewDialog.value = true
-  } catch (e) {
-    viewData.value = row
-    showViewDialog.value = true
+    const res = await api.get<{ success: boolean; data: DocumentPreview }>(
+      `/knowledge/${encodeURIComponent(viewData.value.id)}/preview`, { signal: request.signal }
+    )
+    if (!request.signal.aborted) preview.value = res.data
+  } catch {
+    if (!request.signal.aborted) previewError.value = '正文暂时无法读取，请重试。'
+  } finally {
+    if (previewRequest === request) previewLoading.value = false
   }
+}
+
+const viewKnowledge = (row: any) => {
+  viewData.value = row
+  viewTab.value = 'preview'
+  showViewDialog.value = true
+  void loadDocumentPreview()
 }
 
 const editKnowledge = (row: any) => {
@@ -882,4 +944,25 @@ onMounted(() => {
 .category-item:hover {
   background: var(--gray-100);
 }
+
+.preview-article {
+  max-height: min(59vh, 720px);
+  overflow: auto;
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--border-normal, #e2e8f0);
+  border-radius: 8px;
+  color: var(--text-primary, #0f172a);
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+
+.preview-markdown :deep(:first-child) { margin-top: 0; }
+.preview-markdown :deep(table) { width: 100%; border-collapse: collapse; }
+.preview-markdown :deep(td),
+.preview-markdown :deep(th) { border: 1px solid #e2e8f0; padding: .35rem .65rem; }
+.preview-markdown :deep(pre),
+.preview-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.preview-note { margin: .5rem 0; color: var(--text-tertiary, #64748b); font-size: .85rem; }
+.preview-message { padding: 2rem 1rem; text-align: center; color: var(--text-secondary, #475569); }
+.preview-pdf-link { margin-right: 1rem; color: var(--el-color-primary); }
 </style>

@@ -1,12 +1,13 @@
 from dotenv import load_dotenv, find_dotenv
 load_dotenv(find_dotenv(usecwd=True))
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Form, Query
+from fastapi import FastAPI, UploadFile, File, HTTPException, Form, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
 from datetime import datetime
 import logging
+from pathlib import Path
 import os
 import shutil
 import uuid
@@ -19,6 +20,7 @@ import jieba
 from rank_bm25 import BM25Okapi
 
 from logging_config import setup_logging
+from document_preview import document_preview
 setup_logging("knowledge-service")
 logger = logging.getLogger(__name__)
 
@@ -817,6 +819,14 @@ async def get_knowledge(knowledge_id: str):
         if item["id"] == knowledge_id:
             return {"success": True, "data": item}
     raise HTTPException(status_code=404, detail="文档不存在")
+
+@app.get("/knowledge/{knowledge_id}/preview")
+def preview_knowledge(knowledge_id: str, response: Response):
+    item = next((entry for entry in knowledge_db if entry["id"] == knowledge_id), None)
+    if item is None:
+        raise HTTPException(status_code=404, detail="文档不存在")
+    response.headers["Cache-Control"] = "no-store"
+    return {"success": True, "data": document_preview(item, Path(UPLOAD_DIR), chunks_db)}
 
 
 @app.put("/knowledge/{knowledge_id}")
