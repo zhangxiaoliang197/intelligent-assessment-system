@@ -1,10 +1,14 @@
-﻿# 定位：红蓝对抗案例库（物理库 airpower_assessment）SQL 脚本的一键同步工具。
-# 作用：任何人在数据库里改了结构或数据后，运行本脚本即可把当前库重新导出为
-#       01-schema.sql / 02-data-airpower.sql / 03-data-mock-situation.sql 三个脚本，
-#       供 git 提交；避免"改了库却没同步脚本"导致其他人重建环境时数据不一致。
-# 用法：powershell -ExecutionPolicy Bypass -File sql/red-blue-case/export-sql.ps1
-# 连接参数：优先取环境变量 MYSQL_HOST / MYSQL_PORT / MYSQL_USER / MYSQL_PASSWORD，
-#           库名取 AIRPOWER_DB_NAME（默认 airpower_assessment）；密码未提供时交互输入。
+﻿# 定位：红蓝对抗案例库（物理库 airpower_assessment）+ 元数据库配置的 SQL 一键同步工具。
+# 作用：数据库结构或数据变化后，运行本脚本重新导出四个脚本，供 git 提交，避免"改了库没同步脚本"。
+#   01-schema.sql                 建库脚本（22 张表结构）
+#   02-data-airpower.sql          案例表数据（airpower_*）
+#   03-data-mock-situation.sql    态势演示表数据（mock_*）
+#   04-data-admin-config.sql      元数据库 assessment 的配置数据（数据集/指标/注解/同义词/MCP/数据源）
+# 用法：
+#   powershell -ExecutionPolicy Bypass -File sql/red-blue-case/export-sql.ps1
+#   powershell -ExecutionPolicy Bypass -File sql/red-blue-case/export-sql.ps1 -UseDocker -Container assessment-mysql
+# 连接参数：参数 > 环境变量（MYSQL_HOST/PORT/USER/PASSWORD、AIRPOWER_DB_NAME）> 默认值。
+# 说明：本机没有 mysql/mysqldump 客户端时自动改用 Docker（容器内执行 mysqldump，输出重定向到宿主文件）。
 
 [CmdletBinding()]
 param(
@@ -12,7 +16,10 @@ param(
     [int]$Port = 0,
     [string]$User = "",
     [string]$Password = "",
-    [string]$DbName = ""
+    [string]$DbName = "",
+    [string]$AdminDbName = "assessment",
+    [switch]$UseDocker,
+    [string]$Container = "assessment-mysql"
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,7 +38,7 @@ if (-not $Password) {
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
 }
 
-# ── 定位 mysql / mysqldump（PATH 找不到时自动扫描 MySQL 安装目录） ──
+# ── 定位 mysql / mysqldump；找不到就走 Docker ──
 function Find-MySqlTool([string]$Name) {
     $cmd = Get-Command $Name -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
@@ -44,77 +51,153 @@ function Find-MySqlTool([string]$Name) {
             Select-Object -First 1
         if ($hit) { return $hit.FullName }
     }
-    throw "未找到 $Name.exe，请安装 MySQL 客户端或将 MySQL bin 目录加入 PATH。"
+    throw "未找到 $Name.exe"
 }
 
-$mysqlExe = Find-MySqlTool "mysql"
-$dumpExe = Find-MySqlTool "mysqldump"
+$useDockerMode = [bool]$UseDocker
+$mysqlExe = $null
+$dumpExe = $null
+if (-not $useDockerMode) {
+    try {
+        $mysqlExe = Find-MySqlTool "mysql"
+        $dumpExe = Find-MySqlTool "mysqldump"
+    } catch {
+        $useDockerMode = $true
+    }
+}
+if ($useDockerMode) {
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+        throw "本机没有 mysql 客户端，也没有 docker，无法导出。请安装 MySQL 客户端或 Docker。"
+    }
+    Write-Host "使用 Docker 容器 $Container 执行 mysqldump" -ForegroundColor Cyan
+}
+
 $commonArgs = @("--host=$DbHost", "--port=$Port", "--user=$User", "--password=$Password", "--default-character-set=utf8mb4")
 
-# ── 读取当前库的表并按命名分组（airpower_* 归案例数据，其余归态势演示数据） ──
-$tableSql = "SELECT table_name FROM information_schema.tables WHERE table_schema='$DbName' AND table_type='BASE TABLE' ORDER BY table_name"
-$allTables = @(& $mysqlExe @commonArgs --skip-column-names --batch --execute=$tableSql)
-if ($LASTEXITCODE -ne 0) { throw "查询表清单失败（退出码 $LASTEXITCODE），请检查连接参数与库名 $DbName。" }
+# ── 统一查询入口 ──
+function Invoke-Query([string]$Sql, [string]$Database) {
+    # 原生命令会往 stderr 打警告（如 "Using a password ..."），不能当成致命错误
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+    if ($useDockerMode) {
+        $out = & docker exec $Container mysql "-u$User" "-p$Password" --default-character-set=utf8mb4 -N -B -e $Sql $Database 2>$null
+    } else {
+        $out = & $mysqlExe @commonArgs --skip-column-names --batch --execute=$Sql $Database 2>$null
+    }
+    if ($LASTEXITCODE -ne 0) { throw "查询失败（数据库 $Database）：$Sql" }
+    return @($out | Where-Object { $_ -ne $null -and $_ -ne "" })
+    } finally { $ErrorActionPreference = $prev }
+}
+
+# ── 统一导出入口：mysqldump 输出直接重定向到文件 ──
+function Invoke-Dump([string]$Database, [string[]]$Extra, [string[]]$Tables, [string]$Target) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+    if (Test-Path $Target) { Remove-Item $Target -Force }
+    if ($useDockerMode) {
+        $tablePart = if ($Tables.Count -gt 0) { " " + ($Tables -join " ") } else { "" }
+        $cmd = "docker exec $Container mysqldump -u$User -p$Password --default-character-set=utf8mb4 " +
+               ($Extra -join " ") + " $Database" + $tablePart + " > `"$Target`""
+        & cmd /c $cmd 2>$null | Out-Null
+    } else {
+        $dumpArgs = @($commonArgs) + $Extra + @($Database) + $Tables
+        & $dumpExe @dumpArgs "--result-file=$Target" 2>$null | Out-Null
+    }
+    if ($LASTEXITCODE -ne 0) { throw "导出失败（数据库 $Database）：$($Extra -join ' ')" }
+    if (-not (Test-Path $Target) -or (Get-Item $Target).Length -eq 0) {
+        throw "导出结果为空：$Target"
+    }
+    } finally { $ErrorActionPreference = $prev }
+}
+
+# ── 读取表清单并分组 ──
+$allTables = Invoke-Query "SELECT table_name FROM information_schema.tables WHERE table_schema='$DbName' AND table_type='BASE TABLE' ORDER BY table_name" "information_schema"
 if (-not $allTables) { throw "数据库 $DbName 中没有表，请确认库名与连接参数。" }
 $caseTables = @($allTables | Where-Object { $_ -like "airpower_*" })
 $demoTables = @($allTables | Where-Object { $_ -notlike "airpower_*" })
+
+# 元数据库只导出配置类表，含密钥的 ass_llm_config 与会话类表一律不导出
+$adminCandidates = @(
+    "ass_database_config", "ass_driver", "ass_dataset", "ass_indicator",
+    "ass_field_annotation", "ass_field_synonym", "ass_mcp_tool", "ass_map_service_config"
+)
+$adminTables = @()
+foreach ($t in $adminCandidates) {
+    $hit = Invoke-Query "SELECT table_name FROM information_schema.tables WHERE table_schema='$AdminDbName' AND table_name='$t'"
+    if ($hit) { $adminTables += $t }
+}
 
 $stamp = Get-Date -Format "yyyy-MM-dd HH:mm"
 $headers = @{
     "01-schema.sql"              = @(
         "-- 定位：红蓝对抗案例库（物理库 $DbName）的完整建库脚本，含 $($allTables.Count) 张表的表结构与注释。",
-        "-- 作用：在空 MySQL 实例上重建业务库；不含业务数据，不涉及系统元数据库 assessment。",
+        "-- 作用：在空 MySQL 实例上重建业务库；不含业务数据，不涉及系统元数据库 $AdminDbName。",
         "-- 执行顺序：01-schema.sql → 02-data-airpower.sql → 03-data-mock-situation.sql",
         "-- 生成时间：$stamp（由 export-sql.ps1 从当前库导出，排序规则统一为 utf8mb4_0900_ai_ci）。"
     )
     "02-data-airpower.sql"       = @(
-        "-- 定位：红蓝对抗案例库中的红蓝对抗业务表数据（$($caseTables.Count) 张，含基地/案例/日度事实/雷达保障等）。",
+        "-- 定位：红蓝对抗案例库中的案例业务表数据（$($caseTables.Count) 张：案例/基地/日度事实/雷达保障）。",
         "-- 作用：配合 01-schema.sql 恢复案例数据；执行前需先执行 01-schema.sql。",
         "-- 生成时间：$stamp。"
     )
     "03-data-mock-situation.sql" = @(
-        "-- 定位：红蓝对抗案例库中的态势演示表数据（$($demoTables.Count) 张，原 mock_situation 库已并入本库）。",
-        "-- 作用：配合 01-schema.sql 恢复态势演示数据（飞机/机型/航迹/事件/目标/范围圈等）；执行前需先执行 01-schema.sql。",
+        "-- 定位：红蓝对抗案例库中的态势演示表数据（$($demoTables.Count) 张：机型/飞机/航迹/任务/侦察/打击/战损/舰船/雷达/目标/威胁）。",
+        "-- 作用：配合 01-schema.sql 恢复态势演示数据；执行前需先执行 01-schema.sql。",
+        "-- 生成时间：$stamp。"
+    )
+    "04-data-admin-config.sql"   = @(
+        "-- 定位：系统元数据库（$AdminDbName）的配置数据（$($adminTables.Count) 张：数据源/驱动/数据集/指标/字段注解/语义同义词/MCP 工具/地图服务）。",
+        "-- 作用：让新环境开箱即用地看到 22 个数据集、8 个指标、250 个字段语义与 3 个 MCP 工具。",
+        "-- 前置：$AdminDbName 库与表结构需先由 admin-service 启动时创建（ddl-auto）。",
+        "-- 不含：ass_llm_config（含大模型密钥）与 ass_chat_* 会话数据，避免密钥与隐私入库。",
         "-- 生成时间：$stamp。"
     )
 }
 
 # 写出 SQL：拼装头注释 + 统一 LF + UTF-8 无 BOM
-function Write-SqlFile([string]$source, [string]$target, [string[]]$header) {
-    $body = [IO.File]::ReadAllText($source, [Text.Encoding]::UTF8)
+function Write-SqlFile([string]$Source, [string]$Target, [string[]]$Header) {
+    $body = [IO.File]::ReadAllText($Source, [Text.Encoding]::UTF8)
     $body = $body -replace "`r`n", "`n" -replace "`r", "`n"
-    $text = (($header -join "`n") + "`n`n" + $body) -replace "`r`n", "`n"
-    [IO.File]::WriteAllText($target, $text, (New-Object Text.UTF8Encoding($false)))
+    $text = (($Header -join "`n") + "`n`n" + $body) -replace "`r`n", "`n"
+    [IO.File]::WriteAllText($Target, $text, (New-Object Text.UTF8Encoding($false)))
 }
 
 $tmp = Join-Path $env:TEMP ("rbc_export_" + [Guid]::NewGuid().ToString("N"))
 
 try {
-    # 结构：整库表结构
+    # 01 结构
     $tmpSchema = "$tmp.schema.sql"
-    & $dumpExe @commonArgs --single-transaction --routines --no-data --databases $DbName --result-file="$tmpSchema"
-    if ($LASTEXITCODE -ne 0) { throw "导出表结构失败（退出码 $LASTEXITCODE）。" }
+    Invoke-Dump $DbName @("--single-transaction", "--routines", "--no-data", "--databases") @() $tmpSchema
     Write-SqlFile $tmpSchema (Join-Path $OutDir "01-schema.sql") $headers["01-schema.sql"]
 
-    # 数据：案例表
+    # 02 案例数据
     $tmpCase = "$tmp.case.sql"
     if ($caseTables.Count -gt 0) {
-        & $dumpExe @commonArgs --single-transaction --no-create-info --complete-insert --skip-triggers $DbName @caseTables --result-file="$tmpCase"
-        if ($LASTEXITCODE -ne 0) { throw "导出案例表数据失败（退出码 $LASTEXITCODE）。" }
+        Invoke-Dump $DbName @("--single-transaction", "--no-create-info", "--complete-insert", "--skip-triggers") $caseTables $tmpCase
     } else {
         Set-Content -Path $tmpCase -Value "-- 当前库没有 airpower_* 表" -Encoding UTF8
     }
     Write-SqlFile $tmpCase (Join-Path $OutDir "02-data-airpower.sql") $headers["02-data-airpower.sql"]
 
-    # 数据：态势演示表
+    # 03 态势演示数据
     $tmpDemo = "$tmp.demo.sql"
     if ($demoTables.Count -gt 0) {
-        & $dumpExe @commonArgs --single-transaction --no-create-info --complete-insert --skip-triggers $DbName @demoTables --result-file="$tmpDemo"
-        if ($LASTEXITCODE -ne 0) { throw "导出态势演示表数据失败（退出码 $LASTEXITCODE）。" }
+        Invoke-Dump $DbName @("--single-transaction", "--no-create-info", "--complete-insert", "--skip-triggers") $demoTables $tmpDemo
     } else {
         Set-Content -Path $tmpDemo -Value "-- 当前库没有态势演示表" -Encoding UTF8
     }
     Write-SqlFile $tmpDemo (Join-Path $OutDir "03-data-mock-situation.sql") $headers["03-data-mock-situation.sql"]
+
+    # 04 元数据库配置
+    $tmpAdmin = "$tmp.admin.sql"
+    if ($adminTables.Count -gt 0) {
+        Invoke-Dump $AdminDbName @("--single-transaction", "--no-create-info", "--complete-insert", "--skip-triggers") $adminTables $tmpAdmin
+    } else {
+        Set-Content -Path $tmpAdmin -Value "-- 元数据库 $AdminDbName 中没有可导出的配置表" -Encoding UTF8
+    }
+    Write-SqlFile $tmpAdmin (Join-Path $OutDir "04-data-admin-config.sql") $headers["04-data-admin-config.sql"]
 }
 finally {
     Remove-Item "$tmp.*" -Force -ErrorAction SilentlyContinue
@@ -122,10 +205,9 @@ finally {
 
 # ── 输出摘要 ──
 Write-Host ""
-Write-Host "已从 $DbName 同步 SQL 脚本（表 $($allTables.Count) 张：案例 $($caseTables.Count) / 演示 $($demoTables.Count)）：" -ForegroundColor Green
-Get-ChildItem -Path $OutDir -Filter "0*.sql" | ForEach-Object {
-    Write-Host ("  {0}  {1:N0} 字节" -f $_.Name, $_.Length)
-}
-Write-Host ""
-Write-Host "下一步：把 sql/red-blue-case 下的改动一起提交（该目录必须纳入 git，不得加入 .gitignore）。" -ForegroundColor Yellow
-Write-Host "结构变更后还需重启 admin-service 与 interactive-page-service，使其重新读取元数据。" -ForegroundColor Yellow
+Write-Host "已同步 SQL 脚本：" -ForegroundColor Green
+Write-Host "  01-schema.sql              表结构 $($allTables.Count) 张"
+Write-Host "  02-data-airpower.sql       案例数据 $($caseTables.Count) 张"
+Write-Host "  03-data-mock-situation.sql 演示数据 $($demoTables.Count) 张"
+Write-Host "  04-data-admin-config.sql   元库配置 $($adminTables.Count) 张：$($adminTables -join ', ')"
+Write-Host "输出目录：$OutDir"

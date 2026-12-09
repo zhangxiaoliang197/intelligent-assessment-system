@@ -4,8 +4,9 @@ set -euo pipefail
 # ========================================
 # 定位：内网演示数据库（红蓝对抗案例库 airpower_assessment）一键建库导入脚本。
 # 作用：在目标 MySQL 上创建 airpower_assessment 库，并按顺序导入
-#       sql/red-blue-case 下的 01-schema.sql（16 张表结构）、
-#       02-data-airpower.sql（4 张案例表数据）、03-data-mock-situation.sql（12 张态势演示表数据）。
+#       sql/red-blue-case 下的 01-schema.sql（22 张表结构）、
+#       02-data-airpower.sql（4 张案例表数据）、03-data-mock-situation.sql（18 张态势演示表数据），
+#       以及 04-data-admin-config.sql（元数据库 assessment 的数据集/指标/字段语义/MCP 配置）。
 # 用法（在部署包根目录执行）：
 #   bash deploy/import-demo-db.sh <MYSQL_HOST> [MYSQL_USER] [MYSQL_PASSWORD]
 #   MYSQL_HOST=192.168.1.100 MYSQL_USER=root MYSQL_PASSWORD=xxx bash deploy/import-demo-db.sh
@@ -44,6 +45,7 @@ if [ ! -d "$SQL_SRC" ]; then
 fi
 
 SQL_FILES=(01-schema.sql 02-data-airpower.sql 03-data-mock-situation.sql)
+ADMIN_SQL=(04-data-admin-config.sql)
 for f in "${SQL_FILES[@]}"; do
     if [ ! -s "$SQL_SRC/$f" ]; then
         echo "ERROR: 缺少 SQL 文件 $SQL_SRC/$f"
@@ -142,7 +144,7 @@ for f in "${SQL_FILES[@]}"; do
 done
 
 echo ""
-echo "[1/3] 导入表结构（01-schema.sql）..."
+echo "[1/4] 导入表结构（01-schema.sql）..."
 mysql_create_script="$SQL_RUN_DIR/01-schema.sql"
 if [ "$USE_DOCKER" -eq 1 ]; then
     docker run --rm -i --network host -e MYSQL_PWD "$MYSQL_CLIENT_IMAGE" \
@@ -151,29 +153,50 @@ else
     mysql "${CONN_ARGS[@]}" --default-character-set=utf8mb4 < "$mysql_create_script"
 fi
 
-echo "[2/3] 导入案例数据（02-data-airpower.sql）..."
+echo "[2/4] 导入案例数据（02-data-airpower.sql）..."
 run_file "$SQL_RUN_DIR/02-data-airpower.sql" "$DB_NAME"
-echo "[3/3] 导入态势演示数据（03-data-mock-situation.sql）..."
+echo "[3/4] 导入态势演示数据（03-data-mock-situation.sql）..."
 run_file "$SQL_RUN_DIR/03-data-mock-situation.sql" "$DB_NAME"
+
+echo "[4/4] 导入系统配置（04-data-admin-config.sql → ${ADMIN_DB}）..."
+ADMIN_TABLES="$(run_sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${ADMIN_DB}';")"
+ADMIN_TABLES="${ADMIN_TABLES:-0}"
+if [ "$ADMIN_TABLES" -eq 0 ]; then
+    echo "  SKIP: 元数据库 ${ADMIN_DB} 还不存在（需先启动 admin-service 自动建表），"
+    echo "        启动后重新执行本脚本即可补导数据集/指标/字段语义/MCP 配置。"
+elif [ -s "$SQL_SRC/04-data-admin-config.sql" ]; then
+    CONFIG_ROWS="$(run_sql "SELECT COUNT(*) FROM \`${ADMIN_DB}\`.\`ass_dataset\`;" 2>/dev/null || echo "0")"
+    CONFIG_ROWS="${CONFIG_ROWS:-0}"
+    if [ "$CONFIG_ROWS" -gt 0 ]; then
+        echo "  SKIP: ${ADMIN_DB}.ass_dataset 已有 ${CONFIG_ROWS} 条记录，避免覆盖现有配置。"
+        echo "        如需重置，请先清空 ass_dataset/ass_indicator/ass_field_annotation 等表后重试。"
+    else
+        run_file "$SQL_RUN_DIR/04-data-admin-config.sql" "$ADMIN_DB"
+        echo "  已导入数据集/指标/字段语义/同义词/MCP/数据源配置。"
+    fi
+fi
 
 # ─── 导入结果校验 ───
 TABLE_COUNT="$(run_sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}';")"
 echo ""
 echo "========================================"
-echo "导入完成：${DB_NAME} 共 ${TABLE_COUNT} 张表（预期 16）"
+echo "导入完成：${DB_NAME} 共 ${TABLE_COUNT} 张表（预期 22）"
 echo "========================================"
 for t in airpower_case airpower_base airpower_case_daily airpower_radar \
          mock_aircraft mock_aircraft_type mock_track_point mock_recon_event \
-         mock_strike_event mock_target mock_mission mock_capability_range; do
+         mock_strike_event mock_target mock_mission mock_capability_range \
+         mock_daily_situation mock_enemy_threat mock_enemy_track_point \
+         mock_ship_type mock_ship_situation mock_ship_strike \
+         mock_radar_type mock_radar_situation mock_radar_strike; do
     row_count="$(run_sql "SELECT COUNT(*) FROM \`${DB_NAME}\`.\`${t}\`;" 2>/dev/null || echo "查询失败")"
     printf "  %-24s %s 行\n" "$t" "$row_count"
 done
 
 cat <<EOF
 
-下一步（管理后台完成，否则系统取不到该库数据）：
-  1. 打开 http://<服务器IP>:10086/admin → 数据源管理，新增 MySQL 数据源：
-     地址 ${MYSQL_HOST}:${MYSQL_PORT}，库名 ${DB_NAME}，账号 ${MYSQL_USER}
-  2. 数据集管理：把 ${DB_NAME} 下 16 张表注册为数据集
-  3. 字段注解：补全经纬度/时间/阵营/轨迹等角色，保存后生效
+说明：
+  - 04-data-admin-config.sql 已导入数据源、22 个数据集、8 个指标、250 个字段语义与 3 个 MCP 工具，
+    启动 admin-service 后即可在「基础管理」中看到，无需手工登记。
+  - 业务库行数：案例 4 张表 + 态势 18 张表，合计约 5,600 行。
+  - 若元数据库当时不存在，启动服务后重跑本脚本即可补导。
 EOF

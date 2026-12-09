@@ -1,11 +1,11 @@
--- 定位：红蓝对抗案例库（物理库 airpower_assessment）的完整建库脚本，含 16 张表的表结构与注释。
+-- 定位：红蓝对抗案例库（物理库 airpower_assessment）的完整建库脚本，含 22 张表的表结构与注释。
 -- 作用：在空 MySQL 实例上重建业务库；不含业务数据，不涉及系统元数据库 assessment。
 -- 执行顺序：01-schema.sql → 02-data-airpower.sql → 03-data-mock-situation.sql
--- 生成时间：2026-12-08 14:34（由 export-sql.ps1 从当前库导出，排序规则统一为 utf8mb4_0900_ai_ci）。
+-- 生成时间：2026-12-09 14:35（由 export-sql.ps1 从当前库导出，排序规则统一为 utf8mb4_0900_ai_ci）。
 
--- MySQL dump 10.13  Distrib 8.0.46, for Win64 (x86_64)
+-- MySQL dump 10.13  Distrib 8.0.46, for Linux (x86_64)
 --
--- Host: 127.0.0.1    Database: airpower_assessment
+-- Host: localhost    Database: airpower_assessment
 -- ------------------------------------------------------
 -- Server version	8.0.46
 
@@ -43,6 +43,8 @@ CREATE TABLE `airpower_base` (
   `aircraft_type` varchar(50) DEFAULT NULL,
   `runway_status` varchar(20) DEFAULT NULL,
   `fuel_days` decimal(6,2) DEFAULT NULL,
+  `lng` decimal(10,6) DEFAULT NULL COMMENT '基地经度(WGS84)',
+  `lat` decimal(10,6) DEFAULT NULL COMMENT '基地纬度(WGS84)',
   `created_at` datetime DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`base_id`),
   UNIQUE KEY `uk_case_base` (`case_id`,`base_name`),
@@ -97,7 +99,7 @@ CREATE TABLE `airpower_case_daily` (
   UNIQUE KEY `uk_daily` (`case_id`,`stat_date`,`side`,`airbase`,`aircraft_type`),
   KEY `idx_daily_case` (`case_id`),
   KEY `idx_daily_date` (`stat_date`)
-) ENGINE=InnoDB AUTO_INCREMENT=51 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=201 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -130,20 +132,18 @@ DROP TABLE IF EXISTS `mock_aircraft`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
 CREATE TABLE `mock_aircraft` (
-  `aircraft_id` varchar(32) NOT NULL COMMENT '飞机编号',
-  `callsign` varchar(64) NOT NULL COMMENT '呼号，如 侦察机01',
-  `type_id` varchar(32) NOT NULL COMMENT '机型编号',
-  `faction` varchar(8) NOT NULL COMMENT '阵营（红方/蓝方）；我方即红方（大陆方），蓝方为敌方',
-  `squadron` varchar(64) DEFAULT NULL COMMENT '所属中队',
-  `base_name` varchar(64) DEFAULT NULL COMMENT '驻扎基地',
-  `home_lng` decimal(10,6) DEFAULT NULL COMMENT '驻场经度',
-  `home_lat` decimal(10,6) DEFAULT NULL COMMENT '驻场纬度',
-  `status` varchar(16) NOT NULL DEFAULT '在役' COMMENT '状态：在役/战损/维修',
-  `commission_date` date DEFAULT NULL COMMENT '列装日期',
-  PRIMARY KEY (`aircraft_id`),
-  KEY `idx_ac_type` (`type_id`),
-  KEY `idx_ac_faction` (`faction`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='飞机档案';
+  `aircraft_id` varchar(32) NOT NULL,
+  `callsign` varchar(64) DEFAULT NULL,
+  `type_id` varchar(16) DEFAULT NULL,
+  `faction` varchar(16) DEFAULT NULL,
+  `squadron` varchar(64) DEFAULT NULL,
+  `base_name` varchar(64) DEFAULT NULL,
+  `home_lng` decimal(10,6) DEFAULT NULL,
+  `home_lat` decimal(10,6) DEFAULT NULL,
+  `status` varchar(16) DEFAULT NULL,
+  `commission_date` date DEFAULT NULL,
+  PRIMARY KEY (`aircraft_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -154,21 +154,20 @@ DROP TABLE IF EXISTS `mock_aircraft_type`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
 CREATE TABLE `mock_aircraft_type` (
-  `type_id` varchar(32) NOT NULL COMMENT '机型编号',
-  `type_name` varchar(64) NOT NULL COMMENT '机型名称（模糊命名）',
-  `faction` varchar(8) NOT NULL COMMENT '阵营（红方/蓝方）；我方即红方（大陆方），蓝方为敌方',
-  `category` varchar(32) NOT NULL COMMENT '类别：侦察机/预警机/无人攻击机/无人侦察机',
-  `max_speed_kmh` int NOT NULL COMMENT '最大速度 km/h',
-  `cruise_speed_kmh` int NOT NULL COMMENT '巡航速度 km/h',
-  `max_altitude_m` int NOT NULL COMMENT '最大升限 m',
-  `max_range_km` int NOT NULL COMMENT '最大航程 km',
-  `recon_radius_km` int DEFAULT '0' COMMENT '侦察半径 km',
-  `strike_radius_km` int DEFAULT '0' COMMENT '打击半径 km',
-  `combat_load_kg` int DEFAULT '0' COMMENT '最大载弹量 kg',
-  `crew` int DEFAULT '1' COMMENT '机组人数',
-  PRIMARY KEY (`type_id`),
-  KEY `idx_type_faction` (`faction`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='机型档案（虚构模糊命名）';
+  `type_id` varchar(16) NOT NULL,
+  `type_name` varchar(64) DEFAULT NULL,
+  `faction` varchar(16) DEFAULT NULL,
+  `category` varchar(32) DEFAULT NULL,
+  `max_speed_kmh` int DEFAULT NULL,
+  `cruise_speed_kmh` int DEFAULT NULL,
+  `max_altitude_m` int DEFAULT NULL,
+  `max_range_km` int DEFAULT NULL,
+  `recon_radius_km` int DEFAULT NULL,
+  `strike_radius_km` int DEFAULT NULL,
+  `combat_load_kg` int DEFAULT NULL,
+  `crew` int DEFAULT NULL,
+  PRIMARY KEY (`type_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -179,22 +178,22 @@ DROP TABLE IF EXISTS `mock_battle_damage`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
 CREATE TABLE `mock_battle_damage` (
-  `damage_id` varchar(32) NOT NULL COMMENT '战损编号',
-  `aircraft_id` varchar(32) NOT NULL COMMENT '飞机编号',
-  `aircraft_name` varchar(64) NOT NULL COMMENT '飞机呼号',
-  `faction` varchar(8) NOT NULL COMMENT '阵营（红方/蓝方）；我方即红方（大陆方），蓝方为敌方',
-  `mission_id` varchar(32) DEFAULT NULL COMMENT '所属任务编号',
-  `event_time` datetime NOT NULL COMMENT '战损时间',
-  `event_lng` decimal(10,6) NOT NULL COMMENT '事件地点经度',
-  `event_lat` decimal(10,6) NOT NULL COMMENT '事件地点纬度',
-  `damage_type` varchar(16) NOT NULL COMMENT '类型：击伤/击落/迫降/事故',
-  `severity` varchar(16) NOT NULL COMMENT '程度：轻损/中损/重损/坠毁',
-  `caused_by` varchar(32) NOT NULL COMMENT '原因：敌防空火力/空战/机械故障',
-  `confirmed` tinyint NOT NULL DEFAULT '1' COMMENT '是否确认 0/1',
+  `damage_id` varchar(32) NOT NULL,
+  `aircraft_id` varchar(32) DEFAULT NULL,
+  `aircraft_name` varchar(64) DEFAULT NULL,
+  `faction` varchar(16) DEFAULT NULL,
+  `mission_id` varchar(32) DEFAULT NULL,
+  `event_time` datetime DEFAULT NULL,
+  `event_lng` decimal(10,6) DEFAULT NULL,
+  `event_lat` decimal(10,6) DEFAULT NULL,
+  `damage_type` varchar(32) DEFAULT NULL,
+  `severity` varchar(16) DEFAULT NULL,
+  `caused_by` varchar(64) DEFAULT NULL,
+  `confirmed` tinyint DEFAULT NULL,
   PRIMARY KEY (`damage_id`),
-  KEY `idx_damage_time` (`event_time`),
-  KEY `idx_damage_faction` (`faction`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='战损记录（含我方红方与敌方蓝方）';
+  KEY `idx_aircraft` (`aircraft_id`),
+  KEY `idx_mission` (`mission_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -308,22 +307,92 @@ DROP TABLE IF EXISTS `mock_mission`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
 CREATE TABLE `mock_mission` (
-  `mission_id` varchar(32) NOT NULL COMMENT '任务编号',
-  `mission_name` varchar(128) NOT NULL COMMENT '任务名称',
-  `mission_type` varchar(16) NOT NULL COMMENT '类型：侦察/打击/预警/护航/巡逻',
-  `aircraft_id` varchar(32) NOT NULL COMMENT '执行飞机编号',
-  `aircraft_name` varchar(64) NOT NULL COMMENT '执行飞机呼号',
-  `faction` varchar(8) NOT NULL DEFAULT '红方' COMMENT '阵营（红方/蓝方）；我方即红方（大陆方），蓝方为敌方',
-  `target_id` varchar(32) DEFAULT NULL COMMENT '关联目标编号（打击/侦察任务）',
-  `start_time` datetime NOT NULL COMMENT '开始时间',
-  `end_time` datetime NOT NULL COMMENT '结束时间',
-  `status` varchar(16) NOT NULL DEFAULT '完成' COMMENT '状态：完成/中止/进行中',
-  `result_summary` varchar(255) DEFAULT NULL COMMENT '结果概述',
-  PRIMARY KEY (`mission_id`),
-  KEY `idx_mission_time` (`start_time`),
-  KEY `idx_mission_type` (`mission_type`),
-  KEY `idx_mission_aircraft` (`aircraft_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='飞行任务';
+  `mission_id` varchar(32) NOT NULL,
+  `mission_name` varchar(64) DEFAULT NULL,
+  `mission_type` varchar(32) DEFAULT NULL,
+  `aircraft_id` varchar(32) DEFAULT NULL,
+  `aircraft_name` varchar(64) DEFAULT NULL,
+  `faction` varchar(16) DEFAULT NULL,
+  `target_id` varchar(32) DEFAULT NULL,
+  `start_time` datetime DEFAULT NULL,
+  `end_time` datetime DEFAULT NULL,
+  `status` varchar(16) DEFAULT NULL,
+  `result_summary` varchar(200) DEFAULT NULL,
+  PRIMARY KEY (`mission_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `mock_radar_situation`
+--
+
+DROP TABLE IF EXISTS `mock_radar_situation`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `mock_radar_situation` (
+  `id` varchar(48) NOT NULL,
+  `radar_id` varchar(32) DEFAULT NULL,
+  `radar_name` varchar(64) DEFAULT NULL,
+  `radar_type` varchar(64) DEFAULT NULL,
+  `faction` varchar(16) DEFAULT NULL,
+  `record_time` datetime DEFAULT NULL,
+  `lng` decimal(10,6) DEFAULT NULL,
+  `lat` decimal(10,6) DEFAULT NULL,
+  `detect_range_km` int DEFAULT NULL,
+  `recon_range_km` int DEFAULT NULL,
+  `status` varchar(16) DEFAULT NULL,
+  `strength` int DEFAULT NULL,
+  `threat_level` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_radar` (`radar_id`),
+  KEY `idx_time` (`record_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `mock_radar_strike`
+--
+
+DROP TABLE IF EXISTS `mock_radar_strike`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `mock_radar_strike` (
+  `event_id` varchar(32) NOT NULL,
+  `radar_id` varchar(32) DEFAULT NULL,
+  `radar_name` varchar(64) DEFAULT NULL,
+  `faction` varchar(16) DEFAULT NULL COMMENT '属方（红方/蓝方）',
+  `event_time` datetime DEFAULT NULL,
+  `lng` decimal(10,6) DEFAULT NULL,
+  `lat` decimal(10,6) DEFAULT NULL,
+  `weapon_type` varchar(64) DEFAULT NULL,
+  `attacker` varchar(64) DEFAULT NULL,
+  `hit_result` varchar(32) DEFAULT NULL,
+  `damage_level` varchar(16) DEFAULT NULL,
+  `note` varchar(200) DEFAULT NULL,
+  PRIMARY KEY (`event_id`),
+  KEY `idx_radar` (`radar_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `mock_radar_type`
+--
+
+DROP TABLE IF EXISTS `mock_radar_type`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `mock_radar_type` (
+  `type_id` varchar(16) NOT NULL,
+  `type_name` varchar(64) DEFAULT NULL,
+  `faction` varchar(16) DEFAULT NULL,
+  `category` varchar(32) DEFAULT NULL,
+  `band` varchar(16) DEFAULT NULL,
+  `detect_range_km` int DEFAULT NULL,
+  `recon_range_km` int DEFAULT NULL,
+  `track_capacity` int DEFAULT NULL,
+  `mobility` varchar(16) DEFAULT NULL,
+  PRIMARY KEY (`type_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -334,21 +403,97 @@ DROP TABLE IF EXISTS `mock_recon_event`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
 CREATE TABLE `mock_recon_event` (
-  `event_id` varchar(32) NOT NULL COMMENT '事件编号',
-  `aircraft_id` varchar(32) NOT NULL COMMENT '侦察机编号',
-  `aircraft_name` varchar(64) NOT NULL COMMENT '侦察机呼号',
-  `target_id` varchar(32) DEFAULT NULL COMMENT '发现目标编号',
-  `target_name` varchar(64) DEFAULT NULL COMMENT '发现目标名称',
-  `mission_id` varchar(32) DEFAULT NULL COMMENT '所属任务编号',
-  `event_time` datetime NOT NULL COMMENT '发现时间',
-  `event_lng` decimal(10,6) NOT NULL COMMENT '发现地点经度',
-  `event_lat` decimal(10,6) NOT NULL COMMENT '发现地点纬度',
-  `confidence` tinyint NOT NULL DEFAULT '80' COMMENT '置信度 0-100',
-  `intel_summary` varchar(255) DEFAULT NULL COMMENT '情报摘要',
+  `event_id` varchar(32) NOT NULL,
+  `aircraft_id` varchar(32) DEFAULT NULL,
+  `aircraft_name` varchar(64) DEFAULT NULL,
+  `target_id` varchar(32) DEFAULT NULL,
+  `target_name` varchar(64) DEFAULT NULL,
+  `mission_id` varchar(32) DEFAULT NULL,
+  `event_time` datetime DEFAULT NULL,
+  `event_lng` decimal(10,6) DEFAULT NULL,
+  `event_lat` decimal(10,6) DEFAULT NULL,
+  `confidence` tinyint DEFAULT NULL,
+  `intel_summary` varchar(200) DEFAULT NULL,
   PRIMARY KEY (`event_id`),
-  KEY `idx_recon_time` (`event_time`),
-  KEY `idx_recon_target` (`target_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='侦察发现事件';
+  KEY `idx_aircraft` (`aircraft_id`),
+  KEY `idx_target` (`target_id`),
+  KEY `idx_mission` (`mission_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `mock_ship_situation`
+--
+
+DROP TABLE IF EXISTS `mock_ship_situation`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `mock_ship_situation` (
+  `id` varchar(48) NOT NULL,
+  `ship_id` varchar(32) DEFAULT NULL,
+  `ship_name` varchar(64) DEFAULT NULL,
+  `ship_type` varchar(64) DEFAULT NULL,
+  `faction` varchar(16) DEFAULT NULL,
+  `mission_id` varchar(32) DEFAULT NULL,
+  `record_time` datetime DEFAULT NULL,
+  `lng` decimal(10,6) DEFAULT NULL,
+  `lat` decimal(10,6) DEFAULT NULL,
+  `speed_kn` decimal(6,1) DEFAULT NULL,
+  `heading_deg` int DEFAULT NULL,
+  `status` varchar(16) DEFAULT NULL,
+  `strength` int DEFAULT NULL,
+  `threat_level` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_ship` (`ship_id`),
+  KEY `idx_time` (`record_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `mock_ship_strike`
+--
+
+DROP TABLE IF EXISTS `mock_ship_strike`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `mock_ship_strike` (
+  `event_id` varchar(32) NOT NULL,
+  `ship_id` varchar(32) DEFAULT NULL,
+  `ship_name` varchar(64) DEFAULT NULL,
+  `faction` varchar(16) DEFAULT NULL COMMENT '属方（红方/蓝方）',
+  `event_time` datetime DEFAULT NULL,
+  `lng` decimal(10,6) DEFAULT NULL,
+  `lat` decimal(10,6) DEFAULT NULL,
+  `weapon_type` varchar(64) DEFAULT NULL,
+  `attacker` varchar(64) DEFAULT NULL,
+  `hit_result` varchar(32) DEFAULT NULL,
+  `damage_level` varchar(16) DEFAULT NULL,
+  `note` varchar(200) DEFAULT NULL,
+  PRIMARY KEY (`event_id`),
+  KEY `idx_ship` (`ship_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `mock_ship_type`
+--
+
+DROP TABLE IF EXISTS `mock_ship_type`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `mock_ship_type` (
+  `type_id` varchar(16) NOT NULL,
+  `type_name` varchar(64) DEFAULT NULL,
+  `faction` varchar(16) DEFAULT NULL,
+  `category` varchar(32) DEFAULT NULL,
+  `displacement_t` int DEFAULT NULL,
+  `max_speed_kn` int DEFAULT NULL,
+  `cruise_range_nm` int DEFAULT NULL,
+  `crew` int DEFAULT NULL,
+  `main_weapon` varchar(100) DEFAULT NULL,
+  `air_defense_range_km` int DEFAULT NULL,
+  PRIMARY KEY (`type_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -359,22 +504,22 @@ DROP TABLE IF EXISTS `mock_strike_event`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
 CREATE TABLE `mock_strike_event` (
-  `event_id` varchar(32) NOT NULL COMMENT '事件编号',
-  `mission_id` varchar(32) NOT NULL COMMENT '所属任务编号',
-  `aircraft_id` varchar(32) NOT NULL COMMENT '执行飞机编号',
-  `aircraft_name` varchar(64) NOT NULL COMMENT '执行飞机呼号',
-  `target_id` varchar(32) NOT NULL COMMENT '目标编号',
-  `target_name` varchar(64) NOT NULL COMMENT '目标名称',
-  `event_time` datetime NOT NULL COMMENT '打击时间',
-  `event_lng` decimal(10,6) NOT NULL COMMENT '打击点经度（目标坐标附近）',
-  `event_lat` decimal(10,6) NOT NULL COMMENT '打击点纬度',
-  `weapon_type` varchar(32) NOT NULL COMMENT '弹药类型：精确制导炸弹/防区外导弹/反辐射导弹',
-  `hit_result` varchar(16) NOT NULL COMMENT '结果：摧毁/受损/未命中',
-  `collateral_note` varchar(255) DEFAULT NULL COMMENT '毁伤评估备注',
+  `event_id` varchar(32) NOT NULL,
+  `mission_id` varchar(32) DEFAULT NULL,
+  `aircraft_id` varchar(32) DEFAULT NULL,
+  `aircraft_name` varchar(64) DEFAULT NULL,
+  `target_id` varchar(32) DEFAULT NULL,
+  `target_name` varchar(64) DEFAULT NULL,
+  `event_time` datetime DEFAULT NULL,
+  `event_lng` decimal(10,6) DEFAULT NULL,
+  `event_lat` decimal(10,6) DEFAULT NULL,
+  `weapon_type` varchar(64) DEFAULT NULL,
+  `hit_result` varchar(32) DEFAULT NULL,
+  `collateral_note` varchar(200) DEFAULT NULL,
   PRIMARY KEY (`event_id`),
-  KEY `idx_strike_time` (`event_time`),
-  KEY `idx_strike_target` (`target_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='打击事件与效果评估';
+  KEY `idx_target` (`target_id`),
+  KEY `idx_mission` (`mission_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -385,18 +530,17 @@ DROP TABLE IF EXISTS `mock_target`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
 CREATE TABLE `mock_target` (
-  `target_id` varchar(32) NOT NULL COMMENT '目标编号',
-  `target_name` varchar(64) NOT NULL COMMENT '目标名称',
-  `category` varchar(32) NOT NULL COMMENT '类别：预警雷达站/指挥所/弹药库/港口设施/机场跑道/防空阵地/通信中继站/燃油储备库',
-  `importance` tinyint NOT NULL DEFAULT '3' COMMENT '重要度 1-5 星',
-  `lng` decimal(10,6) NOT NULL COMMENT '经度',
-  `lat` decimal(10,6) NOT NULL COMMENT '纬度',
-  `defense_level` tinyint NOT NULL DEFAULT '2' COMMENT '防御等级 1-5',
-  `status` varchar(16) NOT NULL DEFAULT '完好' COMMENT '状态：完好/受损/摧毁',
-  `destroyed_time` datetime DEFAULT NULL COMMENT '摧毁/受损时间',
-  PRIMARY KEY (`target_id`),
-  KEY `idx_target_status` (`status`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='打击目标（敌方/蓝方目标）';
+  `target_id` varchar(32) NOT NULL,
+  `target_name` varchar(64) DEFAULT NULL,
+  `category` varchar(32) DEFAULT NULL,
+  `importance` int DEFAULT NULL,
+  `lng` decimal(10,6) DEFAULT NULL,
+  `lat` decimal(10,6) DEFAULT NULL,
+  `defense_level` varchar(16) DEFAULT NULL,
+  `status` varchar(16) DEFAULT NULL,
+  `destroyed_time` datetime DEFAULT NULL,
+  PRIMARY KEY (`target_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -407,26 +551,25 @@ DROP TABLE IF EXISTS `mock_track_point`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
 CREATE TABLE `mock_track_point` (
-  `id` bigint NOT NULL AUTO_INCREMENT COMMENT '自增主键',
-  `aircraft_id` varchar(32) NOT NULL COMMENT '飞机编号',
-  `aircraft_name` varchar(64) NOT NULL COMMENT '飞机呼号',
-  `faction` varchar(8) NOT NULL DEFAULT '红方' COMMENT '阵营（红方/蓝方）；我方即红方（大陆方），蓝方为敌方',
-  `mission_id` varchar(32) DEFAULT NULL COMMENT '所属任务编号',
-  `seq` int NOT NULL COMMENT '航迹点序号（升序连线）',
-  `record_time` datetime NOT NULL COMMENT '记录时间',
-  `track_lng` decimal(10,6) NOT NULL COMMENT '经度',
-  `track_lat` decimal(10,6) NOT NULL COMMENT '纬度',
-  `altitude_m` int DEFAULT NULL COMMENT '高度 m',
-  `speed_kmh` int DEFAULT NULL COMMENT '速度 km/h',
-  `heading_deg` int DEFAULT NULL COMMENT '航向 角度',
-  `vertical_rate_mps` decimal(5,1) DEFAULT NULL COMMENT '垂直速率 m/s',
-  `overlap_count` int DEFAULT '0' COMMENT '处于敌方（蓝方）火力圈数量（预计算）',
-  `threat_level` tinyint DEFAULT '0' COMMENT '威胁等级 0-4（预计算：0无/1低/2中/3高/4极高）',
+  `id` varchar(48) NOT NULL,
+  `aircraft_id` varchar(32) DEFAULT NULL,
+  `aircraft_name` varchar(64) DEFAULT NULL,
+  `faction` varchar(16) DEFAULT NULL,
+  `mission_id` varchar(32) DEFAULT NULL,
+  `seq` int DEFAULT NULL,
+  `record_time` datetime DEFAULT NULL,
+  `track_lng` decimal(10,6) DEFAULT NULL,
+  `track_lat` decimal(10,6) DEFAULT NULL,
+  `altitude_m` int DEFAULT NULL,
+  `speed_kmh` int DEFAULT NULL,
+  `heading_deg` int DEFAULT NULL,
+  `vertical_rate_mps` decimal(6,1) DEFAULT NULL,
+  `overlap_count` int DEFAULT NULL,
+  `threat_level` int DEFAULT NULL,
   PRIMARY KEY (`id`),
-  KEY `idx_tp_aircraft` (`aircraft_id`,`seq`),
-  KEY `idx_tp_time` (`record_time`),
-  KEY `idx_tp_mission` (`mission_id`)
-) ENGINE=InnoDB AUTO_INCREMENT=418 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='我方（红方）航迹点（时间序列）';
+  KEY `idx_aircraft` (`aircraft_id`),
+  KEY `idx_time` (`record_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -442,4 +585,4 @@ CREATE TABLE `mock_track_point` (
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
--- Dump completed on 2026-12-08 14:34:19
+-- Dump completed on 2026-12-09 14:35:26

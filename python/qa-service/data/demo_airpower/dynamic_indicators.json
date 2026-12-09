@@ -1,0 +1,48 @@
+{
+  "dyn_82541609": {
+    "name": "战损率",
+    "unit": "%",
+    "kind": "numeric",
+    "agg": "ratio",
+    "dynamic": true,
+    "numerator": "losses",
+    "denominator": "sorties",
+    "scale": 100.0,
+    "keywords": [
+      "战损率",
+      "战损",
+      "损失率",
+      "红方战损"
+    ]
+  },
+  "dyn_77177852": {
+    "name": "雷达保障时长中位数",
+    "unit": "小时",
+    "kind": "numeric",
+    "agg": "median",
+    "dynamic": true,
+    "field": "radar_hours",
+    "keywords": [
+      "雷达保障时长中位数",
+      "雷达保障时长",
+      "雷达保障",
+      "中位数",
+      "雷达时长"
+    ]
+  },
+  "dyn_01560300": {
+    "name": "出动架次波动",
+    "unit": "架次",
+    "kind": "numeric",
+    "agg": "std",
+    "dynamic": true,
+    "field": "sorties",
+    "keywords": [
+      "出动架次波动",
+      "架次波动",
+      "出动波动",
+      "架次标准差",
+      "波动程度"
+    ]
+  }
+}
