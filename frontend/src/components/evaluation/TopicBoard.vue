@@ -445,7 +445,13 @@ function buildChartOption(block: any): any {
     xAxis: {
       type: 'category',
       data: xData,
-      axisLabel: { rotate: xData.length > 5 ? 22 : 0, fontSize: 11, color: textColor },
+      axisLabel: {
+        // 12 个分类以内全部显示，避免 ECharts 隔一个显示一个标签
+        interval: xData.length <= 12 ? 0 : 'auto',
+        rotate: xData.length > 5 ? 22 : 0,
+        fontSize: 11,
+        color: textColor,
+      },
       axisLine: { lineStyle: { color: splitColor } }
     },
     yAxis: {

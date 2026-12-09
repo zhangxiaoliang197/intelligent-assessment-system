@@ -125,6 +125,22 @@ METRICS: dict[str, dict[str, Any]] = {
         "keywords": ["雷达态势", "雷达分布", "雷达部署", "雷达位置", "雷达站分布",
                      "雷达覆盖", "覆盖范围", "探测范围", "雷达侦察范围", "雷达"],
     },
+    # ── 数量类指标（按机型/舰种/雷达类型计数，来自快照）──
+    "aircraft_count": {
+        "name": "飞机数量", "kind": "count", "csv": "map_aircraft.csv",
+        "count_field": "type_name", "label": "机型", "unit": "架",
+        "keywords": ["飞机数量", "各类飞机", "各型飞机", "飞机总数", "机队规模", "多少架飞机"],
+    },
+    "ship_count": {
+        "name": "舰船数量", "kind": "count", "csv": "map_ships.csv",
+        "count_field": "ship_type", "label": "舰种", "unit": "艘",
+        "keywords": ["舰船数量", "各类舰船", "各型舰船", "舰艇数量", "舰船总数", "多少艘"],
+    },
+    "radar_count": {
+        "name": "雷达数量", "kind": "count", "csv": "map_radars.csv",
+        "count_field": "radar_type", "label": "雷达类型", "unit": "部",
+        "keywords": ["雷达数量", "各类雷达", "各型雷达", "雷达总数", "多少部雷达"],
+    },
 }
 
 DIMENSIONS: dict[str, dict[str, str]] = {
@@ -354,8 +370,18 @@ def _point(name: str, lng: float, lat: float, props: dict[str, Any] | None = Non
     return point
 
 
+def _faction_key(value: str) -> str:
+    """把红方/蓝方/red/blue 统一成 red/blue，避免 CSV 英文阵营与中文阵营对不上。"""
+    text = str(value or "").strip().lower()
+    if text in ("red", "红方", "红", "我方", "己方"):
+        return "red"
+    if text in ("blue", "蓝方", "蓝", "敌方", "对方"):
+        return "blue"
+    return text
+
+
 def _match_side(faction: str, side: str) -> bool:
-    return side == "both" or faction == _SIDE_LABELS.get(side)
+    return side == "both" or _faction_key(faction) == side
 
 
 _coords_cache: dict[str, Any] = {"at": 0.0, "coords": {}}
@@ -859,6 +885,16 @@ def parse_intent(query: str) -> dict[str, Any]:
     if not intent:
         intent = _rule_intent(query)
 
+    # 数量类问题优先走数量指标：模型容易把"各类飞机数"误判成"兵力驻地/态势"
+    if any(k in query for k in ("数量", "多少", "总数", "统计", "几架", "几艘", "几部")):
+        for count_key in ("aircraft_count", "ship_count", "radar_count"):
+            spec = METRICS[count_key]
+            if any(word in query for word in spec["keywords"]):
+                intent["metric"] = count_key
+                intent["matched"] = True
+                intent["source"] = "rule"
+                break
+
     if not intent.get("metric"):
         matched, matched_source = _match_metric_any(query)
         if matched:
@@ -1045,6 +1081,24 @@ def fetch_result(intent: dict[str, Any]) -> dict[str, Any]:
         return {"kind": "numeric", "rows": values, "dimension": "side",
                 "x_field": "阵营", "y_field": "数值", "unit": spec["unit"],
                 "title": f"红蓝双方{spec['name']}对比"}
+
+    # 数量类指标：按机型/舰种/雷达类型计数
+    if spec.get("kind") == "count":
+        want_base = dimension == "base" and any(k in str(spec.get("csv")) for k in ("aircraft", "bases"))
+        count_field = "base_name" if want_base else spec["count_field"]
+        dim_key = "base" if want_base else "type"
+        counts: dict[str, int] = {}
+        for row in _load_csv(spec["csv"]):
+            if not _match_side(row.get("faction", ""), side):
+                continue
+            key = row.get(count_field) or row.get(spec["count_field"]) or "未知"
+            counts[key] = counts.get(key, 0) + 1
+        dim_label = DIMENSIONS.get(dim_key, {}).get("label", spec["label"])
+        rows = [{dim_label: name, "数值": float(cnt)}
+                for name, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+        return {"kind": "numeric", "rows": rows, "dimension": dim_key,
+                "x_field": dim_label, "y_field": "数值", "unit": spec["unit"],
+                "title": f"{_SIDE_LABELS.get(side, '')}各{dim_label}{spec['name']}"}
 
     # 机型维度的战损走真实战损表：airpower_case_daily.aircraft_type 是随机填充的，
     # 会把对方机型算进本方（曾出现"红方战损 F-16V 41 架"的错数）。
