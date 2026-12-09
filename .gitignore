@@ -86,6 +86,7 @@ assessment-offline-*.tar.gz
 内网部署*/
 内网部署*.zip
 前端结论渲染修复-*.zip
+前端结论渲染修复-*/
 # 演示视频与录制产物（体积大，不入库）
 deliverables/
 offline-deps/
