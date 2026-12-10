@@ -35,6 +35,11 @@ public class LlmConfig {
     @Column(name = "top_p")
     private Double topP;
 
+    /** 模型上下文窗口（最大输入 + 输出 token 数上限）。
+     *  为空时 Python 侧运行时按 model 名猜测兜底。模型token上限在配置模型的时候配置好，模型的token，遗留问题 */
+    @Column(name = "context_window")
+    private Integer contextWindow;
+
     @Column(name = "is_active", nullable = false)
     private Boolean isActive = false;
 
@@ -77,6 +82,8 @@ public class LlmConfig {
     public void setMaxTokens(Integer maxTokens) { this.maxTokens = maxTokens; }
     public Double getTopP() { return topP; }
     public void setTopP(Double topP) { this.topP = topP; }
+    public Integer getContextWindow() { return contextWindow; }
+    public void setContextWindow(Integer contextWindow) { this.contextWindow = contextWindow; }
     public Boolean getIsActive() { return isActive; }
     public void setIsActive(Boolean isActive) { this.isActive = isActive; }
     public LocalDateTime getCreateTime() { return createTime; }

@@ -741,6 +741,7 @@ public class AdminController {
         config.setTemperature(parseDouble(body.get("temperature"), 0.7));
         config.setMaxTokens(parseInt(body.get("maxTokens"), 2000));
         config.setTopP(parseDouble(body.get("topP"), 0.9));
+        config.setContextWindow(parseInt(body.get("contextWindow"), 16384));
         config.setIsActive(false);
         llmConfigRepo.save(config);
         return ResponseEntity.ok(Map.of("success", true, "id", config.getId(), "message", "大模型配置已保存"));
@@ -767,6 +768,7 @@ public class AdminController {
         if (body.containsKey("temperature")) config.setTemperature(parseDouble(body.get("temperature"), config.getTemperature()));
         if (body.containsKey("maxTokens")) config.setMaxTokens(parseInt(body.get("maxTokens"), config.getMaxTokens()));
         if (body.containsKey("topP")) config.setTopP(parseDouble(body.get("topP"), config.getTopP()));
+        if (body.containsKey("contextWindow")) config.setContextWindow(parseInt(body.get("contextWindow"), config.getContextWindow()));
         llmConfigRepo.save(config);
         return ResponseEntity.ok(Map.of("success", true, "message", "配置已更新"));
     }
@@ -817,7 +819,8 @@ public class AdminController {
                                 "model", config.getModel(),
                                 "temperature", config.getTemperature() != null ? config.getTemperature() : 0.7,
                                 "maxTokens", config.getMaxTokens() != null ? config.getMaxTokens() : 2000,
-                                "topP", config.getTopP() != null ? config.getTopP() : 0.9
+                                "topP", config.getTopP() != null ? config.getTopP() : 0.9,
+                                "contextWindow", config.getContextWindow() != null ? config.getContextWindow() : 16384
                         )
                 )))
                 .orElse(ResponseEntity.ok(Map.of(
@@ -830,7 +833,8 @@ public class AdminController {
                                 "model", "deepseek-chat",
                                 "temperature", 0.7,
                                 "maxTokens", 2000,
-                                "topP", 0.9
+                                "topP", 0.9,
+                                "contextWindow", 16384
                         )
                 )));
     }

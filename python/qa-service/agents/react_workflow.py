@@ -90,6 +90,8 @@ class ReactWorkflowState(TypedDict, total=False):
     # "combat_effectiveness" — 作战效能分析
     # "air_superiority" — 制空权分析
     route: str
+    route_hint: str          # 外层路由下发的执行路径，跳过内层 orchestrator 时使用
+    skip_orchestrator: bool  # True 表示由外层路由决策，不再二次判断
     query_type: str         # 原始 query_type（如 "combat_effectiveness"）
     plan: str               # 编排者制定的执行计划
     need_chart: bool
@@ -725,6 +727,26 @@ def _build_exploration_tools(db_id: str) -> dict:
 # 节点 1：编排者（Orchestrator）— 委托 orchestrator.py 专业智能体
 # ═══════════════════════════════════════════════════════════════════════════
 
+async def route_entry_node(state: ReactWorkflowState, config: RunnableConfig) -> ReactWorkflowState:
+    """按外层路由结果直接进入对应 worker。
+
+    外层路由已经完成意图识别时，跳过 ReAct 内部 orchestrator，避免二次路由；
+    未提供提示时保持旧行为，交给 orchestrator 判断。
+    """
+    if not state.get("skip_orchestrator"):
+        return state
+    route = str(state.get("route_hint") or "data_query")
+    steps = list(state.get("steps", []))
+    _add_step(
+        steps,
+        0.5,
+        "执行路径",
+        "completed",
+        detail=f"按路由计划直接进入：{route}",
+    )
+    return {**state, "route": route, "steps": steps}
+
+
 async def orchestrator_node(state: ReactWorkflowState, config: RunnableConfig) -> ReactWorkflowState:
     """编排者节点：分析问题，动态规划执行路径。
 
@@ -841,7 +863,7 @@ async def orchestrator_node(state: ReactWorkflowState, config: RunnableConfig) -
     # ══════════════════════════════════════════════════════════════════
     # 第三层：路由修正（确保有数据源时优先走 data_query）
     # ══════════════════════════════════════════════════════════════════
-    if route == "knowledge" and database_id:
+    if route == "knowledge" and database_id and not state.get("skip_orchestrator"):
         route = "data_query"
         plan = f"路由修正：已选数据源，强制走数据查询。原计划: {plan}"
 
@@ -861,6 +883,14 @@ async def orchestrator_node(state: ReactWorkflowState, config: RunnableConfig) -
 # ═══════════════════════════════════════════════════════════════════════════
 # 路由函数
 # ═══════════════════════════════════════════════════════════════════════════
+
+def route_from_entry(state: ReactWorkflowState) -> str:
+    """入口条件路由：有外层提示时直达 worker，否则交给 orchestrator。"""
+    if not state.get("skip_orchestrator"):
+        return "orchestrator"
+    route = str(state.get("route_hint") or "data_query")
+    return route_from_orchestrator({**state, "route": route})
+
 
 def route_from_orchestrator(state: ReactWorkflowState) -> str:
     """编排者之后的条件路由"""
@@ -1622,6 +1652,7 @@ def build_react_workflow_graph() -> StateGraph:
     graph = StateGraph(ReactWorkflowState)
 
     # 注册节点
+    graph.add_node("route_entry", route_entry_node)
     graph.add_node("orchestrator", orchestrator_node)
     graph.add_node("knowledge_worker", knowledge_worker_node)
     graph.add_node("combat_worker", combat_worker_node)
@@ -1629,16 +1660,22 @@ def build_react_workflow_graph() -> StateGraph:
     graph.add_node("data_worker", data_worker_node)
     graph.add_node("synthesizer", synthesizer_node)
 
-    # 声明边
-    graph.set_entry_point("orchestrator")
+    # 声明边：入口先判断是否有外层路由提示
+    graph.set_entry_point("route_entry")
 
-    # 编排者 → 条件路由到各智能体
-    graph.add_conditional_edges("orchestrator", route_from_orchestrator, {
+    worker_edges = {
         "knowledge_worker": "knowledge_worker",
         "combat_worker": "combat_worker",
         "air_worker": "air_worker",
         "data_worker": "data_worker",
+    }
+    graph.add_conditional_edges("route_entry", route_from_entry, {
+        **worker_edges,
+        "orchestrator": "orchestrator",
     })
+
+    # 编排者 → 条件路由到各智能体
+    graph.add_conditional_edges("orchestrator", route_from_orchestrator, worker_edges)
 
     # 各工作者 → 综合者 → 结束
     graph.add_edge("knowledge_worker", "synthesizer")
@@ -1666,6 +1703,8 @@ async def run_react_workflow(
     database_name: str = "",
     attachment_text: str = "",
     ontology_id: str = "",
+    route_hint: str = "",
+    skip_orchestrator: bool = False,
 ):
     """对外暴露的多智能体 ReAct 工作流入口。
 
@@ -1684,18 +1723,23 @@ async def run_react_workflow(
         database_name:数据源名称
         attachment_text: 附件文本
         ontology_id:  B 阶段：参考的本体模型ID（空串 = 用默认本体）
+        route_hint:   外层路由下发的执行路径，例如 data_query / combat_effectiveness
+        skip_orchestrator: 为 True 时跳过内层编排，直接进入 route_hint 对应的 worker
 
     Yields:
         dict: SSE 事件
     """
     initial_state: ReactWorkflowState = {
+        **_empty_state(),
         "question": question,
         "session_id": session_id,
         "database_id": database_id,
         "database_name": database_name,
         "attachment_text": attachment_text,
         "ontology_id": ontology_id,
-        **_empty_state(),
+        "route": route_hint or "knowledge",
+        "route_hint": route_hint,
+        "skip_orchestrator": skip_orchestrator,
     }
 
     config = {"configurable": {"llm_call_fn": llm_call_fn}}

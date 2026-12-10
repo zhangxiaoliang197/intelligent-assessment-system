@@ -236,6 +236,10 @@
                     <div v-if="msg.querying && !msg.content && !msg.result" class="message-loading">分析中...</div>
                     <!-- 结果展示区（SQL + 数据表格）放在建议前面 -->
                     <div v-if="msg.result && msg.result.type !== 'clarification'" class="result-section">
+                      <div v-if="msg.result.transformSpec" class="transform-badge">
+                        <el-tag size="small" type="info" effect="plain">基于上一轮结果</el-tag>
+                        <span v-if="msg.result.basedOnQuestion">原始问题：{{ msg.result.basedOnQuestion }}</span>
+                      </div>
                       <div v-if="msg.result.type === 'skill'" class="skill-result">
                         <div class="skill-result-header">
                           <div>
@@ -505,13 +509,70 @@
                           <li v-for="(ref, idx) in msg.result.knowledgeReference" :key="idx">{{ ref }}</li>
                         </ul>
                       </div>
+                      <div
+                        v-if="msg.role === 'assistant' && msg.result.rawResults && msg.result.rawResults.length"
+                        class="result-quick-actions"
+                      >
+                        <span class="quick-actions-label">继续操作</span>
+                        <el-button size="small" round @click="quickTransform(msg, '用柱状图展示以上数据')">柱状图</el-button>
+                        <el-button size="small" round @click="quickTransform(msg, '用折线图展示以上数据')">折线图</el-button>
+                        <el-button size="small" round @click="quickTransform(msg, '用表格展示以上数据')">表格</el-button>
+                        <el-button size="small" round @click="quickTransform(msg, '只看红方')">只看红方</el-button>
+                        <el-button size="small" round @click="quickTransform(msg, '前 10 条')">前 10 条</el-button>
+                      </div>
+                    </div>
+                    <!-- 失败原因与恢复动作：重试 / 澄清 / 去配置 -->
+                    <div v-if="msg.errorInfo" class="evaluation-error-card">
+                      <div class="evaluation-error-head">
+                        <el-tag size="small" :type="errorTagType(msg.errorInfo)">
+                          {{ errorCategoryLabel(msg.errorInfo) }}
+                        </el-tag>
+                        <strong>{{ msg.errorInfo.message }}</strong>
+                      </div>
+                      <p v-if="msg.errorInfo.hint" class="evaluation-error-hint">{{ msg.errorInfo.hint }}</p>
+                      <div class="evaluation-error-actions">
+                        <el-button
+                          v-if="msg.errorInfo.action === 'retry' || msg.errorInfo.recoverable"
+                          type="primary"
+                          size="small"
+                          @click="retryMessage(msg)"
+                        >
+                          重试
+                        </el-button>
+                        <el-button
+                          v-else-if="msg.errorInfo.action === 'clarify'"
+                          type="primary"
+                          size="small"
+                          @click="retryMessage(msg)"
+                        >
+                          已补充，重新发送
+                        </el-button>
+                        <el-button
+                          v-if="msg.errorInfo.action === 'fix_config'"
+                          size="small"
+                          @click="goTo('/admin')"
+                        >
+                          去配置
+                        </el-button>
+                        <el-button
+                          v-if="msg.errorInfo.detail"
+                          size="small"
+                          text
+                          @click="msg.showErrorDetail = !msg.showErrorDetail"
+                        >
+                          {{ msg.showErrorDetail ? '收起详情' : '展开详情' }}
+                        </el-button>
+                      </div>
+                      <pre v-if="msg.showErrorDetail" class="evaluation-error-detail">{{ msg.errorInfo.detail }}</pre>
                     </div>
                     <!-- MCP 参数补充：路由匹配到 MCP 工具但缺少必填参数时展示 -->
                     <div
                       v-if="msg.result?.type === 'clarification' && msg.result.clarification"
                       class="mcp-clarify"
                     >
-                      <div class="mcp-clarify-title">需要补充 MCP 参数</div>
+                      <div class="mcp-clarify-title">
+                        {{ msg.result.clarification.kind === 'mcp_arguments' ? '需要补充 MCP 参数' : '需要补充信息' }}
+                      </div>
                       <div class="mcp-clarify-question">{{ msg.result.final_answer }}</div>
                       <div
                         v-for="field in msg.result.clarification.fields"
@@ -529,6 +590,19 @@
                           end-placeholder="结束时间"
                           style="width: 100%"
                         />
+                        <el-select
+                          v-else-if="field.options && field.options.length"
+                          v-model="msg.clarifyValues[field.name]"
+                          :placeholder="field.description || '请选择'"
+                          style="width: 100%"
+                        >
+                          <el-option
+                            v-for="option in field.options"
+                            :key="typeof option === 'string' ? option : option.value"
+                            :label="typeof option === 'string' ? option : option.label"
+                            :value="typeof option === 'string' ? option : option.value"
+                          />
+                        </el-select>
                         <el-input
                           v-else
                           v-model="msg.clarifyValues[field.name]"
@@ -1686,7 +1760,9 @@ const runSend = async (query: string, clarificationPayload?: any) => {
     databaseId: selectedDataSourceId.value || '',
     databaseName: selectedDataSourceName.value,
     question: query,
-    clarifyValues: {} as Record<string, any>
+    clarifyValues: {} as Record<string, any>,
+    errorInfo: null as any,
+    showErrorDetail: false
   })
   messages.value.push(aiMessage)
 
@@ -1770,6 +1846,7 @@ const runSend = async (query: string, clarificationPayload?: any) => {
       if (data.type === 'result') {
         const result = data.result || {}
         aiMessage.querying = false
+        aiMessage.errorInfo = null
         const answerText = result.final_answer || result.summary || result.answer || '分析完成'
         // 结果卡已经包含综合结论时，正文不再重复显示同一段内容。
         aiMessage.content = result.need_conclusion === false || resultCardHasConclusion(result)
@@ -1828,7 +1905,8 @@ const runSend = async (query: string, clarificationPayload?: any) => {
       if (data.type === 'error') {
         const message = data.message || data.content || '评估流程执行失败'
         aiMessage.querying = false
-        aiMessage.content = `分析失败：${message}`
+        aiMessage.content = ''
+        aiMessage.errorInfo = data
         aiMessage.executionSteps = executionSteps.value.map(item => ({ ...item }))
         ElMessage.error(message)
       }
@@ -1871,8 +1949,18 @@ const runSend = async (query: string, clarificationPayload?: any) => {
       aiMessage.content = '本次 Skill 运行已取消。'
       aiMessage.executionSteps = executionSteps.value.map(item => ({ ...item }))
     } else {
-      aiMessage.content = '分析失败，请稍后重试'
-      ElMessage.error('分析失败：' + (error as Error).message)
+      const message = (error as Error).message || '请求失败'
+      aiMessage.content = ''
+      aiMessage.errorInfo = {
+        code: 'NETWORK_ERROR',
+        category: 'internal',
+        message: `分析失败：${message}`,
+        hint: '请检查网络连接后重试。',
+        detail: message,
+        recoverable: true,
+        action: 'retry'
+      }
+      ElMessage.error('分析失败：' + message)
     }
   } finally {
     aiMessage.querying = false
@@ -1900,9 +1988,57 @@ const sendMessage = async () => {
   await runSend(inputMessage.value.trim())
 }
 
+// ── 错误卡片：类别标签与恢复动作 ──
+const errorCategoryLabel = (info: any) => {
+  const map: Record<string, string> = {
+    input_required: '需要补充信息',
+    planning_transport: '大模型调用失败',
+    planning_invalid: '执行计划校验失败',
+    capability_unavailable: '能力不可用',
+    execution_retryable: '执行失败',
+    data_empty: '未查询到数据',
+    quality_gate: '结果质量提示',
+    internal: '系统内部错误'
+  }
+  return map[info?.category] || '分析失败'
+}
+
+const errorTagType = (info: any) => {
+  if (info?.action === 'fix_config') return 'warning'
+  if (info?.category === 'internal') return 'danger'
+  return 'info'
+}
+
+const retryMessage = (msg: any) => {
+  const question = String(msg?.question || '').trim()
+  if (!question) {
+    ElMessage.warning('无法确定重试的问题，请重新输入')
+    return
+  }
+  runSend(question)
+}
+
+const quickTransform = (msg: any, instruction: string) => {
+  if (!sessionId.value) {
+    ElMessage.warning('当前会话尚未建立，请先提问获取数据')
+    return
+  }
+  if (!msg?.result?.rawResults?.length) {
+    ElMessage.warning('上一轮结果没有可操作的数据')
+    return
+  }
+  runSend(instruction)
+}
+
 const submitMcpClarification = (msg: any) => {
   const clarification = msg.result?.clarification
   if (!clarification) return
+  // 非 MCP 澄清（缺数据源、缺上一轮结果等）：补充后直接重发原问题
+  if (clarification.kind && clarification.kind !== 'mcp_arguments') {
+    const original = clarification.originalQuestion || msg.question || ''
+    runSend(original)
+    return
+  }
   const args: Record<string, any> = {}
   for (const field of clarification.fields || []) {
     const raw = msg.clarifyValues?.[field.name]
@@ -3689,6 +3825,77 @@ onMounted(async () => {
     z-index: 20;
     box-shadow: -12px 0 30px rgba(15, 23, 42, 0.12);
   }
+}
+
+/* ── 结果变换与错误恢复 ── */
+.transform-badge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.result-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--el-border-color-lighter);
+}
+
+.quick-actions-label {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.evaluation-error-card {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--el-color-danger-light-7);
+  border-radius: 10px;
+  background: var(--el-color-danger-light-9);
+}
+
+.evaluation-error-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.evaluation-error-head strong {
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--el-text-color-primary);
+}
+
+.evaluation-error-hint {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.evaluation-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.evaluation-error-detail {
+  margin: 10px 0 0;
+  padding: 10px;
+  max-height: 220px;
+  overflow: auto;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--el-fill-color-light);
+  border-radius: 8px;
+  color: var(--el-text-color-secondary);
 }
 
 @media (max-width: 760px) {

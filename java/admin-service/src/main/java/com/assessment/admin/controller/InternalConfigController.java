@@ -55,6 +55,7 @@ public class InternalConfigController {
         data.put("temperature", active.getTemperature() == null ? 0.7 : active.getTemperature());
         data.put("maxTokens", active.getMaxTokens() == null ? 2000 : active.getMaxTokens());
         data.put("topP", active.getTopP() == null ? 0.9 : active.getTopP());
+        data.put("contextWindow", active.getContextWindow());
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .body(Map.of("success", true, "data", data));
@@ -69,6 +70,7 @@ public class InternalConfigController {
         data.put("temperature", 0.7);
         data.put("maxTokens", 2000);
         data.put("topP", 0.9);
+        data.put("contextWindow", 16384);
         return data;
     }
 

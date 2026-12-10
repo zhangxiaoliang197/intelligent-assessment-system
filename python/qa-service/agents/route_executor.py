@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -22,6 +23,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator
 
+from agents.errors import (
+    ACTION_RETRY,
+    EvaluationError,
+    EXECUTION_RETRYABLE,
+)
 from agents.event_protocol import result_event, step_event
 from agents.intent_router import (
     RouteContext,
@@ -37,10 +43,12 @@ from agents.intent_router import (
 from agents.route_assembler import (
     RouteAssemblyError,
     assemble_route_result,
+    build_direct_answer_messages,
     build_direct_result,
     detect_conflicts,
     extract_observations,
     extract_observations_with_llm,
+    generate_direct_answer,
 )
 from agents.tool_registry import get_tool
 
@@ -49,8 +57,12 @@ logger = logging.getLogger("evaluation.route_executor")
 # 允许自动重试的只读能力；MCP 具有外部副作用，固定不重试
 _READ_ONLY_TOOLS = {
     "knowledge_qa",
+    "direct_answer",
     "metric_query",
     "data_query",
+    "combat_effectiveness",
+    "air_superiority",
+    "result_transform",
     "skill_run",
     "ontology_trace",
     "ontology_attribution",
@@ -59,8 +71,8 @@ _READ_ONLY_TOOLS = {
 _MAX_LLM_EXTRACTIONS = 2
 
 
-class RouteExecutionError(RuntimeError):
-    """路由执行失败，入口应返回明确错误而不是回退整条链路。"""
+class RouteExecutionError(EvaluationError):
+    """路由执行失败，携带步骤信息和已完成步骤，入口直接展示。"""
 
     def __init__(
         self,
@@ -71,8 +83,20 @@ class RouteExecutionError(RuntimeError):
         reason: str = "",
         retries: int = 0,
         completed: list[str] | None = None,
+        partial_result: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(message)
+        super().__init__(
+            code="ROUTE_EXECUTION_FAILED",
+            message=message,
+            category=EXECUTION_RETRYABLE,
+            recoverable=True,
+            action=ACTION_RETRY,
+            hint="请查看已完成步骤和失败原因后重试。",
+            detail=reason,
+            attempts=retries,
+            completed_steps=completed or [],
+            partial_result=partial_result,
+        )
         self.step_id = step_id
         self.tool = tool
         self.reason = reason
@@ -213,24 +237,65 @@ async def run_evaluation_router(
     )
 
     if not plan.needs_tools:
+        # 第二段：路由阶段只负责判定与概述，完整回答单独生成。
+        # 路由输出被约束为纯 JSON，换行与 Markdown 会被压缩成一整段，
+        # 因此必须再调用一次不带 JSON 约束的大模型来组织排版。
+        yield step_event(
+            {
+                "step": "route-answer",
+                "description": "生成说明性回答",
+                "status": "in_progress",
+                "detail": "正在按结构化格式整理回答...",
+                "progress": 20,
+            },
+            session_id=ctx.session_id,
+        )
+        draft = plan.final_answer.strip()
+        answer = ""
+        try:
+            answer = await generate_direct_answer(ctx, plan, ctx.llm_call_fn)
+        except Exception as exc:
+            logger.warning("说明性回答二次生成失败，回退路由草稿：%s", _error_text(exc))
+        generated = bool(answer)
+        if not answer:
+            answer = draft or "本次未能生成回答，请重试。"
+        plan.final_answer = answer
+        yield step_event(
+            {
+                "step": "route-answer",
+                "description": "生成说明性回答",
+                "status": "completed",
+                "detail": (
+                    "回答已按结构化格式生成"
+                    if generated
+                    else "回答生成失败，已返回路由概述"
+                ),
+                "progress": 100,
+            },
+            session_id=ctx.session_id,
+        )
         result = build_direct_result(ctx, plan)
         _attach_schema_context(result, ctx)
         yield result_event(
             result,
-            plan.final_answer,
+            answer,
             session_id=ctx.session_id,
         )
         return
 
     deadline = time.monotonic() + _budget_seconds(ctx)
     outcomes: dict[str, StepOutcome] = {}
+    last_error: RouteExecutionError | None = None
 
     for step in plan.steps:
         if time.monotonic() >= deadline:
-            raise RouteExecutionError(
+            last_error = RouteExecutionError(
                 "路由整体执行超时",
                 completed=_completed_labels(outcomes),
             )
+            if _completed_labels(outcomes):
+                break
+            raise last_error
 
         yield step_event(
             {
@@ -261,13 +326,16 @@ async def run_evaluation_router(
                 },
                 session_id=ctx.session_id,
             )
-            raise RouteExecutionError(
+            last_error = RouteExecutionError(
                 f"步骤 {step.id}（{_tool_label(step.tool)}）无法执行：{dependency_error}",
                 step_id=step.id,
                 tool=step.tool,
                 reason=dependency_error,
                 completed=_completed_labels(outcomes),
             )
+            if _completed_labels(outcomes):
+                break
+            raise last_error
 
         try:
             bound_input = _apply_bind(step.input, step.bind, outcomes)
@@ -283,13 +351,16 @@ async def run_evaluation_router(
                 },
                 session_id=ctx.session_id,
             )
-            raise RouteExecutionError(
+            last_error = RouteExecutionError(
                 f"步骤 {step.id}（{_tool_label(step.tool)}）参数绑定失败：{reason}",
                 step_id=step.id,
                 tool=step.tool,
                 reason=reason,
                 completed=_completed_labels(outcomes),
-            ) from exc
+            )
+            if _completed_labels(outcomes):
+                break
+            raise last_error from exc
 
         outcome: StepOutcome | None = None
         try:
@@ -312,15 +383,21 @@ async def run_evaluation_router(
                     },
                     session_id=ctx.session_id,
                 )
+            last_error = exc
+            if _completed_labels(outcomes):
+                break
             raise
 
         if outcome is None:
-            raise RouteExecutionError(
+            last_error = RouteExecutionError(
                 f"步骤 {step.id}（{_tool_label(step.tool)}）未返回结果",
                 step_id=step.id,
                 tool=step.tool,
                 completed=_completed_labels(outcomes),
             )
+            if _completed_labels(outcomes):
+                break
+            raise last_error
 
         outcomes[step.id] = outcome
         if outcome.status == "completed":
@@ -350,13 +427,15 @@ async def run_evaluation_router(
         outcome for outcome in outcomes.values() if outcome.status == "completed"
     ]
     if not completed:
+        if last_error:
+            raise last_error
         raise RouteExecutionError(
             "所有能力均未产生可用结果",
             completed=_completed_labels(outcomes),
         )
 
     if time.monotonic() >= deadline:
-        raise RouteExecutionError(
+        last_error = last_error or RouteExecutionError(
             "路由整体执行超时",
             completed=_completed_labels(outcomes),
         )
@@ -364,7 +443,7 @@ async def run_evaluation_router(
     conflicts = detect_conflicts(observations)
 
     if time.monotonic() >= deadline:
-        raise RouteExecutionError(
+        last_error = last_error or RouteExecutionError(
             "路由整体执行超时",
             completed=_completed_labels(outcomes),
         )
@@ -430,6 +509,17 @@ async def run_evaluation_router(
         },
         session_id=ctx.session_id,
     )
+    if last_error:
+        result["partial"] = True
+        result["failedStep"] = last_error.step_id
+        result["failedTool"] = _tool_label(last_error.tool) if last_error.tool else ""
+        result["failedReason"] = (last_error.reason or str(last_error))[:300]
+        result["completedSteps"] = _completed_labels(outcomes)
+        if not result.get("final_answer"):
+            result["final_answer"] = (
+                "已完成部分分析，但有步骤失败："
+                + str(result["failedReason"])
+            )
     _attach_schema_context(result, ctx)
     yield result_event(
         result,
@@ -581,6 +671,49 @@ async def _adapter_knowledge(
     )
 
 
+async def _adapter_direct_answer(
+    step: RouteStep,
+    inputs: dict[str, Any],
+    ctx: RouteContext,
+    outcomes: dict[str, StepOutcome],
+) -> AsyncGenerator[Any, None]:
+    """说明性回答适配器。
+
+    只依据数据源语义摘要生成结构化说明，不生成也不执行 SQL；
+    与“直接回答”分支共用同一套提示词，保证排版一致。
+    """
+    question = str(inputs.get("question") or ctx.question).strip()
+    system_prompt, user_message = build_direct_answer_messages(ctx, question)
+    llm_call_fn = ctx.llm_call_fn
+    if llm_call_fn is None:
+        raise RouteStepError("未配置大模型调用函数，无法生成说明性回答", retryable=False)
+
+    result = llm_call_fn(system_prompt, user_message)
+    if inspect.isawaitable(result):
+        result = await result
+    answer = str(result or "").strip()
+    if not answer:
+        raise RouteStepError("说明性回答为空", retryable=True)
+
+    payload = {
+        "type": "general",
+        "final_answer": answer,
+        "analysis": answer,
+        "intent": "说明性回答",
+        "query_type": "route_direct",
+        "need_conclusion": True,
+    }
+    yield _OutcomeWrapper(
+        StepOutcome(
+            step_id=step.id,
+            tool=step.tool,
+            status="completed",
+            summary=answer,
+            result=payload,
+        )
+    )
+
+
 async def _adapter_metric(
     step: RouteStep,
     inputs: dict[str, Any],
@@ -626,13 +759,15 @@ async def _adapter_metric(
     )
 
 
-async def _adapter_data_query(
+async def _run_react_route(
     step: RouteStep,
     inputs: dict[str, Any],
     ctx: RouteContext,
-    outcomes: dict[str, StepOutcome],
+    *,
+    route_hint: str,
+    label: str,
 ) -> AsyncGenerator[Any, None]:
-    """通用数据查询适配器，消费 ReAct 工作流事件。"""
+    """执行 ReAct 子工作流，跳过内层 orchestrator，只做指定能力。"""
     from agents.react_workflow import run_react_workflow
 
     question = str(inputs.get("question") or ctx.question).strip()
@@ -646,6 +781,8 @@ async def _adapter_data_query(
         database_name=ctx.database_name,
         attachment_text=ctx.attachment_text,
         ontology_id=ctx.ontology_id,
+        route_hint=route_hint,
+        skip_orchestrator=True,
     ):
         event_type = event.get("type")
         if event_type == "step":
@@ -654,7 +791,7 @@ async def _adapter_data_query(
             captured = event
         elif event_type == "error":
             raise RouteStepError(
-                str(event.get("message") or "数据查询失败"),
+                str(event.get("message") or f"{label}失败"),
                 retryable=True,
             )
 
@@ -664,7 +801,7 @@ async def _adapter_data_query(
                 step_id=step.id,
                 tool=step.tool,
                 status="empty",
-                summary="数据查询未返回结果",
+                summary=f"{label}未返回结果",
             )
         )
         return
@@ -696,7 +833,7 @@ async def _adapter_data_query(
     failure_reason = _data_query_failure_reason(result)
     if failure_reason:
         raise RouteStepError(
-            f"数据查询未生成有效 SQL，查询未执行：{failure_reason[:200]}",
+            f"{label}未生成有效 SQL，查询未执行：{failure_reason[:200]}",
             retryable=True,
         )
 
@@ -705,7 +842,74 @@ async def _adapter_data_query(
             step_id=step.id,
             tool=step.tool,
             status="completed",
-            summary=final_answer or "数据查询完成",
+            summary=final_answer or f"{label}完成",
+            result=result,
+        )
+    )
+
+
+async def _adapter_data_query(
+    step: RouteStep,
+    inputs: dict[str, Any],
+    ctx: RouteContext,
+    outcomes: dict[str, StepOutcome],
+) -> AsyncGenerator[Any, None]:
+    """通用数据查询适配器，按数据探索路径执行。"""
+    async for event in _run_react_route(
+        step, inputs, ctx, route_hint="data_query", label="数据查询"
+    ):
+        yield event
+
+
+async def _adapter_combat_effectiveness(
+    step: RouteStep,
+    inputs: dict[str, Any],
+    ctx: RouteContext,
+    outcomes: dict[str, StepOutcome],
+) -> AsyncGenerator[Any, None]:
+    """作战效能分析适配器，直接进入 combat worker。"""
+    async for event in _run_react_route(
+        step, inputs, ctx, route_hint="combat_effectiveness", label="作战效能分析"
+    ):
+        yield event
+
+
+async def _adapter_air_superiority(
+    step: RouteStep,
+    inputs: dict[str, Any],
+    ctx: RouteContext,
+    outcomes: dict[str, StepOutcome],
+) -> AsyncGenerator[Any, None]:
+    """制空权分析适配器，直接进入 air worker。"""
+    async for event in _run_react_route(
+        step, inputs, ctx, route_hint="air_superiority", label="制空权分析"
+    ):
+        yield event
+
+
+async def _adapter_result_transform(
+    step: RouteStep,
+    inputs: dict[str, Any],
+    ctx: RouteContext,
+    outcomes: dict[str, StepOutcome],
+) -> AsyncGenerator[Any, None]:
+    """结果变换适配器，只操作上一轮结果，不重新查库。"""
+    from agents.result_transform import run_result_transform
+
+    previous = ctx.previous_result
+    if not previous:
+        raise RouteStepError("没有可操作的上一轮结果", retryable=False)
+    question = str(inputs.get("question") or ctx.question).strip()
+    try:
+        result = await run_result_transform(question, previous, ctx.llm_call_fn)
+    except EvaluationError as exc:
+        raise RouteStepError(exc.message, retryable=False) from exc
+    yield _OutcomeWrapper(
+        StepOutcome(
+            step_id=step.id,
+            tool=step.tool,
+            status="completed",
+            summary=str(result.get("final_answer") or "已基于上一轮结果完成变换"),
             result=result,
         )
     )
@@ -941,8 +1145,12 @@ async def _adapter_mcp(
 
 _ADAPTERS = {
     "knowledge_qa": _adapter_knowledge,
+    "direct_answer": _adapter_direct_answer,
     "metric_query": _adapter_metric,
     "data_query": _adapter_data_query,
+    "combat_effectiveness": _adapter_combat_effectiveness,
+    "air_superiority": _adapter_air_superiority,
+    "result_transform": _adapter_result_transform,
     "skill_run": _adapter_skill,
     "ontology_trace": _adapter_ontology_trace,
     "ontology_attribution": _adapter_ontology_attribution,
@@ -1115,14 +1323,6 @@ def _enum_from_description(prop: Any) -> list[str]:
     return [item.strip() for item in parts if item.strip()]
 
 
-def _resolve_mcp_date(question: str) -> str:
-    """问题里的日期优先；没有时用 EVALUATION_MCP_DEFAULT_DATE（默认数据档期）。"""
-    date = _first_date(question)
-    if date:
-        return date
-    return os.getenv("EVALUATION_MCP_DEFAULT_DATE", "2026-07-16").strip() or "2026-07-16"
-
-
 _EQUIPMENT_WORDS = ("歼击机", "战斗机", "轰炸机", "无人机", "预警机", "运输机", "直升机", "侦察机", "加油机")
 
 # 部分工具的参数没有在 schema/描述里声明枚举，按字段名给领域默认值
@@ -1173,42 +1373,51 @@ def _complete_mcp_arguments(
             continue
 
         if enum:
-            picked = next((value for value in enum if value in question), enum[0])
-            completed[name] = [picked] if isinstance(prop.get("items"), dict) else picked
+            # 只填问题里真实出现的枚举值；没有命中就交给用户澄清，不猜第一个
+            picked = next((value for value in enum if value in question), "")
+            if picked:
+                completed[name] = [picked] if isinstance(prop.get("items"), dict) else picked
             continue
 
         if name == "timeRanges":
-            date = _resolve_mcp_date(question)
-            if not date:
-                raise RouteStepError(
-                    "调用该 MCP 工具需要时间范围，请在问题里补充日期（例如 2026-07-16）",
-                    retryable=False,
-                )
-            completed[name] = [{"startTime": f"{date} 08:00:00", "stopTime": f"{date} 20:00:00"}]
+            # 问题里没有日期就不自动补默认档期，避免静默使用错误时间窗
+            date = _first_date(question)
+            if date:
+                completed[name] = [{"startTime": f"{date} 08:00:00", "stopTime": f"{date} 20:00:00"}]
             continue
 
         if name == "equipmentTypes":
-            completed[name] = _pick_equipment_types(question) or ["歼击机"]
+            types = _pick_equipment_types(question)
+            if types:
+                completed[name] = types
             continue
 
         if name == "equipmentNames":
             types = _pick_equipment_types(question)
-            completed[name] = [f"{types[0]}01" if types else "歼击机01"]
+            if types:
+                completed[name] = [f"{types[0]}01"]
             continue
 
-        # 数组型字符串参数：优先用描述里的枚举，再退回问题里的词/领域默认值
+        # 数组型字符串参数：只使用问题里出现的描述枚举或默认值，不凭空补
         if str(prop.get("type") or "") == "array":
             desc_enum = _enum_from_description(prop)
             if desc_enum:
-                picked = next((value for value in desc_enum if value in question), desc_enum[0])
-                completed[name] = [picked]
+                picked = next((value for value in desc_enum if value in question), "")
+                if picked:
+                    completed[name] = [picked]
                 continue
-            if name in _MCP_PARAM_DEFAULTS:
-                completed[name] = list(_MCP_PARAM_DEFAULTS[name])
+            defaults = _MCP_PARAM_DEFAULTS.get(name)
+            if defaults:
+                matched = [value for value in defaults if value in question]
+                if matched:
+                    completed[name] = matched
                 continue
 
         if str(prop.get("type") or "") == "string":
-            completed[name] = question[:60]
+            if name in ("query", "question"):
+                completed[name] = question[:60]
+            elif name in ("side", "camp") and any(word in question for word in ("红方", "蓝方")):
+                completed[name] = "红方" if "红方" in question else "蓝方"
 
     return completed
 
@@ -1275,10 +1484,20 @@ def _retryable_tool(tool: str) -> bool:
     return tool in _READ_ONLY_TOOLS
 
 
+_EXTRA_TOOL_LABELS = {
+    "result_transform": "结果变换",
+    "combat_effectiveness": "作战效能分析",
+    "air_superiority": "制空权分析",
+    "direct_answer": "说明性回答",
+}
+
+
 def _tool_label(tool: str) -> str:
     """读取能力中文名。"""
     spec = get_tool(tool)
-    return spec.display_name if spec else tool
+    if spec:
+        return spec.display_name
+    return _EXTRA_TOOL_LABELS.get(tool, tool)
 
 
 def _clarification_result(ctx: RouteContext, exc: RouteClarificationRequired) -> dict[str, Any]:

@@ -71,10 +71,10 @@ class SwitchTest(unittest.TestCase):
 class PlanParseTest(unittest.TestCase):
     """计划解析测试。"""
 
-    def test_plain_text_is_direct_answer(self):
-        plan = _parse_plan("这是一个不需要工具的直接回答")
-        self.assertFalse(plan.needs_tools)
-        self.assertEqual("这是一个不需要工具的直接回答", plan.final_answer)
+    def test_plain_text_is_not_direct_answer(self):
+        """非 JSON 输出必须报错，交给修复流程，不能当成正式回答。"""
+        with self.assertRaises(RouterPlanningError):
+            _parse_plan("这是一个不需要工具的直接回答")
 
     def test_direct_answer_json(self):
         plan = _parse_plan(

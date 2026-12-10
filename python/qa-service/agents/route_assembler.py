@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
 import logging
 import re
@@ -36,6 +37,7 @@ _PRIMARY_PRIORITY = {
     "ontology_trace": 2,
     "ontology_attribution": 2,
     "knowledge_qa": 1,
+    "direct_answer": 1,
 }
 
 # 抽取数值时跳过的技术字段，避免把 id、序号当成指标
@@ -53,6 +55,8 @@ _SKIP_KEY_PARTS = (
 
 _MAX_OBSERVATIONS = 80
 _MAX_CONFLICTS = 10
+# 单步保留的数据行上限：既要让下一轮可继续变换，又避免消息 metadata 过大
+_MAX_STEP_ROWS = 500
 
 
 class RouteAssemblyError(RuntimeError):
@@ -355,6 +359,9 @@ async def assemble_route_result(
     base.setdefault("need_conclusion", True)
 
     _merge_references(base, completed)
+    # 中间产物：每一步的 SQL、列名、数据行都保留下来，
+    # 供下一轮追问（图表变换、筛选、规划上下文）继续使用。
+    base["stepResults"] = _collect_step_results(completed)
     base["routePlan"] = build_route_plan_dict(plan, outcomes, conflicts, primary.tool)
     base["executionSummary"] = _execution_summary(completed)
 
@@ -362,6 +369,84 @@ async def assemble_route_result(
     if skill_id:
         base["executedSkillId"] = skill_id
     return base
+
+
+# ── 说明性回答：第二段生成 ────────────────────────────────────────
+# 路由阶段的输出被约束为纯 JSON，换行与 Markdown 结构会被模型压缩成一整段。
+# 因此这里再做一次独立的回答生成，专门负责排版，保证结论可读。
+_DIRECT_ANSWER_SYSTEM_PROMPT = (
+    "你是智能评估系统的说明性回答生成器，只依据给定上下文用中文回答。\n"
+    "输出要求：\n"
+    "1. 先用一句话给出总体结论，再用 ## 小标题分节"
+    "（如：数据源概况、核心数据表、分析维度、适用分析场景、注意事项）。\n"
+    "2. 要点使用 - 列表；字段清单、指标清单或对比信息使用 Markdown 表格。\n"
+    "3. 只能引用上下文中出现的表名、字段名、指标名和数值，不得编造或推断不存在的数据。\n"
+    "4. 事实必须来自上下文；建议需明确标注为建议，不得与事实混写。\n"
+    "5. 上下文未提供的数据源结构信息，必须说明无法获取，不要猜测。\n"
+    "6. 不要输出工具名、环境变量、内部 ID 等实现细节，也不要寒暄。"
+)
+
+
+def build_direct_answer_messages(
+    ctx: RouteContext,
+    question: str,
+    draft: str = "",
+) -> tuple[str, str]:
+    """构造说明性回答的 (system_prompt, user_message)。
+
+    Args:
+        ctx: 路由上下文，提供数据源语义摘要、历史与附件。
+        question: 用户问题。
+        draft: 路由阶段给出的草稿，只作为整理素材，不允许新增事实。
+
+    Returns:
+        (system_prompt, user_message) 二元组。
+    """
+    parts: list[str] = []
+    if ctx.database_name or ctx.database_id:
+        parts.append(f"当前数据源：{ctx.database_name or ctx.database_id}")
+    brief = str(ctx.cache.get("schema_summary") or "").strip()
+    parts.append(
+        "【数据源语义摘要】\n" + (brief[:6000] if brief else "未获取到数据源结构信息")
+    )
+    if ctx.history_text:
+        parts.append("【最近对话】\n" + ctx.history_text[:1500])
+    if ctx.attachment_text:
+        parts.append("【附件摘要】\n" + ctx.attachment_text[:2000])
+    if draft.strip():
+        parts.append(
+            "【路由阶段草稿（可能缺少格式，可整理但不得新增事实）】\n"
+            + draft.strip()[:2000]
+        )
+    parts.append(f"用户问题：{question}")
+    return _DIRECT_ANSWER_SYSTEM_PROMPT, "\n\n".join(parts)
+
+
+async def generate_direct_answer(
+    ctx: RouteContext,
+    plan: RoutePlan,
+    llm_call_fn,
+) -> str:
+    """第二段回答生成：把路由草稿整理为结构化 Markdown 回答。
+
+    路由阶段为保证 JSON 可解析，会压制换行与 Markdown；直接使用会导致
+    结论一整段难以阅读。该函数单独调用一次大模型，只负责排版与组织。
+
+    Args:
+        ctx: 路由上下文。
+        plan: 路由计划，其 final_answer 作为草稿输入。
+        llm_call_fn: 大模型调用函数，支持同步或异步返回。
+
+    Returns:
+        结构化回答文本；模型返回空时返回空字符串。
+    """
+    system_prompt, user_message = build_direct_answer_messages(
+        ctx, ctx.question, plan.final_answer
+    )
+    result = llm_call_fn(system_prompt, user_message)
+    if inspect.isawaitable(result):
+        result = await result
+    return str(result or "").strip()
 
 
 def build_direct_result(ctx: RouteContext, plan: RoutePlan) -> dict[str, Any]:
@@ -543,17 +628,91 @@ def _append_conflict_block(answer: str, conflicts: list[dict[str, Any]]) -> str:
     return (str(answer or "").rstrip() + "\n" + "\n".join(lines)).strip()
 
 
+def _outcome_rows(outcome: "StepOutcome") -> list[dict[str, Any]]:
+    """读取一步结果中可直接操作的数据行，无法读取时返回空列表。"""
+    result = outcome.result if isinstance(outcome.result, dict) else {}
+    rows = result.get("rawResults")
+    if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+        return [row for row in rows if isinstance(row, dict)]
+    for item in result.get("queryResults") or []:
+        if not isinstance(item, dict):
+            continue
+        step_rows = item.get("rows")
+        if isinstance(step_rows, list) and step_rows and isinstance(step_rows[0], dict):
+            return [row for row in step_rows if isinstance(row, dict)]
+    return []
+
+
 def _select_primary(completed: list["StepOutcome"], plan: RoutePlan) -> "StepOutcome":
-    """选择主结果载体：优先使用计划指定的 primaryStep，否则按能力优先级。"""
-    primary_step_id = str((plan.assembly or {}).get("primaryStep") or "").strip()
-    if primary_step_id:
-        for outcome in completed:
-            if outcome.step_id == primary_step_id:
-                return outcome
-    return max(
-        completed,
-        key=lambda outcome: _PRIMARY_PRIORITY.get(outcome.tool, 0),
-    )
+    """选择主结果载体。
+
+    优先选择真正带有可用数据行的步骤，避免把执行失败或返回 0 行的步骤
+    当成主结果，导致后续“用柱状图展示结果”等追问拿不到数据。
+    选择顺序：可用行 > 计划指定 primaryStep > 能力优先级 > 行数多 > 靠后的步骤。
+    """
+    planned_id = str((plan.assembly or {}).get("primaryStep") or "").strip()
+    usable = [outcome for outcome in completed if _outcome_rows(outcome)]
+    pool = usable or completed
+
+    def pick(candidates: list["StepOutcome"]) -> "StepOutcome":
+        if planned_id:
+            for outcome in candidates:
+                if outcome.step_id == planned_id:
+                    return outcome
+        best = candidates[0]
+        best_key: tuple[int, int, int] | None = None
+        for index, outcome in enumerate(candidates):
+            key = (
+                _PRIMARY_PRIORITY.get(outcome.tool, 0),
+                len(_outcome_rows(outcome)),
+                index,
+            )
+            if best_key is None or key > best_key:
+                best, best_key = outcome, key
+        return best
+
+    # 计划指定的主步骤若只是失败步骤，会落到有数据的步骤上
+    return pick(pool)
+
+
+def _collect_step_results(completed: list["StepOutcome"]) -> list[dict[str, Any]]:
+    """汇总每一步的查询产物，供下一轮追问与图表变换使用。
+
+    与 `queryResults`（Skill 专用结构）区分命名，避免覆盖历史字段。
+
+    Args:
+        completed: 已完成的步骤结果列表。
+
+    Returns:
+        每一步的 stepId、工具、SQL、列名、数据行（最多 _MAX_STEP_ROWS 行）与行数。
+    """
+    items: list[dict[str, Any]] = []
+    for outcome in completed:
+        result = outcome.result if isinstance(outcome.result, dict) else {}
+        rows = _outcome_rows(outcome)
+        sql = str(result.get("generatedSql") or "")
+        if not sql:
+            for query in result.get("queryResults") or []:
+                if isinstance(query, dict) and query.get("sql"):
+                    sql = str(query.get("sql") or "")
+                    break
+        columns = result.get("columns") or []
+        if (not isinstance(columns, list) or not columns) and rows:
+            columns = list(rows[0].keys())
+        items.append(
+            {
+                "stepId": outcome.step_id,
+                "tool": outcome.tool,
+                "status": outcome.status,
+                "sql": sql[:2000],
+                "columns": [str(column) for column in (columns or [])][:40],
+                "rows": rows[:_MAX_STEP_ROWS],
+                "rowCount": int(result.get("totalRows") or len(rows)),
+                "truncated": len(rows) > _MAX_STEP_ROWS,
+                "summary": (outcome.summary or "")[:300],
+            }
+        )
+    return items
 
 
 def _merge_references(base: dict[str, Any], completed: list["StepOutcome"]) -> None:

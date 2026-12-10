@@ -127,7 +127,8 @@ def load_llm_config():
         "model": "deepseek-chat",
         "temperature": 0.7,
         "maxTokens": 2000,
-        "topP": 0.9
+        "topP": 0.9,
+        "contextWindow": 16384,
     }
 
 KNOWLEDGE_SERVICE_URL = os.getenv("KNOWLEDGE_SERVICE_URL", "http://localhost:10252")
@@ -511,7 +512,12 @@ def get_llm_messages(query, context="", attachment_text="", attachment_filename=
     api_url = config.get("apiUrl", "https://api.deepseek.com/v1").rstrip("/")
     model = config.get("model", "deepseek-chat")
     temperature = config.get("temperature", 0.7)
-    max_tokens = config.get("maxTokens", 2000)
+    # 从 evaluation_api 复用安全 max_tokens 计算：保证 system + user + max_tokens 永远不超模型窗口
+    try:
+        from evaluation_api import _compute_safe_max_tokens
+        max_tokens = config.get("maxTokens", 4096)  # 先拿 admin 配的，下面用 _compute_safe_max_tokens 动态收缩
+    except Exception:
+        max_tokens = config.get("maxTokens", 2000)  # evaluation_api 不可用时的极简兜底
 
     # vLLM 是本地部署，无需 API Key
     if not api_key and llm_type != "vllm":
@@ -590,6 +596,24 @@ def get_llm_messages(query, context="", attachment_text="", attachment_filename=
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_content}
     ]
+
+    # 最后一步：用 evaluation_api._compute_safe_max_tokens 动态算安全的 max_tokens
+    # 保证 system + user + max_tokens 永远 ≤ context_window，防止 HTTP 400
+    try:
+        from evaluation_api import _compute_safe_max_tokens
+        # user_content 可能是多模态数组，_compute_safe_max_tokens 用 len() 估算字符数，
+        # 数组场景把所有 item 的 text/image_url 拼起来当 user_message
+        if isinstance(user_content, list):
+            user_plain = " ".join(
+                str(item.get("text") or item.get("image_url", {}).get("url", "") or "")
+                for item in user_content
+                if isinstance(item, dict)
+            )
+        else:
+            user_plain = str(user_content)
+        max_tokens = _compute_safe_max_tokens(system_prompt, user_plain)
+    except Exception as e:
+        logger.debug(f"安全 max_tokens 计算失败，使用 admin 配置值: {e}")
 
     return api_url, api_key, model, temperature, max_tokens, messages, (references, sources, knowledge_chunks)
 
@@ -1218,11 +1242,22 @@ async def classify_query(request: ChatRequest):
 
 {query}"""
 
+    # 分类场景输出很短（单个标签），动态算 max_tokens 再 cap 到 20 足够
+    try:
+        from evaluation_api import _compute_safe_max_tokens
+        llm_max = _compute_safe_max_tokens(
+            system_prompt="你是问题分类器，只输出 general_chat / concept_qa / indicator_analysis 其中一个。",
+            user_message=user_prompt,
+        )
+    except Exception:
+        llm_max = 20
+    safe_max_tokens = min(llm_max, 20)
+
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": user_prompt}],
         "temperature": 0.1,
-        "max_tokens": 20,
+        "max_tokens": safe_max_tokens,
         "stream": False
     }).encode("utf-8")
 
