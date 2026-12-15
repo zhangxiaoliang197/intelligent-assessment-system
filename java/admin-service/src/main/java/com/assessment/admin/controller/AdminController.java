@@ -2216,6 +2216,8 @@ public class AdminController {
         }
         com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
         Map<String, String> roleColumn = new LinkedHashMap<>();
+        List<String> lngCols = new ArrayList<>();
+        List<String> latCols = new ArrayList<>();
         for (FieldAnnotation fa : fields) {
             String role = "";
             try {
@@ -2225,12 +2227,41 @@ public class AdminController {
             } catch (Exception ignored) {
                 // 单个字段解析失败不影响其它字段
             }
-            if (!role.isEmpty() && !roleColumn.containsKey(role) && fa.getColumnName() != null) {
+            if (role.isEmpty() || fa.getColumnName() == null) {
+                continue;
+            }
+            // lng/lat 允许多组：先全部收集，再按列名前缀配对取主坐标对
+            if ("lng".equals(role)) {
+                lngCols.add(fa.getColumnName());
+                continue;
+            }
+            if ("lat".equals(role)) {
+                latCols.add(fa.getColumnName());
+                continue;
+            }
+            if (!roleColumn.containsKey(role)) {
                 roleColumn.put(role, fa.getColumnName());
             }
         }
-        String lng = roleColumn.get("lng");
-        String lat = roleColumn.get("lat");
+        String lng = null;
+        String lat = null;
+        if (!lngCols.isEmpty() && !latCols.isEmpty()) {
+            com.assessment.admin.service.AnnotationValidator.CoordRolePairing pairing =
+                    com.assessment.admin.service.AnnotationValidator.pairCoordinateRoles(lngCols, latCols);
+            if (pairing.isComplete() && !pairing.getPairs().isEmpty()) {
+                List<String[]> pairs = pairing.getPairs();
+                com.assessment.admin.service.AnnotationValidator.orderCoordinatePairs(pairs);
+                lng = pairs.get(0)[1];
+                lat = pairs.get(0)[2];
+            } else {
+                logger.warn("字段角色 lng/lat 无法唯一配对，跳过自动补齐坐标 dataset={}（lng={}，lat={}）",
+                        ds.getId(), String.join("、", lngCols), String.join("、", latCols));
+            }
+        } else if (lngCols.size() == 1 && latCols.isEmpty()) {
+            lng = lngCols.get(0);
+        } else if (latCols.size() == 1 && lngCols.isEmpty()) {
+            lat = latCols.get(0);
+        }
         String time = roleColumn.get("time");
         String group = roleColumn.containsKey("id") ? roleColumn.get("id") : roleColumn.get("name");
         String radius = roleColumn.get("radius");

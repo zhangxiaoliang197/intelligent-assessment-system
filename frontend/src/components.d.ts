@@ -8,6 +8,7 @@ export {}
 declare module 'vue' {
   export interface GlobalComponents {
     AssistantAvatar: typeof import('./components/AssistantAvatar.vue')['default']
+    BlockDetailDialog: typeof import('./components/evaluation/BlockDetailDialog.vue')['default']
     CurrentStatePanel: typeof import('./components/CurrentStatePanel.vue')['default']
     DatasetAnnotationWorkflow: typeof import('./components/DatasetAnnotationWorkflow.vue')['default']
     ElAlert: typeof import('element-plus/es')['ElAlert']

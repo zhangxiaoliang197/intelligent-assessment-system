@@ -148,7 +148,7 @@
           }
         },
         "coordPairs": {
-          "description": "多组坐标声明（如起点/终点）。多组时各组成点，或在规划为航迹时连成起终点线段；未声明时按列名启发式。",
+          "description": "多组坐标声明（如起点/终点）。多组时各组成点，或在规划为航迹时连成起终点线段；未声明时优先使用字段角色 role=lng/lat 的配对结果，仍无则按列名启发式。",
           "type": "array",
           "minItems": 2,
           "items": {
@@ -211,7 +211,7 @@
       "additionalProperties": false,
       "properties": {
         "role": {
-          "description": "字段角色，决定该列在取数/整形中的用途；status/altitude/speed/heading 为态势整形专用角色",
+          "description": "字段角色，决定该列在取数/整形中的用途；status/altitude/speed/heading 为态势整形专用角色。lng/lat 可声明多组成对坐标（如起点/终点），lng 与 lat 数量必须相等且列名前缀一致（origin_lng/origin_lat、dest_lng/dest_lat），运行期按配对结果生成多坐标组；geometry 填写其中一组作为主坐标对",
           "enum": ["id", "name", "time", "lng", "lat", "radius", "seq", "measure", "dimension",
                    "faction", "status", "altitude", "speed", "heading", "path"]
         },

@@ -47,8 +47,34 @@
               >
                 {{ blockById(item.i).source }}
               </el-tag>
+              <el-tag
+                v-if="blockById(item.i).stale"
+                size="small"
+                type="warning"
+                effect="plain"
+                class="block-source-tag"
+                :title="blockById(item.i).refreshError || '数据刷新失败，展示上次数据'"
+              >
+                数据可能过期
+              </el-tag>
             </div>
-            <div v-if="!readonly" class="topic-head-actions">
+            <div class="topic-head-actions">
+              <!-- 数据表与 SQL 下钻：编辑页与只读分享页均显示，风格与删除按钮一致 -->
+              <el-button
+                link
+                size="small"
+                type="primary"
+                title="查看数据表与 SQL"
+                @click="$emit('open-detail', blockById(item.i))"
+              >
+                <el-icon>
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <ellipse cx="12" cy="5" rx="7.5" ry="3" />
+                    <path d="M4.5 5v6c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3V5" />
+                    <path d="M4.5 11v6c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-6" />
+                  </svg>
+                </el-icon>
+              </el-button>
               <el-select
                 v-if="canUpdateBlock && canSwitchChart(blockById(item.i))"
                 :model-value="blockById(item.i).type"
@@ -74,6 +100,7 @@
                 配置/SQL
               </el-button>
               <el-button
+                v-if="!readonly"
                 link
                 size="small"
                 type="danger"
@@ -193,6 +220,7 @@ const emit = defineEmits<{
   (e: 'remove', id: string): void
   (e: 'update', payload: { id: string; patch: Record<string, any> }): void
   (e: 'inspect', block: any): void
+  (e: 'open-detail', block: any): void
   (e: 'layout-change', layout: Array<{ i: string; x: number; y: number; w: number; h: number }>): void
 }>()
 const boardListeners = getCurrentInstance()?.vnode.props

@@ -104,13 +104,75 @@ class AnnotationValidatorTest {
     // ── R6：同一严格角色不得重复 ─────────────────────────────────────
 
     @Test
-    void duplicatedStrictRoleIsRejected() {
+    void duplicatedSeqRoleIsRejected() {
         List<FieldSemantic> items = new ArrayList<>();
-        items.add(new FieldSemantic("a_lng", "{\"role\":\"lng\"}"));
-        items.add(new FieldSemantic("b_lng", "{\"role\":\"lng\"}"));
-        Result result = validator.validate("t", columns("a_lng", "b_lng"), null, items, null);
+        items.add(new FieldSemantic("seq_a", "{\"role\":\"seq\"}"));
+        items.add(new FieldSemantic("seq_b", "{\"role\":\"seq\"}"));
+        Result result = validator.validate("t", columns("seq_a", "seq_b"), null, items, null);
         assertTrue(result.isRejected());
-        assertTrue(hasError(result, "角色 lng"));
+        assertTrue(hasError(result, "角色 seq"));
+    }
+
+    // ── R6.1：lng/lat 允许多组，但必须成对且可唯一配对 ───────────────
+
+    @Test
+    void multipleCoordinateRolePairsAreAllowed() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("origin_lng", "{\"role\":\"lng\"}"));
+        items.add(new FieldSemantic("origin_lat", "{\"role\":\"lat\"}"));
+        items.add(new FieldSemantic("dest_lng", "{\"role\":\"lng\"}"));
+        items.add(new FieldSemantic("dest_lat", "{\"role\":\"lat\"}"));
+        Result result = validator.validate("t",
+                columns("origin_lng", "origin_lat", "dest_lng", "dest_lat"), null, items, null);
+        assertFalse(result.isRejected(), String.join("；", result.getErrors()));
+    }
+
+    @Test
+    void unbalancedCoordinateRolesAreRejected() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("origin_lng", "{\"role\":\"lng\"}"));
+        items.add(new FieldSemantic("dest_lng", "{\"role\":\"lng\"}"));
+        items.add(new FieldSemantic("origin_lat", "{\"role\":\"lat\"}"));
+        Result result = validator.validate("t",
+                columns("origin_lng", "dest_lng", "origin_lat"), null, items, null);
+        assertTrue(result.isRejected());
+        assertTrue(hasError(result, "坐标角色不成对"));
+    }
+
+    @Test
+    void ambiguousCoordinateRolesAreRejected() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("a", "{\"role\":\"lng\"}"));
+        items.add(new FieldSemantic("b", "{\"role\":\"lat\"}"));
+        items.add(new FieldSemantic("c", "{\"role\":\"lng\"}"));
+        items.add(new FieldSemantic("d", "{\"role\":\"lat\"}"));
+        Result result = validator.validate("t", columns("a", "b", "c", "d"), null, items, null);
+        assertTrue(result.isRejected());
+        assertTrue(hasError(result, "无法按列名前缀配对"));
+    }
+
+    @Test
+    void unmatchedLeftoverPairWarnsPrefixMismatch() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("origin_lng", "{\"role\":\"lng\"}"));
+        items.add(new FieldSemantic("origin_lat", "{\"role\":\"lat\"}"));
+        items.add(new FieldSemantic("foo_lng", "{\"role\":\"lng\"}"));
+        items.add(new FieldSemantic("bar_lat", "{\"role\":\"lat\"}"));
+        Result result = validator.validate("t",
+                columns("origin_lng", "origin_lat", "foo_lng", "bar_lat"), null, items, null);
+        assertFalse(result.isRejected(), String.join("；", result.getErrors()));
+        assertTrue(hasWarning(result, "列名前缀不一致"));
+    }
+
+    @Test
+    void coordPairsAndPathSpecColumnsMustExist() {
+        String semantic = "{\"coordPairs\":[{\"name\":\"起点\",\"lngColumn\":\"ghost_lng\","
+                + "\"latColumn\":\"origin_lat\"}],\"pathSpec\":{\"mode\":\"wkt\",\"column\":\"ghost_geom\"}}";
+        Result result = validator.validate("t", columns("origin_lat"),
+                semantic, List.of(), null);
+        assertTrue(result.isRejected());
+        assertTrue(hasError(result, "coordPairs.lngColumn"));
+        assertTrue(hasError(result, "pathSpec.column"));
     }
 
     @Test

@@ -85,10 +85,105 @@ def parse_semantic(raw: Any) -> Dict[str, Any]:
     return parsed
 
 
-def annotated_geo_pair(schema: Dict[str, Any]) -> Tuple[str, str]:
-    """数据集注解声明的坐标列对：geometry.lngColumn/latColumn 或字段 role=lng/lat。
+_COORD_LNG_TOKENS = ("longitude", "lng", "lon", "经度", "东经")
+_COORD_LAT_TOKENS = ("latitude", "lat", "纬度", "北纬")
+_COORD_START_HINTS = ("origin", "start", "from", "src", "source", "begin", "起点", "始发", "出发", "源")
+_COORD_END_HINTS = ("dest", "destination", "end", "to", "target", "终点", "到达", "目的")
 
-    返回 (lng列, lat列)；未声明返回 ("", "")。供 Planner（地理能力判定）与
+
+def coord_role_key(column: str, axis: str) -> Optional[str]:
+    """把经纬度列名归一成坐标组前缀键；无法从列名识别返回 None。
+
+    规则：去掉经度/纬度词（``lng/lon/longitude/经度/东经`` 与 ``lat/latitude/纬度/北纬``，
+    以及 ``_x``/``_y`` 后缀）后再去掉分隔符，得到小组键。
+    如 ``origin_lng`` 与 ``origin_lat`` 都得到 ``origin``；``起点经度``/``起点纬度`` 得到 ``起点``。
+    """
+    low = str(column or "").strip().lower()
+    if not low:
+        return None
+    tokens = _COORD_LNG_TOKENS if axis == "lng" else _COORD_LAT_TOKENS
+    key: Optional[str] = None
+    for token in tokens:
+        if token in low:
+            key = low.replace(token, "", 1)
+            break
+    if key is None:
+        suffix = "_x" if axis == "lng" else "_y"
+        if low.endswith(suffix):
+            key = low[: -len(suffix)]
+    if key is None:
+        return None
+    return re.sub(r"[\s_\-]+", "", key)
+
+
+def pair_coordinate_roles(lng_columns: List[str], lat_columns: List[str]) -> Tuple[
+        List[Tuple[str, str, str]], List[str], List[str]]:
+    """按列名前缀把 role=lng / role=lat 配成坐标组。
+
+    配对顺序（Java 保存期校验与 Python 运行期共用同一口径）：
+      1. 前缀键下恰好一个 lng + 一个 lat → 唯一匹配成组；
+      2. 唯一匹配后若仅剩一个 lng 和一个 lat → 直接成组（不依赖列顺序）；
+      3. 其余剩余项返回给调用方：保存期拒绝、运行期忽略并告警，宁可不认也不猜错。
+
+    Args:
+        lng_columns: role=lng 的列名列表
+        lat_columns: role=lat 的列名列表
+
+    Returns:
+        (pairs, unmatched_lng, unmatched_lat)：
+        pairs 为 [(组名, lng列, lat列)]，组名为归一化前缀（裸 lng/lat 时为空串）。
+    """
+    lng_list = [str(c) for c in (lng_columns or []) if str(c or "").strip()]
+    lat_list = [str(c) for c in (lat_columns or []) if str(c or "").strip()]
+    lat_by_key: Dict[str, List[str]] = {}
+    for column in lat_list:
+        key = coord_role_key(column, "lat")
+        if key is not None:
+            lat_by_key.setdefault(key, []).append(column)
+    lng_key_counts: Dict[str, int] = {}
+    for column in lng_list:
+        key = coord_role_key(column, "lng")
+        if key is not None:
+            lng_key_counts[key] = lng_key_counts.get(key, 0) + 1
+
+    pairs: List[Tuple[str, str, str]] = []
+    used_lat: set = set()
+    remaining_lng: List[Tuple[Optional[str], str]] = []
+    for column in lng_list:
+        key = coord_role_key(column, "lng")
+        candidates = [c for c in lat_by_key.get(key, []) if c not in used_lat] if key is not None else []
+        if key is not None and lng_key_counts.get(key) == 1 and len(candidates) == 1:
+            used_lat.add(candidates[0])
+            pairs.append((key, column, candidates[0]))
+        else:
+            remaining_lng.append((key, column))
+    remaining_lat = [c for c in lat_list if c not in used_lat]
+    if len(remaining_lng) == 1 and len(remaining_lat) == 1:
+        key, lng_col = remaining_lng[0]
+        pairs.append((key or "", lng_col, remaining_lat[0]))
+        remaining_lng, remaining_lat = [], []
+    return pairs, [c for _, c in remaining_lng], remaining_lat
+
+
+def order_coord_pairs(pairs: List[Tuple[str, str, str]]) -> List[Tuple[str, str, str]]:
+    """角色推导坐标组的确定性排序：起点语义在前、终点语义在后，其余按组名排序。"""
+    def sort_key(item: Tuple[str, str, str]) -> Tuple[int, int, str]:
+        name = str(item[0] or "")
+        for idx, hint in enumerate(_COORD_START_HINTS):
+            if hint in name:
+                return 0, idx, name
+        for idx, hint in enumerate(_COORD_END_HINTS):
+            if hint in name:
+                return 1, idx, name
+        return 2, 0, name
+
+    return sorted(pairs, key=sort_key)
+
+
+def annotated_geo_pair(schema: Dict[str, Any]) -> Tuple[str, str]:
+    """数据集注解声明的坐标列对：geometry.lngColumn/latColumn 或字段 role=lng/lat 配对。
+
+    返回主坐标对 (lng列, lat列)；未声明返回 ("", "")。供 Planner（地理能力判定）与
     prompts（数据集目录标注）共用，避免同一口径两处实现漂移。
     """
     semantic = parse_semantic((schema or {}).get("semanticJson"))
@@ -98,7 +193,8 @@ def annotated_geo_pair(schema: Dict[str, Any]) -> Tuple[str, str]:
         lat = str(geometry.get("latColumn") or "").strip()
         if lng and lat:
             return lng, lat
-    role_lng = role_lat = ""
+    role_lng_cols: List[str] = []
+    role_lat_cols: List[str] = []
     for f in (schema or {}).get("fields") or (schema or {}).get("columns") or []:
         if not isinstance(f, dict):
             continue
@@ -106,12 +202,14 @@ def annotated_geo_pair(schema: Dict[str, Any]) -> Tuple[str, str]:
         column = str(f.get("name") or f.get("column") or f.get("fieldName") or "")
         if not column:
             continue
-        if role == "lng" and not role_lng:
-            role_lng = column
-        elif role == "lat" and not role_lat:
-            role_lat = column
-    if role_lng and role_lat:
-        return role_lng, role_lat
+        if role == "lng":
+            role_lng_cols.append(column)
+        elif role == "lat":
+            role_lat_cols.append(column)
+    pairs, _, _ = pair_coordinate_roles(role_lng_cols, role_lat_cols)
+    if pairs:
+        primary = order_coord_pairs(pairs)[0]
+        return primary[1], primary[2]
     return "", ""
 
 

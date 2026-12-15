@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import cache_registry
 import config
 from agent import identifiers, sql_dialect
+from agent.dimension_graph import order_coord_pairs, pair_coordinate_roles
 from agent.field_text import merge_field_texts
 from store import admin_client
 
@@ -323,15 +324,17 @@ def _detect_capabilities(columns: Dict[str, Dict[str, Any]],
         geo_radius = str(geometry.get("radiusColumn") or "")
         if geo_lng and geo_lat:
             geo_source = "annotation"
+    # 角色坐标列全部收集（多组时按前缀配对取主坐标对，避免 origin_lng 与 dest_lat 错配）
+    role_lng_cols = [c for c in names
+                     if str((columns[c].get("semantic") or {}).get("role") or "") == "lng"]
+    role_lat_cols = [c for c in names
+                     if str((columns[c].get("semantic") or {}).get("role") or "") == "lat"]
+    role_coord_cols = set(role_lng_cols) | set(role_lat_cols)
     if not (geo_lng and geo_lat):
-        for role in ("lng", "lat"):
-            role_col = next((c for c in names
-                             if str((columns[c].get("semantic") or {}).get("role") or "") == role), "")
-            if role == "lng" and role_col:
-                geo_lng = role_col
-            elif role == "lat" and role_col:
-                geo_lat = role_col
-        if geo_lng and geo_lat:
+        role_pairs, _, _ = pair_coordinate_roles(role_lng_cols, role_lat_cols)
+        if role_pairs:
+            primary = order_coord_pairs(role_pairs)[0]
+            geo_lng, geo_lat = primary[1], primary[2]
             geo_source = "annotation"
     if not (geo_lng and geo_lat):
         lngs: Dict[str, str] = {}
@@ -454,7 +457,8 @@ def _detect_capabilities(columns: Dict[str, Dict[str, Any]],
     status_cols = [c for i, c in enumerate(status_cols) if c not in status_cols[:i]]
 
     # ── 度量：数值列，排除坐标/编号/时间/半径 ──
-    excluded = {geo_lng, geo_lat, geo_radius, entity_key, time_col} | set(radius_cols)
+    excluded = ({geo_lng, geo_lat, geo_radius, entity_key, time_col}
+                | role_coord_cols | set(radius_cols))
     measures = [c for c, meta in columns.items()
                 if _NUMERIC_TYPE_RE.search(str(meta.get("type") or ""))
                 and c not in excluded and not c.lower().endswith("_id")]

@@ -94,6 +94,22 @@ class StaticProfileTest(unittest.TestCase):
         self.assertEqual(cap["geo"]["source"], "annotation")
         self.assertEqual(cap["entity"]["kind"], "facility")
 
+    def test_multi_role_coords_paired_by_prefix(self):
+        """多组 role=lng/lat 按前缀配对取主坐标对，不把第二组坐标当度量。"""
+        schema = _schema()
+        schema["fields"].extend([
+            {"column": "dest_lng", "type": "DECIMAL(10,6)", "semanticJson": '{"role":"lng"}'},
+            {"column": "origin_lat", "type": "DECIMAL(10,6)", "semanticJson": '{"role":"lat"}'},
+            {"column": "origin_lng", "type": "DECIMAL(10,6)", "semanticJson": '{"role":"lng"}'},
+            {"column": "dest_lat", "type": "DECIMAL(10,6)", "semanticJson": '{"role":"lat"}'},
+        ])
+        profile = profiler.build_profiles(_meta(schema))["byId"]["ds_equip"]
+        cap = profile["capabilities"]
+        self.assertEqual((cap["geo"]["lng"], cap["geo"]["lat"]),
+                         ("origin_lng", "origin_lat"))
+        for col in ("origin_lng", "origin_lat", "dest_lng", "dest_lat"):
+            self.assertNotIn(col, cap["measures"])
+
     def test_summarize_contains_capabilities(self):
         profile = profiler.build_profiles(_meta(_schema()))["byId"]["ds_equip"]
         text = profiler.summarize(profile)

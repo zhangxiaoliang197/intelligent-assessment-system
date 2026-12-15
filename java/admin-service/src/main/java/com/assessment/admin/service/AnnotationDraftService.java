@@ -131,6 +131,8 @@ public class AnnotationDraftService {
                只结合含义、类型与真实取值推断角色；这类字段允许只输出 role，meaning 留空字符串。
             3. 角色只能是：id/name/time/lng/lat/radius/seq/measure/dimension/faction/status/
                altitude/speed/heading/path；拿不准就把 role 留空字符串，不要硬猜。
+               lng/lat 可以有多组（如起点/终点坐标），但必须成对且列名前缀一致
+               （如 origin_lng/origin_lat、dest_lng/dest_lat），不能只标一边。
             4. 只输出 JSON：{"columns":[{"columnName":"...","meaning":"...","role":"","confidence":"high|medium","reason":"依据"}]}
             5. 不要输出 markdown 代码块或解释文字。
             """;
@@ -163,6 +165,8 @@ public class AnnotationDraftService {
             2. trackGroupKey 严禁使用逐行唯一主键（如自增 id），否则会把每行拆成一条独立航迹；
                应使用实体标识列（如 aircraft_id、enemy_aircraft_id）与任务列（如 mission_id）。
             3. 只输出 JSON：{"description":"...","datasetSemantic":{...}}，不要 markdown 或解释文字。
+            4. 表中存在多组经纬度列（例如起点/终点）时，所有成对坐标列都应分别标注
+               role=lng / role=lat（必须成对），geometry 只填其中一组作为主坐标对。
             """.formatted(ENTITY_KIND_HINT, SYMBOL_HINT);
 
     @Value("${annotation.draft.enabled:false}")
@@ -497,7 +501,7 @@ public class AnnotationDraftService {
             throw new IllegalStateException("格式校验未通过：" + String.join("；", errors));
         }
         AnnotationValidator.Result check = annotationValidator.validate(
-                ds.getTableName(), tableColumns, ds.getSemanticJson(), merged, null);
+                ds.getTableName(), tableColumns, ds.getSemanticJson(), merged, null, false);
         if (check.isRejected()) {
             throw new IllegalStateException("结构校验未通过：" + String.join("；", check.getErrors()));
         }
@@ -711,7 +715,7 @@ public class AnnotationDraftService {
             List<Map<String, Object>> tableColumns = structureOf(ds);
             List<FieldSemantic> merged = mergedFields(ds.getId(), draft.getColumnName(), draft.getDraftJson());
             AnnotationValidator.Result check = annotationValidator.validate(
-                    ds.getTableName(), tableColumns, ds.getSemanticJson(), merged, null);
+                    ds.getTableName(), tableColumns, ds.getSemanticJson(), merged, null, false);
             issues.addAll(check.getErrors());
             warnings.addAll(check.getWarnings());
         }

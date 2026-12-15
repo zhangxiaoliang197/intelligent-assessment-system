@@ -52,6 +52,7 @@ from agents.errors import (
     llm_error,
 )
 from agents.session_context import load_previous_result
+from agents import conversation_memory as shared_memory
 
 # Phase 1: 多轮对话记忆持久化依赖
 from agents.token_budget import (
@@ -350,33 +351,8 @@ _MEMORY_HIGH_PRIORITY = {"metric", "data_query"}  # 追问"这个指标/刚才�
 
 
 def _load_history_dialogue(sid: str, max_rounds: int = 8) -> str:
-    """从 MySQL 读取最近 N 轮 user/assistant 消息，拼成 LLM 可读的历史文本。
-
-    每轮的 assistant 消息可能很长（最终答案），截断到 500 字，
-    但 metadata.result 里的产物会被 _load_memory_artifacts 单独读取，
-    这里只负责对话文本上下文（让 LLM 理解前后轮对话关系）。
-    """
-    try:
-        resp = _cs_get_msgs(sid, limit=max_rounds * 2)
-        if not resp.get("success"):
-            return ""
-    except Exception as e:
-        logger.warning(f"加载历史对话失败: {e}")
-        return ""
-
-    msgs = resp.get("data") or []
-    if not msgs:
-        return ""
-
-    lines = []
-    for m in msgs:
-        role = m.get("role", "")
-        content = (m.get("content") or "")[:500]
-        if role == "user":
-            lines.append(f"用户：{content}")
-        elif role == "assistant":
-            lines.append(f"助手：{content}")
-    return "\n".join(lines)
+    """复用公共记忆模块读取最近 N 轮对话历史。"""
+    return shared_memory.load_history_dialogue(sid, max_rounds=max_rounds)
 
 
 def _extract_artifacts(turn_result: dict) -> list[dict]:
@@ -479,216 +455,32 @@ def _extract_artifacts(turn_result: dict) -> list[dict]:
 
 
 def _format_artifacts_for_prompt(artifacts_by_round: list[dict]) -> str:
-    """把 artifact JSON 渲染成 LLM 好读的结构化文本。
-
-    输入：[ {"round": seq_asst, "items": [artifact, ...]}, ... ]
-    输出：带轮次标注的中文描述文本。
-    """
-    if not artifacts_by_round:
-        return ""
-
-    sections = []
-    for round_block in artifacts_by_round:
-        round_num = round_block.get("round", "?")
-        items = round_block.get("items", [])
-        if not items:
-            continue
-
-        section_lines = []
-        section_lines.append(f"── 第 {round_num} 轮产物 ──")
-
-        # 按 type 分组
-        grouped = {}
-        for art in items:
-            t = art.get("type", "other")
-            grouped.setdefault(t, []).append(art)
-
-        # 优先级排序：metric → data_query → chart → geo → ...
-        for priority_type in _MEMORY_PRIORITY_ORDER:
-            for art in grouped.get(priority_type, []):
-                if priority_type == "metric":
-                    line = (f"指标[{art.get('name', '')}] = {art.get('value', '')}"
-                            f"{(' ' + art['unit']) if art.get('unit') else ''}")
-                    if art.get("definition"):
-                        line += f" 口径：{art['definition']}"
-                elif priority_type == "data_query":
-                    line = f"数据查询 SQL: {art.get('sql', '')}"
-                    if art.get("columns"):
-                        line += f"\n  列: {', '.join(str(c) for c in art['columns'])}"
-                    if art.get("rows_sample"):
-                        line += f"\n  样本: {art['rows_sample'][:5]}"
-                    line += f"\n  总行数: {art.get('rowCount', 0)}"
-                elif priority_type == "chart":
-                    line = f"图表 标题: {art.get('title', '')}  类型: {art.get('kind', '')}"
-                    if art.get("xAxis"):
-                        line += f"  X轴: {art['xAxis']}"
-                    if art.get("yAxis"):
-                        line += f"  Y轴: {art['yAxis']}"
-                elif priority_type == "geo":
-                    line = (f"地图 范围: bbox={art.get('bbox', [])}"
-                            f"  要素数: {art.get('featureCount', 0)}"
-                            f"  类型: {art.get('categories', [])}")
-                elif priority_type == "skill":
-                    line = f"Skill 执行: {art.get('skillId', '')}"
-                elif priority_type == "mcp":
-                    line = f"MCP 工具[{art.get('tool', '')}] 结果摘要: {art.get('summary', '')}"
-                elif priority_type in ("ontology_trace", "ontology_attribution"):
-                    label = "溯源" if priority_type == "ontology_trace" else "归因"
-                    line = f"本体{label}: {art.get('summary', '')}"
-                else:
-                    line = f"{art}"
-                section_lines.append(line)
-
-        sections.append("\n".join(section_lines))
-
-    return "\n\n".join(sections)
+    """复用公共记忆模块格式化产物摘要。"""
+    return shared_memory.format_artifacts_for_prompt(artifacts_by_round)
 
 
 def _apply_budget(history_text: str, artifacts_text: str, summary_text: str,
                   remaining_budget: int) -> tuple[str, str, str, dict]:
-    """按剩余预算分档裁剪，返回裁剪后的 (summary, history, artifacts, debug_info)。
-
-    分档策略（从方案 v2 来）：
-      档 1 宽松 ≤70%：完整保留
-      档 2 拥挤 70%~90%：history 裁最近 3 轮，artifacts 只保留 metric + data_query
-      档 3 紧张 90%~100%：history 丢完只剩 summary，artifacts 只留最近 2 轮的高优类型
-      档 4 超限：调用方在 _prepare_budget_and_memory 里触发压缩，这里兜底只留 summary
-    """
-    used_summary = estimate_tokens(summary_text) if summary_text else 0
-    used_history = estimate_tokens(history_text) if history_text else 0
-    used_artifacts = estimate_tokens(artifacts_text) if artifacts_text else 0
-
-    total_before = used_summary + used_history + used_artifacts
-    debug_info = {
-        "budget_remaining": remaining_budget,
-        "tokens_before": {"summary": used_summary, "history": used_history,
-                          "artifacts": used_artifacts, "total": total_before},
-        "trim_applied": False,
-    }
-
-    if total_before <= remaining_budget:
-        # 档 1：宽松，全保留
-        debug_info["tier"] = 1
-        return summary_text, history_text, artifacts_text, debug_info
-
-    # 总超了，开始裁剪
-    debug_info["trim_applied"] = True
-
-    # summary 最多占 25%（浓缩的，留着最划算）
-    summary_budget = int(remaining_budget * 0.25)
-    if used_summary > summary_budget and summary_text:
-        # summary 自己就超了，截断到 summary_budget / 4.5 ≈ 字数
-        keep_chars = max(int(summary_budget * 2.5), 100)
-        summary_text = summary_text[:keep_chars] + "…（摘要截断）"
-        used_summary = estimate_tokens(summary_text)
-
-    # history 最多占 35%
-    history_budget = int(remaining_budget * 0.35) - used_summary
-    if history_budget > 0 and used_history > history_budget and history_text:
-        # 按轮次从旧到新丢：history_text 是按 "用户/助手" 对组织的，直接按行丢
-        lines = history_text.split("\n")
-        # 从旧往新丢，直到行数够
-        # history_text 的结构是：\n.join(["用户：xxx", "助手：xxx", "用户：xxx", ...])
-        # 每轮两条，所以先丢最前面的 pair
-        while len(lines) > 4 and estimate_tokens("\n".join(lines)) > history_budget:
-            # 每轮 2 条（user + assistant），一起丢
-            if len(lines) >= 4:
-                lines = lines[2:]
-            else:
-                break
-        history_text = "\n".join(lines)
-        used_history = estimate_tokens(history_text)
-
-    # artifacts 占剩下的 40%
-    artifacts_budget = max(remaining_budget - used_summary - used_history, 0)
-    if artifacts_budget > 0 and used_artifacts > artifacts_budget and artifacts_text:
-        # 档 3 策略：只保留 metric + data_query 类型的产物
-        # artifacts_text 是 _format_artifacts_for_prompt 的输出，
-        # 里面按 type 有标记，直接按字符串里的 "──" 分块
-        blocks = artifacts_text.split("\n── ")
-        # 只保留包含 metric / data_query / "──" 的块
-        kept_blocks = []
-        for block in blocks:
-            if "指标" in block or "数据查询" in block:
-                kept_blocks.append("── " + block if not block.startswith("──") else block)
-        artifacts_text = "\n\n".join(kept_blocks) if kept_blocks else ""
-        used_artifacts = estimate_tokens(artifacts_text)
-
-    total_after = used_summary + used_history + used_artifacts
-    debug_info["tokens_after"] = {"summary": used_summary, "history": used_history,
-                                  "artifacts": used_artifacts, "total": total_after}
-    debug_info["tier"] = 3 if total_after > remaining_budget else 2
-    return summary_text, history_text, artifacts_text, debug_info
+    """复用公共记忆模块的预算分档裁剪。"""
+    return shared_memory.apply_budget(history_text, artifacts_text, summary_text, remaining_budget)
 
 
 def _prepare_budget_and_memory(ctx: RouteContext, query: str,
                                system_prompt_estimate: str = "") -> None:
-    """入口函数：读预算 → 加载记忆 → 分档裁剪 → 填 RouteContext。
-
-    此函数在 RouteContext 构造之后、传入 run_evaluation_router 之前调用。
-    所有读取/裁剪失败都静默降级（空字符串 + warning 日志），
-    不阻断主流程。
-    """
+    """复用公共记忆模块完成预算读取、记忆加载与分档裁剪，并填回 RouteContext。"""
     try:
-        # 1. context_window 来源
-        llm_config = _get_llm_config()
-        context_window = load_context_window_from_config(llm_config)
-
-        # 2. 预算分配
-        sys_est = estimate_tokens(system_prompt_estimate) if system_prompt_estimate else 1200
-        alloc = allocate_budget(context_window, system_prompt_estimate or "SYSTEM", query)
-
-        # 3. 加载记忆（都有 try/except 保护，失败降级为空）
-        # 3a. 历史对话文本
-        history_text = _load_history_dialogue(ctx.session_id)
-        # 3b. 旧轮次 LLM 摘要（来自 ass_chat_context, context_type=summary）
-        summary_text = ""
-        try:
-            ctx_resp = _cs_get_ctx(ctx.session_id, context_type="summary")
-            if ctx_resp.get("success"):
-                summary_text = (ctx_resp.get("data") or {}).get("content", "") or ""
-        except Exception as e:
-            logger.debug(f"加载记忆 summary 失败（新会话无数据属正常）: {e}")
-
-        # 3c. artifact JSON → 渲染成结构化文本
-        artifacts_text = ""
-        try:
-            art_resp = _cs_get_ctx(ctx.session_id, context_type="artifact")
-            if art_resp.get("success"):
-                raw = (art_resp.get("data") or {}).get("content", "") or ""
-                if raw:
-                    try:
-                        artifact_rounds = json.loads(raw)
-                        artifacts_text = _format_artifacts_for_prompt(artifact_rounds)
-                    except json.JSONDecodeError:
-                        logger.warning(f"记忆 artifact JSON 解析失败，跳过")
-        except Exception as e:
-            logger.debug(f"加载记忆 artifact 失败（新会话无数据属正常）: {e}")
-
-        # 4. 分档裁剪
-        if summary_text or history_text or artifacts_text:
-            summary_text, history_text, artifacts_text, debug_info = _apply_budget(
-                history_text, artifacts_text, summary_text, alloc.remaining_for_memory
-            )
-            ctx.budget_info = {
-                "contextWindow": context_window,
-                "remainingForMemory": alloc.remaining_for_memory,
-                "responseReserve": alloc.response_reserve,
-                **debug_info,
-            }
-            logger.info(
-                f"记忆预算: window={context_window}, tier={debug_info.get('tier')}, "
-                f"summary={estimate_tokens(summary_text)}, history={estimate_tokens(history_text)}, "
-                f"artifacts={estimate_tokens(artifacts_text)}"
-            )
-
-        # 5. 填 RouteContext
-        ctx.history_text = history_text
-        ctx.memory_artifacts = artifacts_text
-        ctx.memory_summary = summary_text
-
+        bundle = shared_memory.prepare_memory(
+            ctx.session_id,
+            query,
+            system_prompt_estimate=system_prompt_estimate,
+            llm_config=_get_llm_config(),
+        )
+        ctx.history_text = bundle.history
+        ctx.memory_artifacts = bundle.artifacts
+        ctx.memory_summary = bundle.summary
+        ctx.budget_info = bundle.budget_info
     except Exception as e:
-        logger.warning(f"记忆准备失败，降级为无历史模式: {e}")
+        logger.warning("记忆准备失败，降级为无历史模式: %s", e)
         ctx.budget_info = {"error": str(e)[:200]}
 
 
@@ -707,146 +499,36 @@ def _extract_result_from_metadata(metadata_str: str) -> Optional[dict]:
 
 
 def _save_turn_memory(sid: str, turn_result: dict, seq_asst: int) -> None:
-    """每轮结束后调用：提取产物 → 写入 artifact JSON → 检查是否触发压缩。
-
-    同步执行，不阻塞流式响应（调用点已经在流式响应结束后）。
-    内部所有异常都静默吞掉——记忆写入失败不影响本轮结果。
-    """
+    """每轮结束后提取评估产物并复用公共记忆模块写入 artifact、按预算触发压缩。"""
     if not turn_result:
         return
-
     try:
-        # 1. 提取本轮产物
         new_artifact = _extract_artifacts(turn_result)
         if not new_artifact:
-            return  # 本轮没产出值得记忆的内容（比如纯概念问答）
-
-        # 2. 读现有 artifact
-        ctx_resp = _cs_get_ctx(sid, context_type="artifact")
-        existing_rounds: list = []
-        if ctx_resp.get("success"):
-            raw = (ctx_resp.get("data") or {}).get("content", "") or ""
-            if raw:
-                try:
-                    existing_rounds = json.loads(raw)
-                except json.JSONDecodeError:
-                    existing_rounds = []
-
-        # 3. 追加本轮
-        existing_rounds.append({"round": seq_asst, "items": new_artifact})
-
-        # 4. 写回
-        merged_json = json.dumps(existing_rounds, ensure_ascii=False)
-        token_est = estimate_tokens(merged_json)
-        _cs_update_ctx(sid, content=merged_json, context_type="artifact",
-                       message_range=f"1-{seq_asst}", token_estimate=token_est)
-
-        # 5. 检查是否触发异步压缩
-        llm_config = _get_llm_config()
-        context_window = load_context_window_from_config(llm_config)
-        response_reserve = max(int(context_window / 3), 1024)
-
-        # 读 summary 当前 token
-        summary_tokens = 0
-        try:
-            s_resp = _cs_get_ctx(sid, context_type="summary")
-            if s_resp.get("success"):
-                summary_tokens = estimate_tokens((s_resp.get("data") or {}).get("content", ""))
-        except Exception:
-            pass
-
-        if should_trigger_memory_compact(
-            artifact_tokens=token_est,
-            summary_tokens=summary_tokens,
-            history_rounds=len(existing_rounds),
-            context_window=context_window,
-            response_reserve=response_reserve,
-            system_prompt_tokens=1200,
-        ):
-            logger.info(f"记忆预算触发异步压缩: sid={sid}, rounds={len(existing_rounds)}, "
-                        f"artifact_tokens={token_est}")
-            asyncio.create_task(_run_memory_compact_async(sid))
-
+            return
+        shared_memory.save_turn_memory(
+            sid,
+            new_artifact,
+            seq_asst,
+            llm_call_fn=async_llm_call,
+            summary_label="评估分析系统",
+        )
     except Exception as e:
-        logger.warning(f"保存本轮记忆失败（不影响主流程）: {e}")
+        logger.warning("保存本轮记忆失败（不影响主流程）: %s", e)
 
 
 async def _run_memory_compact_async(sid: str) -> None:
-    """异步压缩：把最旧的轮次产物调 LLM 生成自然语言摘要，
-    同时 artifact 里只保留最近 2 轮的原始产物。
-
-    执行顺序：
-      1. 读当前 artifact JSON → 至少 4 轮才压缩（3 轮没必要）
-      2. 旧轮次（除了最近 2 轮）调 LLM 做结构化摘要
-      3. 写摘要到 context_type=summary
-      4. artifact 里只保留最近 2 轮原始产物
-    """
-    try:
-        # 1. 读现有 artifact
-        art_resp = _cs_get_ctx(sid, context_type="artifact")
-        if not art_resp.get("success"):
-            return
-        raw = (art_resp.get("data") or {}).get("content", "") or ""
-        if not raw:
-            return
-        try:
-            all_rounds = json.loads(raw)
-        except json.JSONDecodeError:
-            return
-
-        if len(all_rounds) < 4:
-            return  # 轮次太少，不值得压缩
-
-        keep_recent = 2
-        old_rounds = all_rounds[:-keep_recent]
-        recent_rounds = all_rounds[-keep_recent:]
-
-        # 2. 旧轮次调 LLM 做摘要（同步，因为我们在 create_task 里，不会阻塞主流程）
-        try:
-            summary_text = await _llm_summarize_artifacts(old_rounds)
-        except Exception as e:
-            logger.warning(f"记忆压缩 LLM 调用失败，跳过: {e}")
-            return
-
-        if not summary_text:
-            return
-
-        # 3. 写 summary
-        _cs_update_ctx(sid, content=summary_text, context_type="summary",
-                       token_estimate=estimate_tokens(summary_text))
-
-        # 4. artifact 只留最近 keep_recent 轮
-        trimmed_json = json.dumps(recent_rounds, ensure_ascii=False)
-        _cs_update_ctx(sid, content=trimmed_json, context_type="artifact",
-                       message_range=f"LATEST-{keep_recent}",
-                       token_estimate=estimate_tokens(trimmed_json))
-
-        logger.info(f"记忆压缩完成: sid={sid}, 保留轮次={keep_recent}, "
-                    f"artifact_tokens={estimate_tokens(trimmed_json)}, "
-                    f"summary_tokens={estimate_tokens(summary_text)}")
-
-    except Exception as e:
-        logger.warning(f"异步记忆压缩异常: {e}")
+    """复用公共记忆模块执行异步压缩。"""
+    await shared_memory.compact_memory_async(
+        sid, async_llm_call, summary_label="评估分析系统"
+    )
 
 
 async def _llm_summarize_artifacts(old_rounds: list[dict]) -> str:
-    """调 LLM 把旧轮次产物生成一段不超过 800 字的自然语言总结。"""
-    prompt_payload = json.dumps(old_rounds, ensure_ascii=False, indent=2)[:6000]
-    system = "你是评估分析系统的会话记忆整理助手。"
-    user = (
-        f"以下是本会话前几轮产生的分析产物摘要（共 {len(old_rounds)} 轮）：\n\n"
-        f"{prompt_payload}\n\n"
-        "请用中文生成一段不超过 800 字的总结，涵盖：\n"
-        "1. 讨论了哪些主题/指标/问题\n"
-        "2. 关键数值结果（指标值、SQL 主要结果）\n"
-        "3. 已生成的图表和地图内容（标题、类型、主要要素）\n"
-        "4. 发现的主要规律或结论\n\n"
-        "只输出总结文本，不要 Markdown 代码块，不要 JSON。"
+    """兼容旧调用：委托公共记忆模块的摘要逻辑。"""
+    return await shared_memory._summarize_artifacts(
+        old_rounds, async_llm_call, "评估分析系统"
     )
-
-    # 复用现有 async_llm_call（内部处理 usage）
-    result = await async_llm_call(system, user)
-    return (result or "").strip()[:1500]
 
 
 def _delete_session_from_mysql(sid: str) -> bool:

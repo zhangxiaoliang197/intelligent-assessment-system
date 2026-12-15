@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import cache_registry
 from agent import identifiers
 from agent import semantic_vocab
-from agent.dimension_graph import TableSpec
+from agent.dimension_graph import TableSpec, order_coord_pairs, pair_coordinate_roles
 
 logger = logging.getLogger("ipage-service")
 
@@ -440,8 +440,64 @@ class FieldResolver:
 
     # ── 坐标 ──────────────────────────────────────────────────────
 
+    def _role_columns(self, role: str) -> List[str]:
+        """收集声明了指定角色的列（物理字段顺序优先，其次补结果集新增列）。"""
+        seen = set()
+        out: List[str] = []
+        candidates = list((getattr(self.spec, "columns", None) or {}).keys())
+        for column in candidates + self.columns:
+            if column in seen:
+                continue
+            seen.add(column)
+            if str(self._semantic_of(column).get("role") or "").strip() == role:
+                out.append(column)
+        return out
+
+    def role_coord_pairs(self) -> List[Tuple[str, str, str]]:
+        """字段角色 role=lng/lat 配对出的坐标组 [(组名, lng列, lat列)]。
+
+        - 配对口径与 admin 保存期校验一致（见 dimension_graph.pair_coordinate_roles）；
+        - 声明了但列不在结果集的组会被忽略并写 note，避免半生效；
+        - 无法唯一定位的剩余角色只写告警（保存期已拒绝，这里兜住历史脏数据）；
+        - 起点语义在前、终点语义在后，geometry 命中的那组固定排第一位作为主坐标对。
+        """
+        lng_cols = self._role_columns("lng")
+        lat_cols = self._role_columns("lat")
+        if not lng_cols or not lat_cols:
+            # 只有一个方向标了角色：沿用旧行为（不强迫成对），无需告警
+            if len(lng_cols) + len(lat_cols) > 1:
+                self.notes.append(
+                    f"坐标角色无法成对：role=lng（{'、'.join(lng_cols) or '无'}）/"
+                    f"role=lat（{'、'.join(lat_cols) or '无'}）")
+            return []
+        raw_pairs, unmatched_lng, unmatched_lat = pair_coordinate_roles(lng_cols, lat_cols)
+        pairs: List[Tuple[str, str, str]] = []
+        for name, lng_col, lat_col in raw_pairs:
+            resolved_lng = self._existing(lng_col)
+            resolved_lat = self._existing(lat_col)
+            if resolved_lng and resolved_lat and resolved_lng != resolved_lat:
+                pairs.append((name, resolved_lng, resolved_lat))
+        if unmatched_lng or unmatched_lat:
+            self.notes.append(
+                "字段坐标角色存在无法配对的列（lng：" + ("、".join(unmatched_lng) or "无")
+                + "；lat：" + ("、".join(unmatched_lat) or "无")
+                + "），请使用相同前缀命名（如 origin_lng/origin_lat）")
+        pairs = order_coord_pairs(pairs)
+        geometry = self.dataset_semantic.get("geometry")
+        if isinstance(geometry, dict) and pairs:
+            glng = self._existing_quiet(geometry.get("lngColumn"))
+            glat = self._existing_quiet(geometry.get("latColumn"))
+            if glng and glat:
+                for idx, item in enumerate(pairs):
+                    if item[1].lower() == glng.lower() and item[2].lower() == glat.lower():
+                        if idx:
+                            pairs.insert(0, pairs.pop(idx))
+                        break
+        return pairs
+
     def annotated_coord_pair(self) -> Optional[Tuple[str, str]]:
-        """① 层坐标对（仅注解 / 字段角色命中；无注解返回 None，**不回落列名**）。"""
+        """① 层主坐标对（geometry 优先，其次字段 role=lng/lat 配对的第一组；
+        无注解返回 None，**不回落列名**）。"""
         geometry = self.dataset_semantic.get("geometry")
         if isinstance(geometry, dict):
             lng = self._existing(geometry.get("lngColumn"))
@@ -449,9 +505,9 @@ class FieldResolver:
             if lng and lat:
                 return lng, lat
         # 字段级 role=lng/lat 兜底（注解了角色但未写 geometry）
-        role_lng, role_lat = self.column_by_role("lng"), self.column_by_role("lat")
-        if role_lng and role_lat and role_lng != role_lat:
-            return role_lng, role_lat
+        pairs = self.role_coord_pairs()
+        if pairs:
+            return pairs[0][1], pairs[0][2]
         return None
 
     def coord_pair(self) -> Optional[Tuple[str, str]]:
@@ -613,22 +669,24 @@ class FieldResolver:
     # ── 轨迹几何（pathSpec）──────────────────────────────────────
 
     def coord_pairs(self) -> List[Tuple[str, str, str]]:
-        """数据集级多坐标组声明：返回 [(名称, lng列, lat列)]。
+        """多坐标组声明：返回 [(名称, lng列, lat列)]。
 
-        缺省返回空（调用方回退列名启发式）；声明了但列不存在则忽略该组，避免半生效。
+        优先级：显式 coordPairs（声明了列且列存在于结果集）→ 字段角色 role=lng/lat 配对；
+        都没有时返回空（调用方回退 geometry/画像/列名启发式）。
         """
         raw = self.dataset_semantic.get("coordPairs")
-        if not isinstance(raw, list):
-            return []
-        out: List[Tuple[str, str, str]] = []
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            lng = self._existing(item.get("lngColumn"))
-            lat = self._existing(item.get("latColumn"))
-            if lng and lat:
-                out.append((str(item.get("name") or "").strip(), lng, lat))
-        return out
+        if isinstance(raw, list):
+            out: List[Tuple[str, str, str]] = []
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                lng = self._existing(item.get("lngColumn"))
+                lat = self._existing(item.get("latColumn"))
+                if lng and lat:
+                    out.append((str(item.get("name") or "").strip(), lng, lat))
+            if out:
+                return out
+        return self.role_coord_pairs()
 
     def path_spec(self) -> Dict[str, Any]:
         """数据集级轨迹几何声明：{mode, column, pointKeys, fromPairIndex, toPairIndex}。

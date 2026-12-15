@@ -162,9 +162,20 @@ def _rows_from_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
-def _load_rows_from_db() -> list[dict[str, Any]]:
-    """从 MySQL 案例事实表读取日度数据；不可用时返回空列表。"""
-    db_id, db_info = _discover_database()
+def _load_rows_from_db(database_id: str = "") -> list[dict[str, Any]]:
+    """从指定数据源（未指定时自动发现）的日度事实表读取数据；不可用时返回空列表。"""
+    if database_id:
+        db_id, db_info = database_id, {}
+        try:
+            from agents.tools import fetch_all_databases
+            for item in fetch_all_databases() or []:
+                if str(item.get("id") or "") == database_id:
+                    db_info = item
+                    break
+        except Exception:
+            db_info = {}
+    else:
+        db_id, db_info = _discover_database()
     if not db_id:
         return []
     sql = (
@@ -248,14 +259,28 @@ def load_radar_dimension() -> list[dict[str, Any]]:
     return result.get("rows", [])
 
 
-def load_rows(path: Path | None = None) -> list[dict[str, Any]]:
-    if path is None and SOURCE_MODE != "csv":
-        cached = _cached_rows()
-        if cached:
-            return cached
-        db_rows = _load_rows_from_db()
+def load_rows(path: Path | None = None, database_id: str = "",
+              allow_csv_fallback: bool = True) -> list[dict[str, Any]]:
+    """读取指标计算所需的日度数据。
+
+    Args:
+        path: 显式 CSV 文件路径（仅离线/测试使用）。
+        database_id: 指定数据源时只从该数据源读取，不自动发现其他库。
+        allow_csv_fallback: 数据库读取失败时是否回退 CSV；专题模块必须传 False。
+    """
+    target_db = database_id or ""
+    if path is None and (SOURCE_MODE != "csv" or target_db):
+        if not target_db:
+            cached = _cached_rows()
+            if cached:
+                return cached
+        db_rows = _load_rows_from_db(target_db)
         if db_rows:
             return db_rows
+        if target_db and not allow_csv_fallback:
+            raise MetricsError(f"数据源 {target_db} 未返回可用的日度指标数据")
+    if not allow_csv_fallback and path is None:
+        raise MetricsError("数据库不可用且禁止回退 CSV")
     target = path or CSV_PATH
     if not target.exists():
         raise MetricsError(f"演示数据文件不存在：{target}")

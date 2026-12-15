@@ -48,9 +48,24 @@ public class AnnotationValidator {
      * <p>time 与 radius 刻意不在其中：一张表有多个时间列（发布时间、结束时间、报告时间）
      * 或多个半径列（探测半径、打击半径）是正常建模，运行期按列顺序取第一个作为事件时间，
      * 半径则全部参与绘制。</p>
+     *
+     * <p>lng/lat 也不在其中：允许一张表声明多组成对坐标（如起点/终点），由
+     * {@link #checkCoordinateRoles} 校验“数量相等且可按列名前缀唯一配对”，
+     * 运行期按配对结果生成多坐标组（见 {@code field_resolver.role_coord_pairs}）。</p>
      */
     private static final List<String> STRICT_ROLES = List.of(
-            "lng", "lat", "seq", "altitude", "speed", "heading", "status");
+            "seq", "altitude", "speed", "heading", "status");
+
+    /** 经纬度列名中的坐标词（与 Python 侧 dimension_graph.coord_role_key 保持一致）。 */
+    private static final List<String> LNG_TOKENS =
+            List.of("longitude", "lng", "lon", "经度", "东经");
+    private static final List<String> LAT_TOKENS =
+            List.of("latitude", "lat", "纬度", "北纬");
+    /** 角色坐标组排序提示：起点语义在前、终点语义在后（与 Python order_coord_pairs 对齐）。 */
+    private static final List<String> COORD_START_HINTS =
+            List.of("origin", "start", "from", "src", "source", "begin", "起点", "始发", "出发", "源");
+    private static final List<String> COORD_END_HINTS =
+            List.of("dest", "destination", "end", "to", "target", "终点", "到达", "目的");
 
     /** 阵营规范值：命中这些值才吃语义色，其余由调色板稳定分配。 */
     private static final Set<String> FACTION_CANONICAL = Set.of("蓝方", "红方", "blue", "red");
@@ -127,6 +142,16 @@ public class AnnotationValidator {
     public Result validate(String tableName, List<Map<String, Object>> tableColumns,
                            String datasetSemantic, List<FieldSemantic> fields,
                            String datasetId) {
+        return validate(tableName, tableColumns, datasetSemantic, fields, datasetId, true);
+    }
+
+    /**
+     * 校验重载：{@code checkCoordinatePairing=false} 仅用于“单字段草稿逐条审核”，
+     * 此时成对字段可能只落库了一半，暂不判定坐标角色数量/配对，由最终整表状态校验兜底。
+     */
+    public Result validate(String tableName, List<Map<String, Object>> tableColumns,
+                           String datasetSemantic, List<FieldSemantic> fields,
+                           String datasetId, boolean checkCoordinatePairing) {
         Result result = new Result();
         List<FieldSemantic> items = fields == null ? List.of() : fields;
         Map<String, String> columnIndex = indexColumns(tableColumns);
@@ -139,6 +164,9 @@ public class AnnotationValidator {
             checkFieldColumns(items, columnIndex, result);
             checkDatasetReferences(datasetSemantic, columnIndex, result);
             checkRoleConflicts(items, result);
+            if (checkCoordinatePairing) {
+                checkCoordinateRoles(items, result);
+            }
             checkStatusValues(items, result);
             checkFieldValueMaps(items, result);
             checkDatasetConsistency(datasetSemantic, items, result);
@@ -208,6 +236,20 @@ public class AnnotationValidator {
                 requireColumn(item, "trackGroupKey", columnIndex, result);
             }
         }
+        JsonNode coordPairs = node.get("coordPairs");
+        if (coordPairs != null && coordPairs.isArray()) {
+            for (JsonNode pair : coordPairs) {
+                if (pair == null || !pair.isObject()) {
+                    continue;
+                }
+                requireColumn(pair.get("lngColumn"), "coordPairs.lngColumn", columnIndex, result);
+                requireColumn(pair.get("latColumn"), "coordPairs.latColumn", columnIndex, result);
+            }
+        }
+        JsonNode pathSpec = node.get("pathSpec");
+        if (pathSpec != null && pathSpec.isObject()) {
+            requireColumn(pathSpec.get("column"), "pathSpec.column", columnIndex, result);
+        }
         requireColumn(node.get("eventTimeColumn"), "eventTimeColumn", columnIndex, result);
     }
 
@@ -244,6 +286,209 @@ public class AnnotationValidator {
                 result.errors.add("角色 " + entry.getKey() + " 被多个字段声明（"
                         + String.join("、", entry.getValue())
                         + "），运行期只会取第一个，请只保留一个");
+            }
+        }
+    }
+
+    /** 角色坐标配对结果：pairs 每项为 {组名, lng列, lat列}；unmatched 为无法配对的列。 */
+    public static final class CoordRolePairing {
+        private final List<String[]> pairs = new ArrayList<>();
+        private final List<String> unmatchedLng = new ArrayList<>();
+        private final List<String> unmatchedLat = new ArrayList<>();
+
+        public List<String[]> getPairs() { return pairs; }
+        public List<String> getUnmatchedLng() { return unmatchedLng; }
+        public List<String> getUnmatchedLat() { return unmatchedLat; }
+        public boolean isComplete() { return unmatchedLng.isEmpty() && unmatchedLat.isEmpty(); }
+    }
+
+    /**
+     * 把列名归一成坐标组前缀键（去掉经纬度词与分隔符）；无法识别返回 null。
+     *
+     * <p>与 Python 侧 {@code dimension_graph.coord_role_key} 同一口径：
+     * {@code origin_lng/origin_lat → origin}、{@code 起点经度/起点纬度 → 起点}、
+     * {@code start_x/start_y → start}。</p>
+     */
+    public static String coordRoleKey(String column, boolean lat) {
+        String low = column == null ? "" : column.trim().toLowerCase(Locale.ROOT);
+        if (low.isEmpty()) {
+            return null;
+        }
+        String key = null;
+        for (String token : lat ? LAT_TOKENS : LNG_TOKENS) {
+            int idx = low.indexOf(token);
+            if (idx >= 0) {
+                key = low.substring(0, idx) + low.substring(idx + token.length());
+                break;
+            }
+        }
+        if (key == null) {
+            String suffix = lat ? "_y" : "_x";
+            if (low.endsWith(suffix)) {
+                key = low.substring(0, low.length() - suffix.length());
+            }
+        }
+        if (key == null) {
+            return null;
+        }
+        return key.replaceAll("[\\s_\\-]+", "");
+    }
+
+    /**
+     * 按列名前缀把 role=lng / role=lat 配成坐标组（与 Python 侧同一算法）。
+     *
+     * <p>规则：前缀键下唯一一对优先；剩余若只有一对则直接配对；
+     * 其余剩余项交给调用方处理（保存期拒绝、运行期告警忽略）。</p>
+     */
+    public static CoordRolePairing pairCoordinateRoles(List<String> lngColumns,
+                                                       List<String> latColumns) {
+        List<String> lngList = cleanColumns(lngColumns);
+        List<String> latList = cleanColumns(latColumns);
+        Map<String, List<String>> latByKey = new LinkedHashMap<>();
+        for (String column : latList) {
+            String key = coordRoleKey(column, true);
+            if (key != null) {
+                latByKey.computeIfAbsent(key, k -> new ArrayList<>()).add(column);
+            }
+        }
+        Map<String, Integer> lngKeyCounts = new LinkedHashMap<>();
+        for (String column : lngList) {
+            String key = coordRoleKey(column, false);
+            if (key != null) {
+                lngKeyCounts.merge(key, 1, Integer::sum);
+            }
+        }
+        CoordRolePairing pairing = new CoordRolePairing();
+        List<String> usedLat = new ArrayList<>();
+        List<String> remainingLng = new ArrayList<>();
+        List<String> remainingKeys = new ArrayList<>();
+        for (String column : lngList) {
+            String key = coordRoleKey(column, false);
+            List<String> candidates = new ArrayList<>();
+            if (key != null) {
+                for (String latCol : latByKey.getOrDefault(key, List.of())) {
+                    if (!usedLat.contains(latCol)) {
+                        candidates.add(latCol);
+                    }
+                }
+            }
+            if (key != null && Integer.valueOf(1).equals(lngKeyCounts.get(key))
+                    && candidates.size() == 1) {
+                usedLat.add(candidates.get(0));
+                pairing.pairs.add(new String[]{key, column, candidates.get(0)});
+            } else {
+                remainingLng.add(column);
+                remainingKeys.add(key);
+            }
+        }
+        List<String> remainingLat = new ArrayList<>();
+        for (String column : latList) {
+            if (!usedLat.contains(column)) {
+                remainingLat.add(column);
+            }
+        }
+        if (remainingLng.size() == 1 && remainingLat.size() == 1) {
+            String key = remainingKeys.get(0);
+            pairing.pairs.add(new String[]{key == null ? "" : key,
+                    remainingLng.get(0), remainingLat.get(0)});
+            remainingLng = new ArrayList<>();
+            remainingLat = new ArrayList<>();
+        }
+        pairing.unmatchedLng.addAll(remainingLng);
+        pairing.unmatchedLat.addAll(remainingLat);
+        return pairing;
+    }
+
+    /** 按“起点语义在前、终点语义在后、其余按组名”排序角色坐标组（与 Python 对齐）。 */
+    public static void orderCoordinatePairs(List<String[]> pairs) {
+        pairs.sort((a, b) -> {
+            String nameA = a[0] == null ? "" : a[0];
+            String nameB = b[0] == null ? "" : b[0];
+            int hintA = hintRank(nameA);
+            int hintB = hintRank(nameB);
+            if (hintA != hintB) {
+                return Integer.compare(hintA, hintB);
+            }
+            return nameA.compareTo(nameB);
+        });
+    }
+
+    private static int hintRank(String name) {
+        for (int i = 0; i < COORD_START_HINTS.size(); i++) {
+            if (name.contains(COORD_START_HINTS.get(i))) {
+                return i;
+            }
+        }
+        for (int i = 0; i < COORD_END_HINTS.size(); i++) {
+            if (name.contains(COORD_END_HINTS.get(i))) {
+                return 100 + i;
+            }
+        }
+        return 1000;
+    }
+
+    private static List<String> cleanColumns(List<String> columns) {
+        List<String> out = new ArrayList<>();
+        if (columns == null) {
+            return out;
+        }
+        for (String column : columns) {
+            if (column != null && !column.trim().isEmpty()) {
+                out.add(column.trim());
+            }
+        }
+        return out;
+    }
+
+    /**
+     * R6.1：lng/lat 允许多组，但必须成对且能唯一配对。
+     *
+     * <p>单个 lng/lat 的历史用法不受影响；声明多组时数量必须相等、按列名前缀可配对，
+     * 否则运行期会静默丢列，因此拒绝保存并给出明确修正提示。</p>
+     */
+    private void checkCoordinateRoles(List<FieldSemantic> fields, Result result) {
+        List<String> lngCols = new ArrayList<>();
+        List<String> latCols = new ArrayList<>();
+        for (FieldSemantic field : fields) {
+            JsonNode node = parse(field.getSemanticJson());
+            if (node == null) {
+                continue;
+            }
+            String role = node.path("role").asText("");
+            if ("lng".equals(role)) {
+                lngCols.add(field.getColumn());
+            } else if ("lat".equals(role)) {
+                latCols.add(field.getColumn());
+            }
+        }
+        if (lngCols.size() <= 1 && latCols.size() <= 1) {
+            return;
+        }
+        if (lngCols.size() != latCols.size()) {
+            result.errors.add("坐标角色不成对：role=lng 有 " + lngCols.size() + " 个（"
+                    + String.join("、", lngCols) + "），role=lat 有 " + latCols.size() + " 个（"
+                    + String.join("、", latCols)
+                    + "），数量不一致无法两两配对，未配对的列运行期不会被使用，请补齐或删减");
+            return;
+        }
+        CoordRolePairing pairing = pairCoordinateRoles(lngCols, latCols);
+        if (!pairing.isComplete()) {
+            result.errors.add("坐标角色无法按列名前缀配对（未配对 lng："
+                    + (pairing.getUnmatchedLng().isEmpty()
+                        ? "无" : String.join("、", pairing.getUnmatchedLng()))
+                    + "；lat："
+                    + (pairing.getUnmatchedLat().isEmpty()
+                        ? "无" : String.join("、", pairing.getUnmatchedLat()))
+                    + "），请使用相同前缀命名（如 origin_lng/origin_lat、dest_lng/dest_lat）");
+            return;
+        }
+        for (String[] pair : pairing.getPairs()) {
+            String lngKey = coordRoleKey(pair[1], false);
+            String latKey = coordRoleKey(pair[2], true);
+            if (lngKey != null && latKey != null
+                    && !lngKey.isEmpty() && !latKey.isEmpty() && !lngKey.equals(latKey)) {
+                result.warnings.add("坐标列 " + pair[1] + " 与 " + pair[2]
+                        + " 的列名前缀不一致，已按剩余唯一一对配对，请确认经纬度是否成对");
             }
         }
     }

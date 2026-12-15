@@ -629,7 +629,7 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
     # 坐标：注解优先 → 能力画像 → 列名启发式；画像命中时整体替换候选，
     # 避免误配到同表的其它坐标前缀（如 JD/WD 这类拼音缩写列）
     annotated_pairs = resolver.coord_pairs()
-    annotated_pair = resolver.annotated_coord_pair()
+    annotated_pair = None if annotated_pairs else resolver.annotated_coord_pair()
     profile_pair = None if (annotated_pairs or annotated_pair) else resolver.profile_geo_pair()
     if annotated_pairs:
         pairs = annotated_pairs
@@ -718,7 +718,8 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
         mode = spec["mode"]
         col = str(spec.get("column") or "")
         keys = spec.get("pointKeys") if isinstance(spec.get("pointKeys"), dict) else {}
-        pairs = _find_coord_pairs(columns)
+        # from_to 使用外层已解析的坐标组（注解 coordPairs/role 配对优先、列名启发式兜底），
+        # 不能再用列名重算，否则注解声明的坐标组会被绕过
         path_id_field = (_find_field(columns, ("track_id", "route_id", "path_id",
                                                "segment_id", "trip_id", "id")) or id_field)
         path_name_field = (_find_field(columns, ("track_name", "route_name",
@@ -1008,6 +1009,9 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
     pair = _pick_coord_pair(pairs, ("event", "home", ""))
     if not pair:
         pair = _pick_coord_pair(pairs)
+    if not pair:
+        # 声明了 pathSpec/坐标注解但当前结果集没有任何可用坐标对：保留空态，不抛异常
+        return done(empty)
     lng_field, lat_field = pair
     points = []
     seen = set()  # 基地等档案表多行同坐标去重

@@ -54,12 +54,12 @@
                        placeholder="实体ID + 任务列">
               <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
             </el-select>
-            <label class="ds-meta-label">经度</label>
-            <el-select v-model="dsSemantic.geometry.lngColumn" size="small" clearable filterable placeholder="自动">
+            <label class="ds-meta-label">主经度</label>
+            <el-select v-model="dsSemantic.geometry.lngColumn" size="small" clearable filterable placeholder="主坐标（其余按角色配对）">
               <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
             </el-select>
-            <label class="ds-meta-label">纬度</label>
-            <el-select v-model="dsSemantic.geometry.latColumn" size="small" clearable filterable placeholder="自动">
+            <label class="ds-meta-label">主纬度</label>
+            <el-select v-model="dsSemantic.geometry.latColumn" size="small" clearable filterable placeholder="主坐标（其余按角色配对）">
               <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
             </el-select>
             <label class="ds-meta-label">半径</label>
@@ -259,8 +259,8 @@ const ROLE_OPTIONS = [
   { label: '标识', value: 'id', desc: '唯一标识列：用于分组、去重与航迹拆分（如设备编号、目标 ID）' },
   { label: '名称', value: 'name', desc: '可读名称列：图上标注与图例展示用（如呼号、目标名称）' },
   { label: '时间', value: 'time', desc: '事件时间列：时间轴与回放按它排序聚合' },
-  { label: '经度', value: 'lng', desc: '经度坐标：地图定位必需，取值一般在 -180 ~ 180' },
-  { label: '纬度', value: 'lat', desc: '纬度坐标：地图定位必需，取值一般在 -90 ~ 90' },
+  { label: '经度', value: 'lng', desc: '经度坐标：地图定位必需，取值一般在 -180 ~ 180；支持多组成对标注（如 origin_lng/origin_lat、dest_lng/dest_lat）' },
+  { label: '纬度', value: 'lat', desc: '纬度坐标：地图定位必需，取值一般在 -90 ~ 90；支持多组成对标注，须与经度数量相等且前缀一致' },
   { label: '半径', value: 'radius', desc: '半径/覆盖范围（公里）：用于绘制能力圈、打击圈' },
   { label: '序号', value: 'seq', desc: '航迹点序号：同一实体按它排序串成航线' },
   { label: '度量', value: 'measure', desc: '数值度量：可聚合的指标值（如得分、数量、命中率）' },

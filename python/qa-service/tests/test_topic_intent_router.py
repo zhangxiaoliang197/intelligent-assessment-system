@@ -1,0 +1,124 @@
+"""专题定制意图路由单元测试。
+
+文件定位：qa-service 测试文件，覆盖 topic_intent_router 的路由规划解析与校验。
+作用：验证候选能力、合法计划解析、没有上一板块时禁止修订、非法输出抛出规划错误。
+"""
+import json
+import os
+import sys
+import unittest
+from unittest.mock import patch
+
+SERVICE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if SERVICE_ROOT not in sys.path:
+    sys.path.insert(0, SERVICE_ROOT)
+
+import topic_intent_router as router_mod  # noqa: E402
+from agents.router_core import RouterPlanningError  # noqa: E402
+
+
+class TopicIntentRouterTest(unittest.TestCase):
+    def test_candidates_depend_on_context(self):
+        names = {c.name for c in router_mod.build_topic_candidates(True, False)}
+        self.assertIn("topic_sql_query", names)
+        self.assertNotIn("topic_metric_query", names)
+        self.assertNotIn("topic_block_revise", names)
+        with_prev = {c.name for c in router_mod.build_topic_candidates(True, True)}
+        self.assertIn("topic_block_revise", with_prev)
+        no_db = {c.name for c in router_mod.build_topic_candidates(False, False)}
+        self.assertNotIn("topic_sql_query", no_db)
+        self.assertNotIn("topic_metric_query", no_db)
+        self.assertIn("topic_clarify", no_db)
+
+    def test_route_returns_followup_intent(self):
+        payload = {
+            "intent": "followup_block", "tool": "topic_block_revise",
+            "side": "blue", "dimension": "base", "templateHint": None,
+            "topN": None, "order": None, "blockId": "blk_1",
+            "normalizedQuestion": "蓝方各基地战备完好率",
+            "reason": "沿用上一板块", "confidence": 0.9,
+        }
+        fake_llm = lambda system, user: json.dumps(payload, ensure_ascii=False)
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=fake_llm):
+            intent = router_mod.route_topic_intent(
+                "那蓝方呢", database_id="db_1", database_name="库",
+                previous_block={"id": "blk_1", "title": "红方各基地战备完好率"},
+                previous_question="红方各基地战备完好率",
+            )
+        self.assertEqual(intent.intent_type, "followup_block")
+        self.assertEqual(intent.tool, "topic_block_revise")
+        self.assertEqual(intent.side, "blue")
+        self.assertEqual(intent.normalized_question, "蓝方各基地战备完好率")
+
+    def test_revise_without_previous_block_repaired_or_raises(self):
+        bad = json.dumps({"tool": "topic_block_revise", "intent": "followup_block"})
+        calls = {"n": 0}
+
+        def fake_llm(system, user):
+            calls["n"] += 1
+            return bad
+
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=fake_llm):
+            with self.assertRaises(RouterPlanningError):
+                router_mod.route_topic_intent(
+                    "换成饼图", database_id="db_1", previous_block=None,
+                )
+        self.assertEqual(calls["n"], 2)
+
+    def test_invalid_json_raises_after_repair(self):
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=lambda s, u: "不是JSON"):
+            with self.assertRaises(RouterPlanningError):
+                router_mod.route_topic_intent("随便问", database_id="db_1")
+
+    def test_direct_answer_reply_parsed(self):
+        payload = {
+            "intent": "direct_answer", "tool": "topic_direct_answer",
+            "reason": "寒暄问候", "reply": "你好！我是专题定制助手，请告诉我你想展示什么数据。",
+            "confidence": 0.95,
+        }
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=lambda s, u: json.dumps(payload, ensure_ascii=False)):
+            intent = router_mod.route_topic_intent("你好")
+        self.assertEqual(intent.intent_type, "direct_answer")
+        self.assertEqual(intent.reply, "你好！我是专题定制助手，请告诉我你想展示什么数据。")
+        self.assertEqual(intent.to_dict()["reply"], intent.reply)
+
+    def test_long_reply_not_truncated_at_200_chars(self):
+        long_reply = "可直接查的指标包括：" + "、".join(f"指标{i}" for i in range(1, 80)) + "等。"
+        self.assertGreater(len(long_reply), 200)
+        payload = {
+            "intent": "direct_answer", "tool": "topic_direct_answer",
+            "reason": "能力说明", "reply": long_reply, "confidence": 0.9,
+        }
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=lambda s, u: json.dumps(payload, ensure_ascii=False)):
+            intent = router_mod.route_topic_intent("你能做什么")
+        self.assertEqual(intent.reply, long_reply)
+
+    def test_rule_evidence_injected_into_user_message(self):
+        captured = {}
+        payload = {"tool": "topic_sql_query", "intent": "new_block", "confidence": 0.8}
+
+        def fake_llm(system, user):
+            captured["system"] = system
+            captured["user"] = user
+            return json.dumps(payload, ensure_ascii=False)
+
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=fake_llm):
+            router_mod.route_topic_intent(
+                "前 5 名按基地分组",
+                database_id="db_1",
+                rule_evidence={"topN": 5, "order": "desc"},
+            )
+        self.assertIn("【规则辅助线索（仅供参考，非最终决策）】", captured["user"])
+        self.assertIn("topN", captured["user"])
+        self.assertIn("规则辅助线索只是参考", captured["system"])
+        self.assertNotIn("topic_metric_query", captured["system"])
+
+
+if __name__ == "__main__":
+    unittest.main()

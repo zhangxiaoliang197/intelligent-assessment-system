@@ -1,32 +1,25 @@
-"""专题定制接口（对话式）。
+"""专题定制接口（对话式，全 SQL 取数 + 意图路由 + 多轮记忆 + 自动刷新）。
 
-流水线：
-    用户提问 → 解析指标意图 → 取指标结果 → 按结果形态选择可视化模板 → 渲染板块
-
-模板选择规则（结果决定模板，而不是关键词硬编码）：
-    结果带地理坐标（点位/航线/圆形区域） → map（地图态势）
-    结果是分类计数（如跑道状态）         → pie
-    结果按日期展开                       → line
-    结果只有一个数值                     → metric（指标卡）
-    其它                                 → bar（柱状），可显式指定 table
-
-意图解析：优先调用管理后台配置的大模型，未配置或解析失败时回退关键词规则；
-规则也认不出时返回「澄清」板块，不再默认给某个指标。
-
-会话：复用 admin-service 的聊天会话表（type='topic'），数据落在 MySQL。
+文件定位：qa-service 专题定制模块的 HTTP 接口与板块生成编排层。
+作用：
+    1. 提供会话 CRUD、提问生成板块、专题保存/读取/删除、板块批量刷新接口；
+    2. 通过 topic_datasource 绑定用户选择的数据源，彻底移除 CSV 读取与演示模式；
+    3. 所有卡片数据一律通过业务 SQL 查询数据库（大模型生成 SQL 或用户自定义 SQL），
+       Python 只做 SQL 执行与结果结构归一化，不做任何聚合计算；
+    4. 复用评估分析公共记忆模块（agents/conversation_memory）与路由内核（agents/router_core）
+       实现多轮记忆注入、意图识别和追问修订；
+    5. 每个板块持久化 querySpec 与结果快照，支持自动刷新保持数据最新。
 """
 from __future__ import annotations
 
-import re
-
-import csv
+import asyncio
 import json
+import logging
 import os
 import re
-import statistics
 import time
-import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
 
@@ -34,336 +27,27 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 import chat_client
-from airpower_metrics import compute_side, load_rows
+from agents import conversation_memory as shared_memory
+from agents.session_context import load_previous_topic_block, project_topic_block, _parse_metadata
+from topic_datasource import TopicDataContext, TopicDataError, resolve_context
+from topic_block_detail import build_block_detail, extract_sql_tables, save_custom_sql
+from topic_intent_router import TopicIntent, route_topic_intent
+from topic_refresh import apply_query_result, compute_block_hash, refresh_block
+from topic_result_infer import (
+    choose_template as _choose_template,
+    infer_generated_result as _infer_generated_result,
+    make_result_title as _make_result_title,
+)
+from topic_sql_generator import _load_llm_config as _load_sql_llm_config
+from topic_sql_generator import _post_llm, generate_sql
+
+logger = logging.getLogger("topic.api")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOPIC_DIR = os.path.join(BASE_DIR, "data", "topics")
-DATA_DIR = os.path.join(BASE_DIR, "data", "demo_airpower")
 SESSION_TYPE = "topic"
 
 router = APIRouter(prefix="/topic", tags=["专题定制"])
-
-_SIDE_LABELS = {"red": "红方", "blue": "蓝方", "both": "红蓝双方"}
-_FACTION_COLORS = {"红方": "#ef4444", "蓝方": "#2563eb"}
-
-# ─────────────────────────── 指标注册表 ───────────────────────────
-# kind = numeric：可聚合的数值指标；kind = geo：本身带坐标的态势指标
-METRICS: dict[str, dict[str, Any]] = {
-    "index": {
-        "name": "制空权指数", "unit": "分", "kind": "numeric", "agg": "index", "column": None,
-        "keywords": ["制空权", "制空", "空权指数", "综合指数"],
-    },
-    "ready_rate": {
-        "name": "战备完好率", "unit": "%", "kind": "numeric", "agg": "avg_pct", "column": "ready_rate",
-        "keywords": ["战备完好", "完好率", "可用率", "完备率"],
-    },
-    "mission_success": {
-        "name": "任务完成率", "unit": "%", "kind": "numeric", "agg": "avg_pct", "column": "mission_success_rate",
-        "keywords": ["任务完成", "完成率", "成功率"],
-    },
-    "sorties": {
-        "name": "出动架次", "unit": "架次", "kind": "numeric", "agg": "sum", "column": "sorties",
-        "keywords": ["出动", "架次", "出击"],
-    },
-    "radar_hours": {
-        "name": "雷达保障时长", "unit": "小时/日", "kind": "numeric", "agg": "avg", "column": "radar_hours",
-        "keywords": ["雷达保障", "保障时长", "雷达"],
-    },
-    "losses": {
-        "name": "战损数", "unit": "架", "kind": "numeric", "agg": "sum", "column": "losses",
-        "keywords": ["战损", "损失", "被击落", "损伤"],
-    },
-    "fuel_days": {
-        "name": "油料保障天数", "unit": "天", "kind": "numeric", "agg": "avg", "column": "fuel_days",
-        "keywords": ["油料", "燃油", "补给天数"],
-    },
-    "runway": {
-        "name": "跑道状态", "unit": "个", "kind": "status", "agg": "status", "column": "runway_status",
-        "keywords": ["跑道", "起降条件", "跑道状态"],
-    },
-    # ── 带坐标的态势指标 ──
-    "tracks": {
-        "name": "兵力航迹", "kind": "geo", "layer": "tracks",
-        "keywords": ["航迹", "轨迹", "航线", "飞行", "巡逻", "态势"],
-    },
-    "events": {
-        "name": "侦察打击事件", "kind": "geo", "layer": "events",
-        "keywords": ["事件分布", "事件位置", "侦察打击事件"],
-    },
-    "recon_events": {
-        "name": "侦察事件", "kind": "geo", "layer": "events", "kind_filter": "侦察",
-        "keywords": ["侦察事件", "侦察发现", "侦察位置", "侦察分布", "侦察"],
-    },
-    "strike_events": {
-        "name": "打击事件", "kind": "geo", "layer": "events", "kind_filter": "打击",
-        "keywords": ["打击事件", "打击位置", "打击分布", "突击事件", "打击"],
-    },
-    "targets": {
-        "name": "目标分布", "kind": "geo", "layer": "targets",
-        "keywords": ["目标", "雷达站", "指挥所", "阵地"],
-    },
-    "threats": {
-        "name": "威胁源", "kind": "geo", "layer": "threats",
-        "keywords": ["威胁", "防空", "火力", "导弹阵地"],
-    },
-    "bases": {
-        "name": "兵力驻地", "kind": "geo", "layer": "bases",
-        "keywords": ["驻地", "部署", "兵力分布", "机场分布", "基地分布"],
-    },
-    "ship_strikes": {
-        "name": "舰船被打击", "kind": "geo", "layer": "ship_strikes",
-        "keywords": ["舰船被打击", "舰船遭打击", "舰船毁伤", "舰艇被打击", "舰船损失", "舰船战损"],
-    },
-    "ships": {
-        "name": "舰船态势", "kind": "geo", "layer": "ships",
-        "keywords": ["舰船态势", "舰艇态势", "舰船分布", "舰船位置", "舰艇分布", "军舰分布", "舰船"],
-    },
-    "radar_strikes": {
-        "name": "雷达被打击", "kind": "geo", "layer": "radar_strikes",
-        "keywords": ["雷达被打击", "雷达遭打击", "雷达毁伤", "雷达损毁", "雷达战损"],
-    },
-    "radars": {
-        "name": "雷达态势", "kind": "geo", "layer": "radars",
-        "keywords": ["雷达态势", "雷达分布", "雷达部署", "雷达位置", "雷达站分布",
-                     "雷达覆盖", "覆盖范围", "探测范围", "雷达侦察范围", "雷达"],
-    },
-    # ── 数量类指标（按机型/舰种/雷达类型计数，来自快照）──
-    "aircraft_count": {
-        "name": "飞机数量", "kind": "count", "csv": "map_aircraft.csv",
-        "count_field": "type_name", "label": "机型", "unit": "架",
-        "keywords": ["飞机数量", "各类飞机", "各型飞机", "飞机总数", "机队规模", "多少架飞机"],
-    },
-    "ship_count": {
-        "name": "舰船数量", "kind": "count", "csv": "map_ships.csv",
-        "count_field": "ship_type", "label": "舰种", "unit": "艘",
-        "keywords": ["舰船数量", "各类舰船", "各型舰船", "舰艇数量", "舰船总数",
-                     "多少艘", "几艘船", "多少艘船", "船有几艘", "各有几艘", "谁舰种更全",
-                     "编成规模", "水面舰艇数量", "舰艇编成", "水面舰艇编成"],
-    },
-    "radar_count": {
-        "name": "雷达数量", "kind": "count", "csv": "map_radars.csv",
-        "count_field": "radar_type", "label": "雷达类型", "unit": "部",
-        "keywords": ["雷达数量", "各类雷达", "各型雷达", "雷达总数", "多少部雷达",
-                     "雷达部署数量", "雷达部署", "雷达编成"],
-    },
-    # ── 弹药消耗：按武器类型统计打击次数 ──
-    "ammo_consumption": {
-        "name": "弹药消耗", "kind": "count", "csv": "map_events.csv",
-        "count_field": "weapon_type", "label": "弹药类型", "unit": "枚",
-        "filter": {"field": "kind", "value": "打击"},
-        "keywords": ["弹药消耗", "弹药数", "消耗弹药", "投放弹药", "弹药使用",
-                     "投了多少弹药", "投弹", "用弹量", "弹药"],
-    },
-    # ── 舰船战损数量：按毁伤等级统计 ──
-    "ship_strike_count": {
-        "name": "舰船战损数量", "kind": "count", "csv": "map_ship_strikes.csv",
-        "count_field": "damage_level", "label": "毁伤等级", "unit": "起",
-        "default_template": "pie",
-        "keywords": ["舰船战损数量", "舰船战损数", "舰船毁伤数量", "舰船被打击数量",
-                     "舰船损失数量", "舰船战损", "舰船被打成", "舰船受伤", "舰船毁伤等级",
-                     "水面舰艇战损", "舰艇战损", "舰艇毁伤情况"],
-    },
-    # ── 明细列表类 ──
-    "strike_list": {
-        "name": "打击事件详情", "kind": "list", "csv": "map_events.csv",
-        "filter": {"field": "kind", "value": "打击"},
-        "columns": [("时间", "event_time"), ("打击机", "aircraft_name"),
-                    ("目标", "target_name"), ("武器", "weapon_type"), ("结果", "hit_result")],
-        "keywords": ["打击事件详情", "打击事件列表", "打击记录", "打击明细", "打击事件明细",
-                     "打击行动明细", "打击行动详情", "打击效果明细"],
-    },
-    "ship_strike_list": {
-        "name": "对舰船打击事件详情", "kind": "list", "csv": "map_ship_strikes.csv",
-        "columns": [("时间", "event_time"), ("舰船", "ship_name"), ("属方", "faction"),
-                    ("武器", "weapon_type"), ("攻击方", "attacker"), ("毁伤", "damage_level")],
-        "keywords": ["对舰船打击事件", "舰船打击事件详情", "舰船被打击详情",
-                     "舰船被打击列表", "舰船打击明细", "舰船战损明细",
-                     "舰船被谁打", "对舰打击详情", "被谁打得最狠",
-                     "遭袭事件", "遭袭明细", "被袭事件", "舰艇遭袭"],
-    },
-    # ── 飞机毁伤等级分布（严重/中等/轻伤）──
-    "damage_severity": {
-        "name": "飞机毁伤等级", "kind": "count", "csv": "map_battle_damage.csv",
-        "count_field": "severity", "label": "毁伤等级", "unit": "架",
-        "default_template": "pie",
-        "keywords": ["被打掉", "被打伤", "毁伤程度", "飞机毁伤等级", "战损等级",
-                     "重伤轻伤", "毁伤分布"],
-    },
-    # ── 未命中/未摧毁的打击明细 ──
-    "strike_miss_list": {
-        "name": "未命中打击明细", "kind": "list", "csv": "map_events.csv",
-        "filter": {"field": "kind", "value": "打击"},
-        "row_filter": {"field": "hit_result", "values": ["未命中"]},
-        "columns": [("时间", "event_time"), ("打击机", "aircraft_name"),
-                    ("目标", "target_name"), ("武器", "weapon_type"), ("结果", "hit_result")],
-        "keywords": ["没打中", "未命中", "脱靶", "没打掉", "打击失败", "未摧毁"],
-    },
-    # ── 当前在空飞机数（单值）──
-    "airborne_now": {
-        "name": "当前在空飞机数", "kind": "stat", "csv": "map_tracks.csv",
-        "stat": "latest_distinct", "count_field": "aircraft_id", "time_field": "record_time",
-        "unit": "架",
-        "keywords": ["当前在空", "在空飞机数", "现在多少架在空", "当前空中飞机",
-                     "在空数量", "空中飞机数", "在天上飞", "还在飞", "空中还有几架"],
-    },
-}
-
-DIMENSIONS: dict[str, dict[str, str]] = {
-    "base": {"name": "基地", "column": "airbase", "label": "基地"},
-    "type": {"name": "机型", "column": "aircraft_type", "label": "机型"},
-    "date": {"name": "日期", "column": "date", "label": "日期"},
-}
-
-# ─────────────────────────── 数据字典（供指标生成使用） ───────────────────────────
-# 只有这里列出的字段才能被生成出来的指标引用，避免模型编字段
-DATA_DICTIONARY: dict[str, dict[str, str]] = {
-    "sorties": {"label": "出动架次", "type": "number"},
-    "mission_success_rate": {"label": "任务完成率", "type": "number"},
-    "ready_rate": {"label": "战备完好率", "type": "number"},
-    "losses": {"label": "战损数", "type": "number"},
-    "radar_hours": {"label": "雷达保障时长", "type": "number"},
-    "fuel_days": {"label": "油料保障天数", "type": "number"},
-    "runway_status": {"label": "跑道状态", "type": "category"},
-}
-
-ALLOWED_AGGS = {"sum", "avg", "max", "min", "count", "std", "median", "ratio"}
-
-DYNAMIC_FILE = os.path.join(DATA_DIR, "dynamic_indicators.json")
-
-# 运行时动态指标：key -> spec（启动时从文件加载，生成后立即持久化）
-_DYNAMIC: dict[str, dict[str, Any]] = {}
-
-
-def _load_dynamic() -> None:
-    global _DYNAMIC
-    try:
-        with open(DYNAMIC_FILE, encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            _DYNAMIC = {k: v for k, v in data.items() if isinstance(v, dict)}
-    except Exception:
-        _DYNAMIC = {}
-
-
-def _save_dynamic() -> None:
-    try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        tmp = f"{DYNAMIC_FILE}.tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(_DYNAMIC, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, DYNAMIC_FILE)
-    except Exception:
-        pass
-
-
-def _metric_spec(key: str | None) -> dict[str, Any] | None:
-    if not key:
-        return None
-    return METRICS.get(key) or _DYNAMIC.get(key)
-
-
-def _match_dynamic(query: str) -> str | None:
-    q = query.lower()
-    for key, spec in _DYNAMIC.items():
-        if any(str(w).lower() in q for w in spec.get("keywords", [])):
-            return key
-    return None
-
-
-_INDICATOR_SYSTEM = """你是指标定义生成器。系统预置指标里没有用户要的指标，请基于数据字典生成一个可执行定义。
-只输出 JSON，字段：
-{
-  "name": "指标中文名（<=12字）",
-  "unit": "单位（如 架次/%/天/架）",
-  "agg": "sum|avg|max|min|count|std|median|ratio",
-  "field": "字段名（agg 不是 ratio 时必填）",
-  "numerator": "分子字段（ratio 时必填）",
-  "denominator": "分母字段（ratio 时必填）",
-  "scale": 1 或 100,
-  "keywords": ["能命中该指标的中文关键词", "..."]
-}
-数据字典（只能引用下列字段）：
-sorties=出动架次(number) mission_success_rate=任务完成率(0-1)
-ready_rate=战备完好率(0-1) losses=战损数(number) radar_hours=雷达保障时长(number)
-fuel_days=油料保障天数(number) runway_status=跑道状态(category，只能 count)
-分组维度：airbase=基地 aircraft_type=机型 date=日期
-规则：
-1. 只能用数据字典里的字段；
-2. 比率类（如"战损率"=战损/架次）用 agg="ratio" + numerator/denominator，scale=100 表示百分比；
-3. 与评估数据无关的问题，输出 {"unsupported": true}。"""
-
-
-def _llm_generate_indicator(query: str) -> dict[str, Any] | None:
-    """让模型生成一个新的指标定义；校验通过后注册并返回 key。"""
-    cfg = _llm_config()
-    if not cfg:
-        return None
-
-    body = {
-        "model": cfg["model"],
-        "temperature": 0.1,
-        "max_tokens": 400,
-        "messages": [
-            {"role": "system", "content": _INDICATOR_SYSTEM},
-            {"role": "user", "content": query},
-        ],
-    }
-    payload = _post_llm(cfg, body, timeout=25)
-    if payload is None:
-        return None
-    text = payload["choices"][0]["message"]["content"]
-    text = re.sub(r"^```(?:json)?|```$", "", str(text).strip(), flags=re.MULTILINE).strip()
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(data, dict) or data.get("unsupported"):
-        return None
-
-    agg = str(data.get("agg") or "").strip()
-    if agg not in ALLOWED_AGGS:
-        return None
-    name = str(data.get("name") or "").strip()[:12]
-    if not name:
-        return None
-
-    spec: dict[str, Any] = {
-        "name": name,
-        "unit": str(data.get("unit") or "").strip()[:10],
-        "kind": "numeric",
-        "agg": agg,
-        "dynamic": True,
-    }
-    if agg == "ratio":
-        num, den = str(data.get("numerator") or ""), str(data.get("denominator") or "")
-        if num not in DATA_DICTIONARY or den not in DATA_DICTIONARY:
-            return None
-        spec.update({"numerator": num, "denominator": den,
-                     "scale": 100.0 if data.get("scale") in (100, "100", 100.0) else 1.0})
-    else:
-        field = str(data.get("field") or "")
-        if field not in DATA_DICTIONARY:
-            return None
-        if agg != "count" and DATA_DICTIONARY[field]["type"] != "number":
-            return None
-        spec["field"] = field
-
-    keywords = [str(k).strip() for k in (data.get("keywords") or []) if str(k).strip()][:8]
-    if name not in keywords:
-        keywords.insert(0, name)
-    spec["keywords"] = keywords
-
-    key = f"dyn_{abs(hash(name + agg + str(spec.get('field') or spec.get('numerator')))) % 10**8:08d}"
-    _DYNAMIC[key] = spec
-    _save_dynamic()
-    return key
-
-
-DIM_KEYWORDS: list[tuple[str, list[str]]] = [
-    ("type", ["机型", "机种", "型号", "j-20", "j-16", "j-10", "f-35", "f-16", "按飞机"]),
-    ("date", ["日期", "每天", "每日", "逐日", "趋势", "走势", "变化", "时间"]),
-    ("base", ["基地", "机场", "各场站"]),
-]
 
 CHART_KEYWORDS: list[tuple[str, list[str]]] = [
     ("map", ["地图", "态势图", "上图"]),
@@ -373,435 +57,61 @@ CHART_KEYWORDS: list[tuple[str, list[str]]] = [
     ("bar", ["柱", "条形", "对比", "排名"]),
     ("metric", ["指数", "数值", "多少", "得分"]),
 ]
-
-TEMPLATES = {"map", "bar", "line", "pie", "table", "metric"}
-
-# ─────────────────────────── 地图数据 ───────────────────────────
-
-_LAYER_TITLES = {
-    "tracks": "航迹态势",
-    "events": "事件位置分布",
-    "targets": "目标分布",
-    "threats": "威胁源分布",
-    "bases": "兵力驻地分布",
-    "ships": "舰船态势分布",
-    "ship_strikes": "舰船被打击位置",
-    "radars": "雷达态势分布",
-    "radar_strikes": "雷达被打击位置",
-}
-
-_cache: dict[str, tuple[float, list[dict[str, str]]]] = {}
-
-
-def _load_csv(name: str) -> list[dict[str, str]]:
-    """读取 data/demo_airpower 下的地图数据快照（带 mtime 缓存）。"""
-    path = os.path.join(DATA_DIR, name)
-    if not os.path.exists(path):
-        return []
-    mtime = os.path.getmtime(path)
-    cached = _cache.get(name)
-    if cached and cached[0] == mtime:
-        return cached[1]
-    rows: list[dict[str, str]] = []
-    try:
-        with open(path, encoding="utf-8", newline="") as fh:
-            rows = list(csv.DictReader(fh))
-    except Exception:
-        rows = []
-    _cache[name] = (mtime, rows)
-    return rows
+RANKING_WORDS = ("最多", "最少", "最高", "最低", "最差", "最好", "最强", "最弱",
+                 "排名", "排序", "前几", "谁最", "哪个基地最", "最紧张", "最短",
+                 "最不足", "最严重", "排行", "哪个最")
+ASC_WORDS = ("最紧张", "最少", "最低", "最差", "最弱", "最短", "最不足")
+CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+          "六": 6, "七": 7, "八": 8, "九": 9, "十": 10, "两": 2}
+TOP_N_RE = re.compile(r"前\s*([0-9]+|[一二三四五六七八九十两])\s*(?:个|名|项|位|类|种|条)?")
+UNSUPPORTED_RULES: list[tuple[str, list[str]]] = [
+    ("时间范围过滤", ["之后", "之前", "以后", "以前", "以来", "截至", "截止", "最近", "过去"]),
+    ("按具体机型筛选", ["j-20", "j-16", "j-10", "f-35", "f-16", "h-6k", "kj-500", "歼-20", "歼-16", "歼-10"]),
+    ("统计聚合（标准差/同比/环比等）", ["标准差", "方差", "中位数", "同比", "环比", "增长率", "均值", "平均值", "求和", "总计", "累计"]),
+]
+CHAT_WORDS = ("你好", "您好", "谢谢", "在吗", "再见", "你是谁", "你能做什么", "怎么用", "帮助")
+DIM_KEYWORDS: list[tuple[str, list[str]]] = [
+    ("type", ["机型", "机种", "型号", "j-20", "j-16", "j-10", "f-35", "f-16", "按飞机"]),
+    ("date", ["日期", "每天", "每日", "逐日", "趋势", "走势", "变化", "时间"]),
+    ("base", ["基地", "机场", "各场站"]),
+]
+SIDE_LABELS = {"red": "红方", "blue": "蓝方", "both": "红蓝双方"}
 
 
-def _f(value: Any, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+# ─────────────────────────── 规则解析辅助 ───────────────────────────
+
+def _now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
 
 
-def _point(name: str, lng: float, lat: float, props: dict[str, Any] | None = None,
-           route_name: str = "") -> dict[str, Any]:
-    point: dict[str, Any] = {
-        "name": name,
-        "lng": round(lng, 6),
-        "lat": round(lat, 6),
-        "raw": f"{name} ({lng:.4f}, {lat:.4f})",
-        "props": props or {},
-    }
-    if props:
-        point["propLabels"] = {k: k for k in props}
-    if route_name:
-        point["routeName"] = route_name
-    return point
-
-
-def _faction_key(value: str) -> str:
-    """把红方/蓝方/red/blue 统一成 red/blue，避免 CSV 英文阵营与中文阵营对不上。"""
-    text = str(value or "").strip().lower()
-    if text in ("red", "红方", "红", "我方", "己方"):
-        return "red"
-    if text in ("blue", "蓝方", "蓝", "敌方", "对方"):
-        return "blue"
-    return text
-
-
-def _match_side(faction: str, side: str) -> bool:
-    return side == "both" or _faction_key(faction) == side
-
-
-_coords_cache: dict[str, Any] = {"at": 0.0, "coords": {}}
-
-
-def _base_coords_from_db() -> dict[str, tuple[float, float]]:
-    """从数据源的 airpower_base 表读基地坐标（数据源已登记时优先走这里）。"""
-    try:
-        from airpower_metrics import _discover_database
-        from agents.tools import execute_sql_on_database
-        db_id, _ = _discover_database()
-        if not db_id:
-            return {}
-        result = execute_sql_on_database(
-            db_id,
-            "SELECT base_name, lng, lat FROM airpower_base "
-            "WHERE lng IS NOT NULL AND lat IS NOT NULL",
-        )
-        if not result.get("success"):
-            return {}
-        coords: dict[str, tuple[float, float]] = {}
-        for row in result.get("rows") or []:
-            low = {str(k).lower(): v for k, v in row.items()}
-            name, lng, lat = low.get("base_name"), low.get("lng"), low.get("lat")
-            if name and lng is not None and lat is not None:
-                coords[str(name)] = (_f(lng), _f(lat))
-        return coords
-    except Exception:
-        return {}
-
-
-def _base_coords() -> dict[str, tuple[float, float]]:
-    """基地坐标映射：优先数据库（airpower_base.lng/lat），不可用时回退 CSV 镜像。"""
-    now_ts = time.time()
-    if _coords_cache["coords"] and now_ts - _coords_cache["at"] < 60:
-        return _coords_cache["coords"]
-
-    coords = _base_coords_from_db()
-    if coords:
-        _coords_cache.update({"at": now_ts, "coords": coords})
-        return coords
-
-    for row in _load_csv("base_coords.csv"):
-        lng_raw, lat_raw = row.get("lng"), row.get("lat")
-        if lng_raw in (None, "") or lat_raw in (None, ""):
-            continue
-        coords[row.get("base_name", "")] = (_f(lng_raw), _f(lat_raw))
-    _coords_cache.update({"at": now_ts, "coords": coords})
-    return coords
-
-
-def _geo_tracks(side: str) -> dict[str, Any]:
-    grouped: dict[str, list[dict[str, str]]] = {}
-    for row in _load_csv("map_tracks.csv"):
-        if not _match_side(row.get("faction", ""), side):
-            continue
-        grouped.setdefault(row.get("aircraft_name", "未知"), []).append(row)
-
-    routes, points = [], []
-    for name, items in grouped.items():
-        items.sort(key=lambda r: _f(r.get("seq")))
-        faction = items[0].get("faction", "")
-        points_of_route = [
-            _point(
-                f"{name} #{i + 1}", _f(item.get("track_lng")), _f(item.get("track_lat")),
-                {
-                    "时间": item.get("record_time", ""),
-                    "高度(m)": int(_f(item.get("altitude_m"))),
-                    "速度(km/h)": int(_f(item.get("speed_kmh"))),
-                    "阵营": faction,
-                },
-                route_name=name,
-            )
-            for i, item in enumerate(items)
-        ]
-        # 抽稀：地图渲染与消息存储都不需要几百个点，等间隔保留 <=30 个
-        if len(points_of_route) > 30:
-            step = len(points_of_route) / 30.0
-            points_of_route = [points_of_route[min(int(i * step), len(points_of_route) - 1)]
-                               for i in range(30)]
-        route: dict[str, Any] = {"name": f"{name}（{len(items)} 点）", "points": points_of_route}
-        color = _FACTION_COLORS.get(faction)
-        if color:
-            route["color"] = color
-        routes.append(route)
-        if points_of_route:
-            points.append(points_of_route[0])
-    return {"geo_points": points, "geo_routes": routes, "geo_circles": []}
-
-
-def _geo_layer(layer: str, side: str, kind_filter: str | None = None,
-               with_circles: bool = True) -> dict[str, Any]:
-    points: list[dict] = []
-    circles: list[dict] = []
-
-    if layer == "targets":
-        for row in _load_csv("map_targets.csv"):
-            points.append(_point(row.get("target_name", ""), _f(row.get("lng")), _f(row.get("lat")), {
-                "类别": row.get("category", ""),
-                "重要度": row.get("importance", ""),
-                "防护等级": row.get("defense_level", ""),
-            }))
-    elif layer == "events":
-        for row in _load_csv("map_events.csv"):
-            kind = row.get("kind") or row.get("event_kind", "")
-            if kind_filter and kind != kind_filter:
-                continue
-            detail = row.get("note") or row.get("extra", "")
-            points.append(_point(
-                f"{kind}·{row.get('aircraft_name', '')}",
-                _f(row.get("lng")), _f(row.get("lat")),
-                {
-                    "类型": kind,
-                    "时间": row.get("event_time", ""),
-                    "目标": row.get("target_name", ""),
-                    "武器": row.get("weapon_type", ""),
-                    "结果": row.get("hit_result", ""),
-                    "说明": (detail or "")[:60],
-                },
-            ))
-    elif layer == "bases":
-        # 同一基地在 mock_aircraft 里有多条飞机记录，按基地名去重
-        seen: dict[str, dict[str, str]] = {}
-        for row in _load_csv("map_bases.csv"):
-            faction = row.get("faction", "")
-            if not _match_side(faction, side):
-                continue
-            name = row.get("base_name", "")
-            if name:
-                seen.setdefault(name, row)
-        for name, row in seen.items():
-            points.append(_point(name, _f(row.get("lng")), _f(row.get("lat")),
-                                 {"阵营": row.get("faction", "")}))
-    elif layer == "threats":
-        for row in _load_csv("map_threats.csv"):
-            lng, lat = _f(row.get("lng")), _f(row.get("lat"))
-            points.append(_point(row.get("threat_name", ""), lng, lat, {
-                "类型": row.get("threat_type", ""),
-                "威胁等级": row.get("threat_level", ""),
-                "探测半径(km)": row.get("detect_radius_km", ""),
-            }))
-            strike = _f(row.get("strike_radius_km"))
-            if strike > 0:
-                circles.append({
-                    "name": row.get("threat_name", ""),
-                    "center": {"lng": lng, "lat": lat},
-                    "radiusKm": strike,
-                    "color": "#f59e0b",
-                })
-    elif layer == "ships":
-        for row in _load_csv("map_ships.csv"):
-            faction = row.get("faction", "")
-            if not _match_side(faction, side):
-                continue
-            points.append(_point(row.get("ship_name", ""), _f(row.get("lng")), _f(row.get("lat")), {
-                "类型": row.get("ship_type", ""),
-                "阵营": faction,
-                "状态": row.get("status", ""),
-                "实力值": row.get("strength", ""),
-                "航速(节)": row.get("speed_kn", ""),
-                "时间": row.get("record_time", ""),
-            }))
-    elif layer == "ship_strikes":
-        for row in _load_csv("map_ship_strikes.csv"):
-            faction = row.get("faction", "")
-            if faction and not _match_side(faction, side):
-                continue
-            points.append(_point(f"舰船被打击·{row.get('ship_name', '')}",
-                                 _f(row.get("lng")), _f(row.get("lat")), {
-                "阵营": faction,
-                "时间": row.get("event_time", ""),
-                "武器": row.get("weapon_type", ""),
-                "攻击方": row.get("attacker", ""),
-                "毁伤": row.get("damage_level", ""),
-            }))
-    elif layer == "radars":
-        for row in _load_csv("map_radars.csv"):
-            faction = row.get("faction", "")
-            if not _match_side(faction, side):
-                continue
-            lng, lat = _f(row.get("lng")), _f(row.get("lat"))
-            points.append(_point(row.get("radar_name", ""), lng, lat, {
-                "类型": row.get("radar_type", ""),
-                "阵营": faction,
-                "状态": row.get("status", ""),
-                "探测距离(km)": row.get("detect_range_km", ""),
-                "侦察范围(km)": row.get("recon_range_km", ""),
-                "实力值": row.get("strength", ""),
-                "时间": row.get("record_time", ""),
-            }))
-            detect = _f(row.get("detect_range_km"))
-            if detect > 0 and with_circles:
-                circles.append({
-                    "name": row.get("radar_name", ""),
-                    "center": {"lng": lng, "lat": lat},
-                    "radiusKm": detect,
-                    "color": "#22c55e",
-                })
-        # 雷达多时全画会糊成一片，只保留探测距离最大的若干个
-        if len(circles) > 8:
-            circles.sort(key=lambda c: c["radiusKm"], reverse=True)
-            circles = circles[:8]
-    elif layer == "radar_strikes":
-        for row in _load_csv("map_radar_strikes.csv"):
-            faction = row.get("faction", "")
-            if faction and not _match_side(faction, side):
-                continue
-            points.append(_point(f"雷达被打击·{row.get('radar_name', '')}",
-                                 _f(row.get("lng")), _f(row.get("lat")), {
-                "阵营": faction,
-                "时间": row.get("event_time", ""),
-                "武器": row.get("weapon_type", ""),
-                "攻击方": row.get("attacker", ""),
-                "毁伤": row.get("damage_level", ""),
-            }))
-    return {"geo_points": points, "geo_routes": [], "geo_circles": circles}
-
-
-# ─────────────────────────── 统计型问答（直连数据库） ───────────────────────────
-def _run_sql(sql: str) -> list[dict[str, Any]]:
-    try:
-        from airpower_metrics import _discover_database
-        from agents.tools import execute_sql_on_database
-        db_id, _ = _discover_database()
-        if not db_id:
-            return []
-        res = execute_sql_on_database(db_id, sql)
-        return res.get("rows") or [] if res.get("success") else []
-    except Exception:
-        return []
-
-
-_SHIP_BAND = ("CASE WHEN strength>=80 THEN '完好(80+)' WHEN strength>=50 THEN '可用(50-79)' "
-              "WHEN strength>=20 THEN '受损(20-49)' ELSE '重创(<20)' END")
-
-ANALYTICS: dict[str, dict[str, Any]] = {
-    "loss_stats": {
-        "name": "战损统计", "keywords": ["战损统计", "损失统计", "战损情况", "战损分布"],
-        "sql": ("SELECT CONCAT(faction, '-', severity) AS 类别, COUNT(*) AS 数量 "
-                "FROM mock_battle_damage GROUP BY faction, severity ORDER BY 数量 DESC"),
-        "x": "类别", "y": "数量", "unit": "架次", "title": "战损统计（按阵营/严重程度）",
-        "chart": "bar",
-    },
-    "result_stats": {
-        "name": "战果统计", "keywords": ["战果", "命中统计", "毁伤效果", "打击效果"],
-        "sql": ("SELECT hit_result AS 命中结果, COUNT(*) AS 数量 FROM mock_strike_event "
-                "GROUP BY hit_result ORDER BY 数量 DESC"),
-        "x": "命中结果", "y": "数量", "unit": "次", "title": "战果统计（打击命中结果）",
-        "chart": "pie",
-    },
-    "airborne": {
-        "name": "在空飞机", "keywords": ["在空", "空中飞机", "几架在空中", "在空中", "空中兵力"],
-        "sql": ("SELECT record_time AS 时点, COUNT(DISTINCT aircraft_id) AS 在空数量 "
-                "FROM mock_track_point GROUP BY record_time ORDER BY 时点 DESC LIMIT 12"),
-        "x": "时点", "y": "在空数量", "unit": "架", "title": "在空飞机数量（近 12 个时点）",
-        "chart": "line", "reverse": True,
-    },
-    "available_equipment": {
-        "name": "可用装备",
-          "keywords": ["可用装备", "装备可用", "完好装备", "装备状态",
-                       "还能出动", "能出动", "还能打", "可用飞机", "可用舰船", "可用数量"],
-        "sql": (f"SELECT '舰船' AS 装备, {_SHIP_BAND} AS 状态, COUNT(*) AS 数量 "
-                "FROM mock_ship_situation WHERE record_time=(SELECT MAX(record_time) FROM mock_ship_situation) "
-                "GROUP BY 状态 UNION ALL "
-                f"SELECT '雷达' AS 装备, {_SHIP_BAND} AS 状态, COUNT(*) AS 数量 "
-                "FROM mock_radar_situation WHERE record_time=(SELECT MAX(record_time) FROM mock_radar_situation) "
-                "GROUP BY 状态 UNION ALL "
-                "SELECT '飞机' AS 装备, CASE WHEN status='在役' THEN '在役(可用)' ELSE '战损' END AS 状态, "
-                "COUNT(*) AS 数量 FROM mock_aircraft GROUP BY 状态"),
-        "x": "状态", "y": "数量", "unit": "个", "title": "可用装备（按实力值分档，最新时点）",
-        "chart": "table",
-    },
-}
-
-
-def _match_analytic(query: str) -> str | None:
-    for key, spec in ANALYTICS.items():
-        if any(word in query for word in spec["keywords"]):
-            return key
-    return None
-
-
-_EVENT_CHAIN_RE = re.compile(r"(M-\d{4})", re.IGNORECASE)
-
-
-def _event_chain(mission_id: str) -> list[dict[str, Any]]:
-    """按任务号串起：任务 → 侦察 → 打击 → 战损。"""
-    rows: list[dict[str, Any]] = []
-    base = _run_sql(
-        "SELECT mission_id, mission_name, mission_type, aircraft_name, target_id, start_time, end_time "
-        f"FROM mock_mission WHERE mission_id='{mission_id}'"
-    )
-    if not base:
-        return []
-    m = base[0]
-    rows.append({"阶段": "任务", "时间": m.get("start_time"), "飞机": m.get("aircraft_name"),
-                 "目标": m.get("target_id"), "说明": f"{m.get('mission_type')}任务：{m.get('mission_name')}"})
-    for r in _run_sql(
-        "SELECT event_time, aircraft_name, target_name, confidence FROM mock_recon_event "
-        f"WHERE mission_id='{mission_id}' ORDER BY event_time"
-    ):
-        rows.append({"阶段": "侦察", "时间": r.get("event_time"), "飞机": r.get("aircraft_name"),
-                     "目标": r.get("target_name"), "说明": f"置信度 {r.get('confidence')}"})
-    for r in _run_sql(
-        "SELECT event_time, aircraft_name, target_name, weapon_type, hit_result FROM mock_strike_event "
-        f"WHERE mission_id='{mission_id}' ORDER BY event_time"
-    ):
-        rows.append({"阶段": "打击", "时间": r.get("event_time"), "飞机": r.get("aircraft_name"),
-                     "目标": r.get("target_name"),
-                     "说明": f"{r.get('weapon_type')} → {r.get('hit_result')}"})
-    for r in _run_sql(
-        "SELECT event_time, aircraft_name, damage_type, severity FROM mock_battle_damage "
-        f"WHERE mission_id='{mission_id}' ORDER BY event_time"
-    ):
-        rows.append({"阶段": "战损", "时间": r.get("event_time"), "飞机": r.get("aircraft_name"),
-                     "目标": "-", "说明": f"{r.get('damage_type')} / {r.get('severity')}"})
-    return rows
-
-
-
-def _detect_side(query: str) -> str:
+def _detect_side_explicit(query: str) -> str | None:
     red_hit = any(k in query for k in ("红方", "我方", "己方", "红军"))
     blue_hit = any(k in query for k in ("蓝方", "敌方", "对手", "对方", "蓝军"))
-    # 只有真的同时提到两方、或明确说"双方/各方/红蓝"时才算双方；
-    # "对比"单独出现不应把明确指定的红方/蓝方抹成双方
     if any(k in query for k in ("红蓝", "双方", "两边", "各方")) or (red_hit and blue_hit):
         return "both"
     if blue_hit:
         return "blue"
-    return "red"
-
-
-def _detect_metric(query: str) -> str | None:
-    """按关键词匹配指标：命中的关键词越长越优先（避免"雷达"抢走"雷达被打击"）。"""
-    q = query.lower()
-    best, best_len = None, 0
-    for key, spec in METRICS.items():
-        for word in spec.get("keywords", []):
-            word_low = str(word).lower()
-            if word_low and word_low in q and len(word_low) > best_len:
-                best, best_len = key, len(word_low)
-    if best:
-        return best
-    # 明确要求地图但没提具体指标 → 默认航迹态势
-    if any(k in query for k in ("地图", "态势")):
-        return "tracks"
+    if red_hit:
+        return "red"
+    if "对比" in query:
+        return "both"
     return None
 
 
-def _detect_dimension(query: str, metric: str | None) -> str:
+def _detect_side(query: str) -> str:
+    return _detect_side_explicit(query) or "red"
+
+
+def _detect_dimension_explicit(query: str) -> str | None:
     q = query.lower()
     for key, words in DIM_KEYWORDS:
         if any(w in q for w in words):
             return key
-    return "base"
+    return None
+
+
+def _detect_dimension(query: str) -> str:
+    return _detect_dimension_explicit(query) or "base"
 
 
 def _detect_template_hint(query: str) -> str | None:
@@ -812,540 +122,27 @@ def _detect_template_hint(query: str) -> str | None:
     return None
 
 
-def _rule_intent(query: str) -> dict[str, Any]:
-    metric = _detect_metric(query)
-    return {
-        "side": _detect_side(query),
-        "metric": metric,
-        "dimension": _detect_dimension(query, metric),
-        "template_hint": _detect_template_hint(query),
-        "hint_source": "rule",
-        "source": "rule",
-        "matched": metric is not None,
-    }
+def _asks_ranking(query: str) -> bool:
+    return any(word in query for word in RANKING_WORDS)
 
 
-_LLM_SYSTEM = """你是军事评估系统的查询意图解析器。把用户的一句话解析成 JSON，只输出 JSON。
-字段：
-- side: "red" | "blue" | "both"
-- metric: 指标键，**只能**取下列值之一：
-  index(制空权指数) sorties(出动架次) mission_success(任务完成率) ready_rate(战备完好率)
-  radar_hours(雷达保障时长) losses(战损数) fuel_days(油料保障天数) runway(跑道状态)
-  tracks(兵力航迹/态势) events(侦察打击事件) targets(目标分布) threats(威胁源) bases(兵力驻地)
-  ships(舰船态势) ship_strikes(舰船被打击) radars(雷达态势) radar_strikes(雷达被打击)
-- dimension: "base" | "type" | "date"
-- template_hint: "bar" | "line" | "pie" | "table" | "metric" | "map" | null
-- title: 20 字内的中文标题
-规则：
-1. 提到"红蓝/双方/对比" → side="both"；
-2. 提到具体机型或"按机型" → dimension="type"；
-3. 提到趋势/每天/走势 → dimension="date"；
-4. **如果用户问的指标不在上面列表里**（例如"战损率""损失率""出动强度""中位数""标准差""波动"等派生或统计指标），
-   必须输出 {"metric": null, "reason": "需生成新指标"}，**不要**勉强映射到相近指标；
-5. 与评估数据无关的闲聊 → {"unrelated": true}。"""
-
-
-def _llm_config() -> dict[str, str] | None:
-    """读取管理后台配置的活跃大模型；未配置返回 None。"""
-    try:
-        from main import load_llm_config  # 延迟导入，避免循环依赖
-        cfg = load_llm_config() or {}
-    except Exception:
+def _top_n(query: str) -> int | None:
+    match = TOP_N_RE.search(query or "")
+    if not match:
         return None
-    api_key = str(cfg.get("apiKey") or "").strip()
-    api_url = str(cfg.get("apiUrl") or "").strip().rstrip("/")
-    model = str(cfg.get("model") or "").strip()
-    if not api_key or not api_url or not model:
-        return None
-    return {"apiKey": api_key, "apiUrl": api_url, "model": model}
+    token = match.group(1)
+    value = int(token) if token.isdigit() else CN_NUM.get(token, 0)
+    return value if 1 <= value <= 20 else None
 
 
-def _post_llm(cfg: dict[str, str], body: dict[str, Any], timeout: int = 25) -> dict[str, Any] | None:
-    payload = dict(body)
-    payload["model"] = cfg["model"]
-    req = urllib.request.Request(
-        f"{cfg['apiUrl']}/chat/completions",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        method="POST",
-    )
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Authorization", f"Bearer {cfg['apiKey']}")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
-
-
-def _llm_intent(query: str) -> dict[str, Any] | None:
-    cfg = _llm_config()
-    if not cfg:
-        return None
-
-    body = {
-        "temperature": 0.1,
-        "max_tokens": 300,
-        "messages": [
-            {"role": "system", "content": _LLM_SYSTEM},
-            {"role": "user", "content": query},
-        ],
-    }
-    payload = _post_llm(cfg, body)
-    if payload is None:
-        return None
-    try:
-        text = payload["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError):
-        return None
-
-    text = re.sub(r"^```(?:json)?|```$", "", str(text).strip(), flags=re.MULTILINE).strip()
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(data, dict) or data.get("unrelated"):
-        return None
-
-    side = data.get("side") if data.get("side") in _SIDE_LABELS else "red"
-    metric = data.get("metric") if data.get("metric") in METRICS else None
-    dimension = data.get("dimension") if data.get("dimension") in DIMENSIONS else None
-    hint = data.get("template_hint") if data.get("template_hint") in TEMPLATES else None
-    return {
-        "side": side,
-        "metric": metric,
-        "dimension": dimension or "base",
-        "template_hint": hint,
-        "hint_source": "llm" if hint else None,
-        "title": str(data.get("title") or "")[:40],
-        "source": "llm",
-        "matched": metric is not None,
-    }
-
-
-def _match_metric_any(query: str) -> tuple[str | None, str | None]:
-    """在预置指标与已生成的动态指标之间按「最长关键词」匹配。"""
+def _unsupported_notes(query: str, intent: dict[str, Any]) -> list[str]:
     q = query.lower()
-    best, best_len, source = None, 0, None
-    for key, spec in METRICS.items():
-        for word in spec.get("keywords", []):
-            wl = str(word).lower()
-            if wl and wl in q and len(wl) > best_len:
-                best, best_len, source = key, len(wl), "rule"
-    for key, spec in _DYNAMIC.items():
-        for word in spec.get("keywords", []):
-            wl = str(word).lower()
-            if wl and wl in q and len(wl) > best_len:
-                best, best_len, source = key, len(wl), "dynamic"
-    return best, source
+    return [label for label, words in UNSUPPORTED_RULES if any(w.lower() in q for w in words)]
 
 
-def parse_intent(query: str) -> dict[str, Any]:
-    """先匹配统计型问题；再匹配指标；都没有时让大模型现生成一个指标定义。"""
-    # 专有指标优先（关键词足够独特）：如"当前在空数"应出单值卡片，而不是走时间序列统计
-    # ship_strike_list 必须排在 strike_list 之前："对舰船打击事件详情"含"打击事件详情"子串
-    for special_key in ("airborne_now", "strike_miss_list", "ship_strike_list",
-                        "strike_list", "ammo_consumption", "damage_severity",
-                        "ship_strike_count"):
-        spec = METRICS[special_key]
-        if any(word in query for word in spec["keywords"]):
-            return {"side": _detect_side(query), "metric": special_key, "matched": True,
-                    "dimension": "type", "template_hint": _detect_template_hint(query),
-                    "hint_source": "rule" if _detect_template_hint(query) else None,
-                    "source": "rule", "title": spec["name"]}
-
-    analytic = _match_analytic(query)
-    if analytic:
-        return {"analytic": analytic, "side": _detect_side(query), "metric": None,
-                "dimension": "base", "template_hint": None, "hint_source": None,
-                "source": "analytic", "title": ANALYTICS[analytic]["name"]}
-
-    chain_match = _EVENT_CHAIN_RE.search(query)
-    if chain_match and any(k in query for k in ("链路", "事件", "经过", "过程")):
-        mid = chain_match.group(1).upper()
-        return {"event_chain": mid, "side": _detect_side(query), "metric": None,
-                "dimension": "base", "template_hint": None, "hint_source": None,
-                "source": "chain", "title": f"{mid} 事件链路"}
-
-    intent = _llm_intent(query)
-    if not intent:
-        intent = _rule_intent(query)
-
-    
-    # 明确要求按类型分组（按舰种/按机型/按雷达类型）时记下来，供取数阶段使用
-    if any(k in query for k in ("按舰种", "按机型", "按类型", "各舰种", "各机型", "按装备类型")):
-        intent["group_by_type"] = True
-
-    # 数量类问题优先走数量指标：模型容易把"各类飞机数"误判成"兵力驻地/态势"
-    if any(k in query for k in ("数量", "多少", "总数", "统计", "几架", "几艘", "几部")):
-        for count_key in ("aircraft_count", "ship_count", "radar_count"):
-            spec = METRICS[count_key]
-            if any(word in query for word in spec["keywords"]):
-                intent["metric"] = count_key
-                intent["matched"] = True
-                intent["source"] = "rule"
-                break
-
-    if not intent.get("metric"):
-        matched, matched_source = _match_metric_any(query)
-        if matched:
-            intent["metric"] = matched
-            intent["matched"] = True
-            intent["source"] = matched_source
-        else:
-            generated = _llm_generate_indicator(query)
-            if generated:
-                intent["metric"] = generated
-                intent["matched"] = True
-                intent["generated"] = True
-                intent["source"] = "generated"
-
-    # 显式阵营词以规则为准（模型的 side 判断偶尔会漏）
-    red_hit = any(k in query for k in ("红方", "我方", "己方", "红军"))
-    blue_hit = any(k in query for k in ("蓝方", "敌方", "对手", "对方", "蓝军"))
-    if any(k in query for k in ("红蓝", "双方", "两边", "各方")) or (red_hit and blue_hit):
-        intent["side"] = "both"
-    elif blue_hit:
-        intent["side"] = "blue"
-    elif red_hit or "对比" in query:
-        intent["side"] = "red"
-
-    # 侦察 / 打击事件按提问拆开（模型统一返回 events 时按关键词细分）
-    if intent.get("metric") == "events":
-        has_recon = "侦察" in query
-        has_strike = any(k in query for k in ("打击", "突击", "袭击", "轰炸"))
-        if has_recon and not has_strike:
-            intent["metric"] = "recon_events"
-        elif has_strike and not has_recon:
-            intent["metric"] = "strike_events"
-
-    # 用户显式写了图表类型（如「用柱状图展示」）时，以关键词为准，覆盖模型推断
-    explicit = _detect_template_hint(query)
-    if explicit:
-        intent["template_hint"] = explicit
-        intent["hint_source"] = "rule"
-    return intent
-
-
-# ─────────────────────────── 取指标结果 ───────────────────────────
-
-def _fmt_value(spec: dict[str, Any], value: float) -> float:
-    if spec.get("agg") == "avg_pct":
-        value *= 100
-    return round(value, 2)
-
-
-def _compute(subset: list[dict], spec: dict[str, Any]) -> float | None:
-    """按指标定义对一个分组求值。"""
-    agg = spec.get("agg")
-
-    if agg == "count":
-        return float(len(subset))
-
-    if agg == "ratio":
-        num_field, den_field = spec.get("numerator"), spec.get("denominator")
-        nums = [float(r[num_field]) for r in subset if r.get(num_field) is not None]
-        dens = [float(r[den_field]) for r in subset if r.get(den_field) is not None]
-        if not dens or sum(dens) == 0:
-            return None
-        return sum(nums) / sum(dens) * float(spec.get("scale") or 1.0)
-
-    field = spec.get("field") or spec.get("column")
-    if not field:
-        return None
-    vals = [float(r[field]) for r in subset if r.get(field) is not None]
-    if not vals:
-        return None
-
-    if agg == "sum":
-        return sum(vals)
-    if agg in ("avg", "avg_pct"):
-        return sum(vals) / len(vals)
-    if agg == "max":
-        return max(vals)
-    if agg == "min":
-        return min(vals)
-    if agg == "std":
-        return statistics.pstdev(vals) if len(vals) > 1 else 0.0
-    if agg == "median":
-        return statistics.median(vals)
-    return None
-
-
-def _aggregate(rows: list[dict], side: str, metric: str, dimension: str) -> list[dict[str, Any]]:
-    spec = _metric_spec(metric)
-    if not spec:
-        return []
-    dim_column = DIMENSIONS[dimension]["column"]
-    dim_label = DIMENSIONS[dimension]["label"]
-
-    groups: dict[str, list[dict]] = {}
-    for row in rows:
-        if side != "both" and row.get("side") != side:
-            continue
-        groups.setdefault(str(row.get(dim_column) or "未知"), []).append(row)
-
-    result: list[dict[str, Any]] = []
-    for key, subset in groups.items():
-        value = _compute(subset, spec)
-        if value is None:
-            continue
-        result.append({dim_label: key, "数值": _fmt_value(spec, value)})
-
-    if dimension == "date":
-        result.sort(key=lambda item: item[dim_label])
-    else:
-        result.sort(key=lambda item: item["数值"], reverse=True)
-    return result
-
-
-def _battle_damage_by_type(side: str) -> list[dict[str, Any]]:
-    """按机型统计战损架次，数据来自真实战损表快照（含阵营与机型）。"""
-    counts: dict[str, int] = {}
-    for row in _load_csv("map_battle_damage.csv"):
-        if not _match_side(row.get("faction", ""), side):
-            continue
-        type_name = row.get("type_name") or row.get("aircraft_name") or "未知"
-        counts[type_name] = counts.get(type_name, 0) + 1
-    return [{"机型": name, "数值": float(cnt)}
-            for name, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
-
-
-def fetch_result(intent: dict[str, Any]) -> dict[str, Any]:
-    """取指标结果：返回 rows + 可选的地理数据。"""
-    metric = intent.get("metric")
-    side = intent.get("side") or "red"
-    dimension = intent.get("dimension") or "base"
-    spec = _metric_spec(metric or "")
-    if not spec:
-        return {"kind": "empty", "rows": [], "dimension": dimension}
-
-    if spec["kind"] == "geo":
-        layer = spec["layer"]
-        geo = (_geo_layer(layer, side, spec.get("kind_filter"), intent.get("with_circles", True))
-               if layer != "tracks" else _geo_tracks(side))
-        return {
-            "kind": "geo",
-            "layer": layer,
-            "rows": [],
-            "dimension": dimension,
-            "title": (f"{_SIDE_LABELS.get(side, '')}{spec['name']}" if spec.get("kind_filter")
-                      else f"{_SIDE_LABELS.get(side, '')}{_LAYER_TITLES.get(layer, '态势')}"),
-            **geo,
-        }
-
-    if spec["kind"] == "status":
-        counts: dict[str, int] = {}
-        for row in load_rows():
-            if side != "both" and row.get("side") != side:
-                continue
-            status = str(row.get("runway_status") or "未知")
-            counts[status] = counts.get(status, 0) + 1
-        rows = [{"状态": k, "数量": v} for k, v in sorted(counts.items(), key=lambda kv: kv[1], reverse=True)]
-        return {"kind": "status", "rows": rows, "dimension": "base",
-                "x_field": "状态", "y_field": "数量", "unit": "个",
-                "title": f"{_SIDE_LABELS.get(side, '')}基地跑道状态分布"}
-
-    if metric == "index":
-        red = compute_side(load_rows(), "red", "v1.2")
-        blue = compute_side(load_rows(), "blue", "v1.2")
-        if side == "both":
-            rows = [{"阵营": "红方", "数值": red["index"]}, {"阵营": "蓝方", "数值": blue["index"]}]
-            title = "红蓝双方制空权指数对比"
-        else:
-            own, enemy = (red, blue) if side == "red" else (blue, red)
-            rows = [{"阵营": _SIDE_LABELS[side], "数值": own["index"]},
-                    {"阵营": "对方", "数值": enemy["index"]}]
-            title = f"制空权指数（{_SIDE_LABELS[side]}）"
-        return {"kind": "numeric", "rows": rows, "dimension": "side",
-                "x_field": "阵营", "y_field": "数值", "unit": spec["unit"], "title": title}
-
-    if side == "both" and spec.get("kind") not in ("count", "list", "stat"):
-        values = []
-        all_rows = load_rows()
-        for s in ("red", "blue"):
-            subset = [r for r in all_rows if r.get("side") == s]
-            if not subset:
-                continue
-            value = _compute(subset, spec)
-            if value is None:
-                continue
-            values.append({"阵营": _SIDE_LABELS[s], "数值": _fmt_value(spec, value)})
-        return {"kind": "numeric", "rows": values, "dimension": "side",
-                "x_field": "阵营", "y_field": "数值", "unit": spec.get("unit", ""),
-                "title": f"红蓝双方{spec['name']}对比"}
-
-    # 数量类指标：按类型/毁伤等级/武器/阵营计数
-    if spec.get("kind") == "count":
-        filter_cfg = spec.get("filter") or {}
-        rows_all = _load_csv(spec["csv"])
-        has_faction = bool(rows_all) and "faction" in rows_all[0]
-        # 明确说"按舰种/按类型/按机型"时，即使双方对比也按类型分组
-        group_by_type = bool(intent.get("group_by_type"))
-        group_by_side = side == "both" and has_faction and not group_by_type
-        counts: dict[str, int] = {}
-        for row in rows_all:
-            if filter_cfg and str(row.get(filter_cfg["field"], "")) != filter_cfg["value"]:
-                continue
-            if has_faction and not _match_side(row.get("faction", ""), side):
-                continue
-            if group_by_side:
-                key = _SIDE_LABELS.get(_faction_key(row.get("faction", "")), row.get("faction", ""))
-            else:
-                key = row.get(spec["count_field"]) or "未知"
-            counts[key] = counts.get(key, 0) + 1
-        dim_label = "阵营" if group_by_side else spec.get("label", "项目")
-        rows = [{dim_label: name, "数值": float(cnt)}
-                for name, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
-        result = {"kind": "numeric", "rows": rows, "dimension": "side" if group_by_side else "type",
-                  "x_field": dim_label, "y_field": "数值", "unit": spec["unit"],
-                  "title": f"{_SIDE_LABELS.get(side, '') if not group_by_side else ''}"
-                           f"{'各方' if group_by_side else '各' + dim_label}{spec['name']}"}
-        # 数量类默认柱状；用户显式要求饼图/表格时由规则意图覆盖
-        result["forced_template"] = spec.get("default_template") or "bar"
-        return result
-
-    # 明细列表类：直接给表格
-    if spec.get("kind") == "list":
-        filter_cfg = spec.get("filter") or {}
-        columns = spec.get("columns") or []
-        rows = []
-        row_filter = spec.get("row_filter") or {}
-        for row in _load_csv(spec["csv"]):
-            if filter_cfg and str(row.get(filter_cfg["field"], "")) != filter_cfg["value"]:
-                continue
-            if row_filter:
-                value = str(row.get(row_filter["field"], ""))
-                if value not in row_filter.get("values", []):
-                    continue
-            if "faction" in row and not _match_side(row.get("faction", ""), side):
-                continue
-            rows.append({label: row.get(field, "") for label, field in columns})
-        rows.sort(key=lambda item: str(item.get("时间", "")), reverse=True)
-        return {"kind": "list", "rows": rows, "dimension": "type",
-                "x_field": columns[0][0] if columns else "项目", "y_field": "",
-                "unit": "", "title": spec["name"], "forced_template": "table"}
-
-    # 单值统计类（如当前在空飞机数）
-    if spec.get("kind") == "stat":
-        rows_all = _load_csv(spec["csv"])
-        value = 0
-        if spec.get("stat") == "latest_distinct" and rows_all:
-            latest = max(str(r.get(spec["time_field"], "")) for r in rows_all)
-
-            def _count(subset: list[dict[str, Any]]) -> int:
-                return len({r.get(spec["count_field"]) for r in subset
-                            if str(r.get(spec["time_field"], "")) == latest})
-
-            has_faction = "faction" in rows_all[0]
-            if side == "both" and has_faction:
-                rows = []
-                for fac in ("red", "blue"):
-                    subset = [r for r in rows_all if _faction_key(r.get("faction", "")) == fac]
-                    rows.append({"阵营": _SIDE_LABELS[fac], "数值": float(_count(subset))})
-                return {"kind": "numeric", "rows": rows, "dimension": "side",
-                        "x_field": "阵营", "y_field": "数值", "unit": spec["unit"],
-                        "title": f"{spec['name']}（红蓝对比）", "forced_template": "bar"}
-            subset = [r for r in rows_all if _match_side(r.get("faction", ""), side)] \
-                if has_faction else rows_all
-            value = _count(subset)
-        return {"kind": "numeric", "rows": [{"项目": spec["name"], "数值": float(value)}],
-                "dimension": "type", "x_field": "项目", "y_field": "数值",
-                "unit": spec["unit"], "title": spec["name"], "forced_template": "metric"}
-
-    # 机型维度的战损走真实战损表：airpower_case_daily.aircraft_type 是随机填充的，
-    # 会把对方机型算进本方（曾出现"红方战损 F-16V 41 架"的错数）。
-    if metric == "losses" and dimension == "type":
-        rows = _battle_damage_by_type(side)
-        return {"kind": "numeric", "rows": rows, "dimension": "type",
-                "x_field": "机型", "y_field": "数值", "unit": "架次",
-                "title": f"{_SIDE_LABELS.get(side, '')}各机型战损数"}
-
-    rows = _aggregate(load_rows(), side, metric, dimension)
-    dim_label = DIMENSIONS[dimension]["label"]
-    result: dict[str, Any] = {
-        "kind": "numeric",
-        "rows": rows,
-        "dimension": dimension,
-        "x_field": dim_label,
-        "y_field": "数值",
-        "unit": spec["unit"],
-        "title": (f"{_SIDE_LABELS.get(side, '')}{spec['name']}趋势" if dimension == "date"
-                  else f"{_SIDE_LABELS.get(side, '')}各{dim_label}{spec['name']}"),
-    }
-
-    # 基地维度 + 有坐标映射时，结果本身可以上图
-    if dimension == "base":
-        coords = _base_coords()
-        if coords and rows and all(r.get(dim_label) in coords for r in rows):
-            result["geo_points"] = [
-                _point(r[dim_label], coords[r[dim_label]][0], coords[r[dim_label]][1],
-                       {"数值": r["数值"], "单位": spec["unit"]})
-                for r in rows
-            ]
-        elif rows:
-            result["geo_missing"] = [r[dim_label] for r in rows if r.get(dim_label) not in coords]
-    return result
-
-
-# ─────────────────────────── 选模板 + 渲染 ───────────────────────────
-
-def _validate_template(template: str, result: dict[str, Any], max_pie: int = 8) -> str:
-    """按结果形态修正模板：模型或关键词给出的模板若与数据不匹配，降级到合适模板。
-
-    max_pie 默认 8；用户显式要求饼图时放宽到 12，尊重用户选择。
-    """
-    rows = result.get("rows") or []
-    has_geo = bool(result.get("geo_points") or result.get("geo_routes"))
-    kind = result.get("kind")
-
-    if template == "map":
-        if has_geo:
-            return "map"
-        return "table" if kind == "status" else "bar"
-    if template == "metric" and len(rows) != 1:
-        return "bar"
-    if template == "pie" and len(rows) > max_pie:
-        return "bar"
-    if template == "line" and len(rows) < 2:
-        return "bar"
-    if not rows:
-        return "text"
-    return template
-
-
-def choose_template(result: dict[str, Any], hint: str | None, hint_source: str | None = None) -> str:
-    """结果形态决定模板。
-
-    - 用户**显式**指定的图表类型（hint_source=rule，例如「…用柱状图」）优先；
-    - 否则只要结果带坐标，就出地图（模型推断的图表偏好不覆盖地理能力）；
-    - 其余按结果形态自动选择。
-    """
-    has_geo = bool(result.get("geo_points") or result.get("geo_routes"))
-    rows = result.get("rows") or []
-    chart_hints = {"bar", "line", "pie", "table", "metric"}
-
-    if hint_source == "rule" and hint in chart_hints:
-        candidate = hint
-    elif has_geo:
-        candidate = "map"
-    elif hint in chart_hints:
-        candidate = hint
-    elif result.get("kind") == "status":
-        candidate = "pie"
-    elif result.get("dimension") == "date":
-        candidate = "line"
-    elif len(rows) == 1:
-        candidate = "metric"
-    else:
-        candidate = "bar"
-
-    # 用户显式要饼图时放宽分类上限（10~12 类仍可读），否则维持 8 类
-    max_pie = 12 if (hint_source == "rule" and candidate == "pie") else 8
-    return _validate_template(candidate, result, max_pie)
-
+# ─────────────────────────── 结果后处理与模板 ───────────────────────────
 
 def _geo_points_table(result: dict[str, Any]) -> list[dict[str, Any]]:
-    """把带坐标的结果摊平成点位清单，供「表格」模板使用。"""
     rows: list[dict[str, Any]] = []
     for p in result.get("geo_points") or []:
         props = p.get("props") or {}
@@ -1363,248 +160,480 @@ def _geo_points_table(result: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
-# 当前实现不了的条件，用于在板块上明确声明（避免"看起来答了其实没照做"）
-_UNSUPPORTED_RULES: list[tuple[str, list[str]]] = [
-    ("时间范围过滤", ["之后", "之前", "以后", "以前", "以来", "截至", "截止", "最近", "过去"]),
-    ("按具体机型筛选", ["j-20", "j-16", "j-10", "f-35", "f-16", "h-6k", "kj-500", "歼-20", "歼-16", "歼-10"]),
-    ("统计聚合（标准差/同比/环比等）", ["标准差", "方差", "中位数", "同比", "环比", "增长率", "均值", "平均值", "求和", "总计", "累计"]),
-]
+def _make_text_block(title: str, text: str, query: str,
+                     intent: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "id": f"blk_{uuid.uuid4().hex[:8]}",
+        "type": "text",
+        "template": "text",
+        "title": title,
+        "text": text,
+        "query": query,
+        "intent": intent or {},
+        "refreshedAt": _now_iso(),
+        "stale": False,
+        "refreshError": "",
+        "dataHash": "",
+    }
 
 
-def _unsupported_notes(query: str, intent: dict[str, Any]) -> list[str]:
-    q = query.lower()
-    notes = [label for label, words in _UNSUPPORTED_RULES if any(w.lower() in q for w in words)]
-    metrics_hit = [k for k, spec in METRICS.items()
-                   if any(str(w).lower() in q for w in spec.get("keywords", []))]
-    if len(metrics_hit) > 1:
-        notes.append("多指标并列（当前一次只展示一个指标）")
-    return notes
-
-
-_RANKING_WORDS = ("最多", "最少", "最高", "最低", "最差", "最好", "最强", "最弱",
-                  "排名", "排序", "前几", "谁最", "哪个基地最", "最紧张", "最短",
-                  "最不足", "最严重", "排行", "哪个最")
-# 这些词表示"越少越靠前"
-_ASC_WORDS = ("最紧张", "最少", "最低", "最差", "最弱", "最短", "最不足")
-
-
-def _asks_ranking(query: str) -> bool:
-    return any(word in query for word in _RANKING_WORDS)
-
-
-_CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
-           "六": 6, "七": 7, "八": 8, "九": 9, "十": 10, "两": 2}
-_TOP_N_RE = re.compile(r"前\s*([0-9]+|[一二三四五六七八九十两])\s*(?:个|名|项|位|类|种|条)?")
-
-
-def _top_n(query: str) -> int | None:
-    """从"前三/前 5 个"这类表述里取出条数，用于截断排行榜。"""
-    match = _TOP_N_RE.search(query or "")
-    if not match:
-        return None
-    token = match.group(1)
-    value = int(token) if token.isdigit() else _CN_NUM.get(token, 0)
-    return value if 1 <= value <= 20 else None
-
-
-def _geo_ranking_rows(result: dict[str, Any]) -> dict[str, Any] | None:
-    """把带数值的点位结果转成可排序的柱状数据（排名类问题用柱状比地图直观）。"""
-    points = result.get("geo_points") or []
-    if len(points) < 2:
-        return None
-    rows: list[dict[str, Any]] = []
-    unit = ""
-    for point in points:
-        props = point.get("props") or {}
-        value = props.get("数值")
-        if value is None:
-            return None
-        unit = unit or str(props.get("单位") or "")
-        rows.append({"基地": point.get("name", ""), "数值": float(value)})
-    rows.sort(key=lambda item: item["数值"], reverse=True)
-    return {"kind": "numeric", "rows": rows, "dimension": "base",
-            "x_field": "基地", "y_field": "数值", "unit": unit,
-            "title": result.get("title", "")}
-
-
-def render_block(result: dict[str, Any], template: str, intent: dict[str, Any], query: str) -> dict[str, Any]:
-    spec = _metric_spec(intent.get("metric")) or {}
-    notes = _unsupported_notes(query, intent)
-    block: dict[str, Any] = {
-        "type": template,
-        "title": result.get("title") or spec.get("name") or "分析结果",
+def _build_query_spec(
+    ctx: TopicDataContext,
+    *,
+    sql_source: str,
+    question: str,
+    params: dict[str, Any],
+    sql: str,
+    template: str,
+    title: str,
+    bindings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    try:
+        fingerprint = f"sha1:{ctx.index().version()}"
+    except Exception:
+        fingerprint = ""
+    try:
+        tables = extract_sql_tables(sql, ctx.index())
+    except Exception:  # noqa: BLE001
+        tables = []
+    return {
+        "version": 1,
+        "databaseId": ctx.database_id,
+        "databaseName": ctx.database_name,
+        "databaseType": ctx.database_type,
+        "dialect": ctx.dialect,
+        "sqlSource": sql_source,
+        "question": question,
+        "params": params,
+        "sql": sql,
+        "tables": tables,
+        "bindings": bindings or {},
+        "schemaFingerprint": fingerprint,
+        "resultMapping": {},
         "template": template,
     }
 
-    if template == "map":
-        block["geoPoints"] = result.get("geo_points") or []
-        block["routes"] = result.get("geo_routes") or []
-        block["circles"] = result.get("geo_circles") or []
-        if not (block["geoPoints"] or block["routes"]):
-            block["hint"] = "该指标暂无带坐标的数据"
-        if notes:
-            block["hint"] = ((block.get("hint") or "") + " ").strip() + \
-                "当前未实现：" + "、".join(notes) + "；结果按全量数据展示。"
-        return block
 
-    rows = result.get("rows") or []
-    if not rows and result.get("kind") == "geo":
-        # 态势指标 + 图表模板：把点位摊平成表格
+def _assemble_block(
+    *,
+    ctx: TopicDataContext,
+    result: dict[str, Any],
+    template: str,
+    query: str,
+    intent: dict[str, Any],
+    query_spec: dict[str, Any],
+    source_suffix: str = "",
+) -> dict[str, Any]:
+    """把查询结果组装为板块并写入 querySpec、dataHash、意图信息。"""
+    block_id = f"blk_{uuid.uuid4().hex[:8]}"
+    title = result.get("title") or _make_result_title(query)
+    source = f"业务库 · {ctx.database_name}" + (f" · {source_suffix}" if source_suffix else "")
+    base: dict[str, Any] = {
+        "id": block_id,
+        "type": template,
+        "template": template,
+        "title": title,
+        "source": source,
+        "query": query,
+        "intent": intent,
+        "querySpec": query_spec,
+        "refreshedAt": _now_iso(),
+        "stale": False,
+        "refreshError": "",
+        "dataHash": "",
+        "truncated": bool(result.get("truncated")),
+    }
+    notes = _unsupported_notes(query, intent)
+    if result.get("result_kind") == "geo" and template != "map":
+        # 用户显式要求表格/图表但指标是坐标数据：把点位摊平成表格
         rows = _geo_points_table(result)
         if rows:
-            block["type"] = "table"
-            block["template"] = "table"
-            block["rows"] = rows
-            block["columns"] = list(rows[0].keys())
-            block["hint"] = "该指标是点位数据，已按表格展示坐标明细"
-            return block
-
-    if not rows:
+            table_result = {
+                **result,
+                "result_kind": "list",
+                "rows": rows,
+                "columns": list(rows[0].keys()),
+                "x_field": list(rows[0].keys())[0],
+                "y_field": "",
+                "forced_template": "table",
+                "geo_points": [], "geo_routes": [], "geo_circles": [],
+                "row_count": len(rows),
+                "truncated": False,
+            }
+            template = "table"
+            base["type"] = "table"
+            base["template"] = "table"
+            base["hint"] = "该指标是点位数据，已按表格展示坐标明细"
+            result = table_result
+        else:
+            template = "map"
+            base["type"] = "map"
+            base["template"] = "map"
+    if result.get("result_kind") != "geo" and not result.get("rows") and not result.get("geo_points"):
         text = "该指标在当前数据源下没有可用数据"
         if notes:
             text += "\n当前未实现：" + "、".join(notes)
-        return {"type": "text", "title": "暂无数据", "text": text}
-
-    if template == "metric":
-        block["value"] = rows[0].get("数值")
-        block["unit"] = result.get("unit", "")
-        if len(rows) > 1:
-            block["extra"] = " / ".join(f"{r.get('阵营') or r.get('状态')} {r.get('数值')}" for r in rows[1:])
-        if notes:
-            block["hint"] = "当前未实现：" + "、".join(notes) + "；结果按全量数据展示。"
-        return block
-
-    block["rows"] = rows
-    row_keys = list(rows[0].keys())
-    x_field = result.get("x_field", "项目")
-    y_field = result.get("y_field", "数值")
-    # 明细类结果（如打击事件列表）column 不止两列，直接按行字段给全量列
-    if len(row_keys) > 2 or y_field not in row_keys:
-        block["columns"] = row_keys
-    else:
-        block["columns"] = [x_field, y_field]
-    block["config"] = {
-        "xField": x_field,
-        "yField": y_field,
+        return _make_text_block("暂无数据", text, query, intent)
+    if notes and template != "map":
+        base["hint"] = "当前未实现：" + "、".join(notes) + "；结果按全量数据展示。"
+    if result.get("geo_params"):
+        query_spec["geoParams"] = result["geo_params"]
+    query_spec["resultMapping"] = {
+        "columns": result.get("columns") or [],
+        "xField": result.get("x_field", ""),
+        "yField": result.get("y_field", ""),
         "unit": result.get("unit", ""),
+        "template": template,
+        "resultKind": result.get("result_kind") or "numeric",
+        "title": title,
     }
-    hints: list[str] = []
-    if result.get("geo_missing"):
-        hints.append("以下基地缺少坐标，结果以图表展示：" + "、".join(result["geo_missing"][:6])
-                     + "；在 base_coords.csv 补上坐标后会自动切换为地图模板")
-    if notes:
-        hints.append("当前未实现：" + "、".join(notes) + "；结果按全量数据展示")
-    if hints:
-        block["hint"] = "；".join(hints) + "。"
+    block = apply_query_result(base, result, query_spec.get("params") or {})
+    # apply_query_result 在深拷贝上更新了 resultMapping，这里回写到 query_spec，
+    # 保证落库的 resultMapping 模板/结果类型与实际卡片类型一致（自动刷新按它还原类型）。
+    applied_spec = block.get("querySpec")
+    if isinstance(applied_spec, dict) and isinstance(applied_spec.get("resultMapping"), dict):
+        query_spec["resultMapping"] = dict(applied_spec["resultMapping"])
+    query_spec["resultMapping"]["template"] = block.get("template") or block.get("type") or template
+    block["id"] = block_id
+    block["query"] = query
+    block["intent"] = intent
+    block["source"] = source
+    block["querySpec"] = query_spec
+    block["title"] = title
     return block
 
 
-def _generate(query: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    intent = parse_intent(query)
+# ─────────────────────────── SQL 生成取数 ───────────────────────────
 
-    if intent.get("analytic"):
-        spec = ANALYTICS[intent["analytic"]]
-        rows = _run_sql(spec["sql"])
-        if spec.get("reverse"):
-            rows = list(reversed(rows))
-        if rows:
-            result = {
-                "kind": "numeric", "rows": rows, "dimension": "base",
-                "x_field": spec["x"], "y_field": spec["y"], "unit": spec.get("unit", ""),
-                "title": spec["title"],
-            }
-            chart = spec.get("chart", "bar")
-            if chart == "table":
-                block = {"type": "table", "template": "table", "title": spec["title"],
-                         "rows": rows, "columns": list(rows[0].keys())}
-            else:
-                template = _validate_template(chart, result)
-                block = render_block(result, template, intent, query)
-        else:
-            block = {"type": "text", "template": "text", "title": spec["name"],
-                     "text": "该统计暂无可用的数据（数据源未连通或表为空）"}
-        intent["template"] = block["type"]
-        block["id"] = f"blk_{uuid.uuid4().hex[:8]}"
-        block["query"] = query
-        block["intent"] = intent
-        return block, intent
+def _memory_prompt_text(memory_bundle: Any, previous_block: dict[str, Any] | None,
+                        previous_question: str) -> str:
+    parts: list[str] = []
+    if memory_bundle is not None:
+        prompt_text = memory_bundle.to_prompt_text() if hasattr(memory_bundle, "to_prompt_text") else ""
+        if prompt_text:
+            parts.append(prompt_text)
+    projection = project_topic_block(previous_block)
+    if projection:
+        parts.append("【上一轮板块】\n" + json.dumps(projection, ensure_ascii=False)[:1500])
+    if previous_question:
+        parts.append("【上一轮问题】" + previous_question[:200])
+    return "\n\n".join(parts)
 
-    if intent.get("event_chain"):
-        mission_id = intent["event_chain"]
-        rows = _event_chain(mission_id)
-        if rows:
-            block = {"type": "table", "template": "table",
-                     "title": f"{mission_id} 事件链路（任务→侦察→打击→战损）",
-                     "rows": rows, "columns": list(rows[0].keys()),
-                     "hint": f"共 {len(rows)} 个节点，按时间排序"}
-        else:
-            block = {"type": "text", "template": "text", "title": f"{mission_id} 事件链路",
-                     "text": f"未找到任务 {mission_id} 的记录，请确认任务号（形如 M-0001）"}
-        intent["template"] = block["type"]
-        block["id"] = f"blk_{uuid.uuid4().hex[:8]}"
-        block["query"] = query
-        block["intent"] = intent
-        return block, intent
 
-    if not intent.get("metric"):
-        builtin = [spec["name"] for key, spec in METRICS.items() if spec.get("kind") != "geo"]
-        geo = [spec["name"] for spec in METRICS.values() if spec.get("kind") == "geo"]
-        generated = [spec.get("name", "") for spec in _DYNAMIC.values() if spec.get("name")]
-        lines = [
-            "没匹配到可用指标，可能是问法太泛，也可能是该指标需要的数据字段当前没有。",
-            "数值指标：" + "、".join(builtin + generated),
-            "态势指标（可出地图）：" + "、".join(geo),
-            "也可以问预置指标之外的派生指标，比如「红方战损率」「雷达保障时长中位数」，"
-            "只要能从上面这些字段算出来，系统会自动生成指标定义。",
-        ]
-        block = {
-            "type": "text",
-            "title": "没匹配到可用指标",
-            "text": "\n".join(lines),
-            "template": "text",
+def _generate_via_sql(
+    *,
+    question: str,
+    ctx: TopicDataContext,
+    query: str,
+    intent: dict[str, Any],
+    params: dict[str, Any],
+    explicit_template: str | None,
+    memory_bundle: Any,
+    previous_block: dict[str, Any] | None,
+    previous_question: str,
+    title_question: str = "",
+) -> tuple[dict[str, Any] | None, str]:
+    memory_text = _memory_prompt_text(memory_bundle, previous_block, previous_question)
+    extra = json.dumps(project_topic_block(previous_block), ensure_ascii=False) if previous_block else ""
+    max_retries = 1
+    last_error = ""
+    sql = ""
+    raw_rows: list[dict[str, Any]] | None = None
+    for attempt in range(max_retries + 1):
+        gen = generate_sql(
+            question,
+            ctx,
+            memory_text=memory_text,
+            chart_hint=explicit_template or params.get("template"),
+            previous_error=last_error,
+            extra_context=extra,
+        )
+        if not gen.get("ok"):
+            last_error = str(gen.get("error") or "生成 SQL 失败")
+            continue
+        sql = str(gen.get("sql") or "")
+        try:
+            raw_rows = ctx.execute(sql, timeout=30)
+            break
+        except TopicDataError as exc:
+            last_error = str(exc)
+            raw_rows = None
+    if raw_rows is None:
+        return None, last_error or "SQL 生成或执行失败"
+    result = _infer_generated_result(raw_rows, explicit_template, question)
+    # 卡片标题取用户原始提问并按自然断句裁剪，不直接使用大模型补全/改写后的长问题
+    result["title"] = _make_result_title(title_question or query or question)
+    template = _choose_template(result, explicit_template, str(params.get("dimension") or "base"))
+    if result.get("result_kind") == "list" and template not in ("table", "bar", "line", "pie"):
+        template = "table"
+    # 以最终选定模板为准，避免 apply_query_result 使用推断阶段旧模板导致卡片类型与 resultMapping 不一致
+    result["forced_template"] = template
+    intent = dict(intent)
+    intent.update({"sqlSource": "generated"})
+    query_spec = _build_query_spec(
+        ctx,
+        sql_source="generated",
+        question=question,
+        params={**params, "question": question},
+        sql=sql,
+        template=template,
+        title=str(result.get("title") or ""),
+    )
+    block = _assemble_block(
+        ctx=ctx,
+        result=result,
+        template=template,
+        query=query,
+        intent=intent,
+        query_spec=query_spec,
+        source_suffix="生成 SQL",
+    )
+    return block, ""
+
+
+# ─────────────────────────── 板块修订（追问） ───────────────────────────
+
+def _revise_previous_block(
+    *,
+    previous_block: dict[str, Any],
+    query: str,
+    ctx: TopicDataContext,
+    router_intent: TopicIntent | None,
+    memory_bundle: Any,
+    previous_question: str,
+) -> tuple[dict[str, Any] | None, str]:
+    prev_qs = previous_block.get("querySpec") or {}
+    if not isinstance(prev_qs, dict) or not prev_qs:
+        return None, "上一板块是旧版快照，无法自动修订，请重新提问生成"
+    prev_params = dict(prev_qs.get("params") or {})
+    explicit_side = _detect_side_explicit(query)
+    side = explicit_side or prev_params.get("side") or "red"
+    explicit_dim = _detect_dimension_explicit(query)
+    dimension = explicit_dim or prev_params.get("dimension") or "base"
+    explicit_tpl = _detect_template_hint(query)
+    template_hint = explicit_tpl or previous_block.get("template") or previous_block.get("type")
+    if router_intent and router_intent.template_hint and not explicit_tpl and not any(
+        w in query for w in ("图表", "图", "表")
+    ):
+        template_hint = router_intent.template_hint
+    top_n = _top_n(query) or (router_intent.top_n if router_intent else None)
+    order = "asc" if any(w in query for w in ASC_WORDS) else (
+        router_intent.order if router_intent else prev_params.get("order")
+    )
+    inherited = previous_block.get("id", "")
+    intent = {
+        "intentType": "followup_block",
+        "inheritedFromBlockId": inherited,
+        "side": side,
+        "dimension": dimension,
+        "method": "rule+router" if router_intent else "rule",
+        "routePlan": (
+            router_intent.route_plan if router_intent else
+            {"source": "rule", "reason": "基于上一板块修订"}
+        ),
+    }
+
+    # 修订统一通过 SQL 重新生成业务查询（不在 Python 中聚合或截断结果）
+    modifications: list[str] = []
+    if side != (prev_params.get("side") or "red"):
+        modifications.append(f"只看{SIDE_LABELS.get(side, side)}")
+    if dimension != (prev_params.get("dimension") or "base"):
+        modifications.append({"base": "按基地分组", "type": "按机型分组", "date": "按日期分组"}.get(dimension, ""))
+    if explicit_tpl:
+        modifications.append(f"用{explicit_tpl}图表展示")
+    if top_n:
+        modifications.append(f"前{top_n}条")
+    if order:
+        modifications.append("升序排列" if order == "asc" else "降序排列")
+    base_q = str(prev_qs.get("question") or previous_block.get("title") or previous_question or query)
+    normalized = ""
+    if router_intent and router_intent.normalized_question and router_intent.normalized_question != query:
+        normalized = router_intent.normalized_question
+    question = normalized or (
+        f"{base_q}；修改要求：{'，'.join([m for m in modifications if m]) or query}"
+    )
+    params = {**prev_params, "side": side, "dimension": dimension}
+    block, err = _generate_via_sql(
+        question=question,
+        ctx=ctx,
+        query=query,
+        intent=intent,
+        params=params,
+        explicit_template=explicit_tpl or template_hint,
+        memory_bundle=memory_bundle,
+        previous_block=previous_block,
+        previous_question=previous_question,
+        title_question=query,
+    )
+    return block, err
+
+
+# ─────────────────────────── 板块生成主流程 ───────────────────────────
+
+def _extract_rule_evidence(
+    query: str,
+    previous_block: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """提取规则特征作为意图路由的辅助线索，不再直接决定执行链路。"""
+    side = _detect_side(query)
+    dimension = _detect_dimension(query)
+    template_hint = _detect_template_hint(query)
+    rank_order = None
+    if _asks_ranking(query) or any(w in query for w in ASC_WORDS):
+        rank_order = "asc" if any(w in query for w in ASC_WORDS) else "desc"
+    return {
+        "side": side,
+        "dimension": dimension,
+        "templateHint": template_hint,
+        "topN": _top_n(query),
+        "order": rank_order,
+        "isChat": any(w in query for w in CHAT_WORDS) and len(query) <= 20,
+        "hasPreviousBlock": bool(previous_block),
+    }
+
+
+def _generate(
+    query: str,
+    *,
+    database_id: str = "",
+    database_name: str = "",
+    memory_bundle: Any = None,
+    previous_block: dict[str, Any] | None = None,
+    previous_question: str = "",
+    session_id: str = "",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """生成一个专题板块（意图识别为唯一决策入口，每轮必调路由，规则仅提供辅助线索）。"""
+    query = (query or "").strip()
+    if not query:
+        block = _make_text_block("请输入问题", "请输入要展示的分析内容。", query)
+        return block, block.get("intent") or {}
+
+    # 数据源上下文仅做解析，不产生返回分支；未选择/不可用由路由结果与后续分支处理
+    ctx: TopicDataContext | None = None
+    context_error = ""
+    if database_id:
+        try:
+            ctx = resolve_context(database_id, database_name)
+        except TopicDataError as exc:
+            ctx = None
+            context_error = str(exc)
+
+    # ── 1. 规则特征提取：只作为路由提示词参考线索 ──
+    rule_evidence = _extract_rule_evidence(query, previous_block)
+
+    # ── 2. 意图识别路由：每轮必调，是唯一决策入口 ──
+    try:
+        router_intent: TopicIntent = route_topic_intent(
+            query,
+            session_id=session_id,
+            database_id=database_id,
+            database_name=database_name,
+            memory_bundle=memory_bundle,
+            previous_block=previous_block,
+            previous_question=previous_question,
+            rule_evidence=rule_evidence,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("专题意图识别失败，返回失败提示: session=%s, err=%s", session_id, exc)
+        fail_intent = {
+            "intentType": "router_failed",
+            "routePlan": {"source": "router", "failed": True, "reason": str(exc)[:200]},
         }
-        intent["template"] = "text"
-    else:
-        # 只有问"覆盖/探测范围"时才画雷达/威胁源的影响圈，否则点位过多会糊住地图
-        intent["with_circles"] = any(k in query for k in ("覆盖", "探测范围", "侦察范围", "影响范围"))
-        result = fetch_result(intent)
-        # 排名/最值类问题：点位结果转成按数值排序的柱状，便于比较
-        wants_map = any(k in query for k in ("地图", "态势图", "上图", "圈出来", "标出来"))
-        if result.get("geo_points") and _asks_ranking(query) and not wants_map:
-            ranked = _geo_ranking_rows(result)
-            if ranked:
-                result = ranked
-        # "最紧张/最少"这类语义要升序，默认排行榜是降序
-        if result.get("rows") and any(w in query for w in _ASC_WORDS):
-            try:
-                result["rows"].sort(key=lambda item: float(item.get("数值") or 0))
-            except Exception:
-                pass
-        # 排行榜类问题截断到前 N 条（"前三个/前 5 名"）
-        if result.get("rows"):
-            limit = _top_n(query)
-            if limit:
-                result["rows"] = result["rows"][:limit]
-        hint = intent.get("template_hint")
-        hint_source = intent.get("hint_source")
-        if hint_source == "rule" and hint:
-            template = hint
-        elif result.get("forced_template"):
-            template = result["forced_template"]
-        else:
-            template = choose_template(result, hint, hint_source)
-        max_pie = 12 if (hint_source == "rule" and template == "pie") else 8
-        template = _validate_template(template, result, max_pie)
-        # 状态类指标（跑道/雷达状态等）默认饼图：分类少、看占比更直观
-        if result.get("kind") == "status" and hint_source != "rule" and len(result.get("rows") or []) <= 8:
-            template = "pie"
-        intent["template"] = template
-        block = render_block(result, template, intent, query)
+        block = _make_text_block(
+            "意图识别失败",
+            f"意图识别服务不可用：{exc}，请稍后重试。",
+            query,
+            fail_intent,
+        )
+        return block, fail_intent
 
-    block["id"] = f"blk_{uuid.uuid4().hex[:8]}"
-    block["query"] = query
-    block["intent"] = intent
-    return block, intent
+    base_intent: dict[str, Any] = {
+        "databaseId": database_id,
+        "databaseName": database_name,
+        "databaseType": ctx.database_type if ctx else "",
+        "dialect": ctx.dialect if ctx else "",
+        "side": router_intent.side,
+        "dimension": router_intent.dimension,
+    }
+    rt_plan = router_intent.route_plan or {
+        "source": "router", "tool": router_intent.tool,
+        "confidence": router_intent.confidence, "reason": router_intent.reason,
+    }
+    side = router_intent.side or rule_evidence.get("side") or "red"
+    dimension = router_intent.dimension or rule_evidence.get("dimension") or "base"
+    explicit_tpl = rule_evidence.get("templateHint") or None
+
+    # ── 3. 按路由结果执行：说明 / 澄清（正文使用面向用户的 reply，不暴露内部 reason） ──
+    if router_intent.tool == "topic_direct_answer" or router_intent.intent_type == "direct_answer":
+        intent = {**base_intent, "intentType": "direct_answer", "routePlan": rt_plan}
+        reply_text = router_intent.reply or (
+            "我是专题定制助手：可以逐个提问生成可视化板块，例如「红方各基地战备完好率」「红方舰船分布」。"
+            "也可以追问已有板块，如「那蓝方呢」「换成饼图」「按机型看」。"
+        )
+        block = _make_text_block("专题定制助手", reply_text, query, intent)
+        return block, intent
+    if router_intent.tool == "topic_clarify" or router_intent.intent_type == "clarify":
+        intent = {**base_intent, "intentType": "clarify", "routePlan": rt_plan}
+        reply_text = router_intent.reply or "问题信息不足，请补充要查询的指标、范围或分组方式。"
+        block = _make_text_block("需要补充信息", reply_text, query, intent)
+        return block, intent
+
+    # ── 4. 数据源上下文不可用时，查询类意图直接返回可读提示 ──
+    if ctx is None:
+        intent = {**base_intent, "intentType": "clarify", "routePlan": rt_plan}
+        if database_id:
+            block = _make_text_block("数据源不可用", context_error or "当前数据源不可用，请更换数据源。", query, intent)
+        else:
+            block = _make_text_block("请选择数据源", "请先在页面顶部选择可用的数据源，再生成板块。", query, intent)
+        return block, intent
+
+    query_for_sql = router_intent.normalized_question or query
+
+    # ── 5. 按路由结果执行：修订已有板块 / 新板块统一走 SQL 生成 ──
+
+    if router_intent.tool == "topic_block_revise":
+        if not previous_block:
+            intent = {**base_intent, "intentType": "clarify", "routePlan": rt_plan}
+            block = _make_text_block("没有可修订的板块", "当前会话还没有可修改的板块，请先提问生成一个板块。", query, intent)
+            return block, intent
+        revise_intent = {
+            **base_intent,
+            "intentType": "followup_block",
+            "routePlan": rt_plan,
+        }
+        block, err = _revise_previous_block(
+            previous_block=previous_block,
+            query=query,
+            ctx=ctx,
+            router_intent=router_intent,
+            memory_bundle=memory_bundle,
+            previous_question=previous_question,
+        )
+        if block:
+            return block, block.get("intent", revise_intent)
+        logger.info("路由选择的板块修订未成功，按补全问题走 SQL 生成器: %s", err)
+
+    # 新板块一律通过 SQL 生成器查询数据库（Python 不做聚合计算）
+    gen_intent = {**base_intent, "intentType": "new_block", "routePlan": rt_plan,
+                  "normalizedQuestion": query_for_sql}
+    block, err = _generate_via_sql(
+        question=query_for_sql,
+        ctx=ctx,
+        query=query,
+        intent=gen_intent,
+        params={"side": side,
+                "dimension": dimension,
+                "template": router_intent.template_hint},
+        explicit_template=explicit_tpl or router_intent.template_hint,
+        memory_bundle=memory_bundle,
+        previous_block=previous_block,
+        previous_question=previous_question,
+        title_question=query,
+    )
+    if block:
+        return block, block["intent"]
+    fail_intent = {**gen_intent, "error": err}
+    return _make_text_block("生成失败", err or "未能生成查询，请换种说法试试。", query, fail_intent), fail_intent
 
 
 # ─────────────────────────── 会话接口 ───────────────────────────
@@ -1612,6 +641,8 @@ def _generate(query: str) -> tuple[dict[str, Any], dict[str, Any]]:
 class ConversationCreate(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
     title: str = Field(default="", max_length=200)
+    databaseId: str = Field(default="", max_length=100)
+    databaseName: str = Field(default="", max_length=200)
 
 
 class ConversationRename(BaseModel):
@@ -1622,22 +653,140 @@ class ConversationRename(BaseModel):
 class AskRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
     query: str = Field(min_length=1, max_length=500)
+    databaseId: str = Field(default="", max_length=100)
+    databaseName: str = Field(default="", max_length=200)
+
+
+def _parse_extra_database(session: dict[str, Any]) -> tuple[str, str]:
+    raw = session.get("extraData")
+    extra = _parse_metadata(raw)
+    return str(extra.get("databaseId") or ""), str(extra.get("databaseName") or "")
+
+
+def _save_extra_database(conv_id: str, database_id: str, database_name: str) -> None:
+    if not database_id:
+        return
+    try:
+        # 合并写入，保留 extraData 中已有的画布布局等其他字段
+        extra: dict[str, Any] = {}
+        resp = chat_client.get_session(conv_id)
+        if resp.get("success") and isinstance(resp.get("data"), dict):
+            extra = _parse_metadata(resp["data"].get("extraData"))
+        extra.update({"databaseId": database_id, "databaseName": database_name or ""})
+        chat_client.update_session(
+            conv_id,
+            extraData=json.dumps(extra, ensure_ascii=False),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("保存会话数据源绑定失败: %s", exc)
+
+
+def _normalize_layout_map(layouts: Any) -> dict[str, dict[str, int]]:
+    """规范化画布布局映射（blockId -> {x,y,w,h}），非法项丢弃并限制数量。"""
+    out: dict[str, dict[str, int]] = {}
+    if not isinstance(layouts, dict):
+        return out
+    for key, val in layouts.items():
+        if not isinstance(val, dict):
+            continue
+        try:
+            x = int(val.get("x", 0))
+            y = int(val.get("y", 0))
+            w = int(val.get("w", 6))
+            h = int(val.get("h", 8))
+        except (TypeError, ValueError):
+            continue
+        w = max(3, min(12, w))
+        h = max(3, min(16, h))
+        x = max(0, min(12 - w, x))
+        y = max(0, y)
+        out[str(key)[:80]] = {"x": x, "y": y, "w": w, "h": h}
+        if len(out) >= 200:
+            break
+    return out
+
+
+def _parse_extra_layouts(session: dict[str, Any]) -> dict[str, dict[str, int]]:
+    extra = _parse_metadata(session.get("extraData"))
+    return _normalize_layout_map(extra.get("blockLayout")) if isinstance(extra, dict) else {}
+
+
+def _apply_layout(block: dict[str, Any], layouts: dict[str, dict[str, int]]) -> dict[str, Any]:
+    """把会话保存的最新画布布局应用到板块上（优先于板块快照中的旧布局）。"""
+    layout = layouts.get(str(block.get("id") or ""))
+    if not layout:
+        return block
+    return {**block, "layout": dict(layout)}
+
+
+def _parse_extra_block_specs(session: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """解析会话 extraData 中保存的板块查询定义覆盖（自定义 SQL 等）。"""
+    extra = _parse_metadata(session.get("extraData"))
+    raw = extra.get("blockQuerySpecs") if isinstance(extra, dict) else None
+    out: dict[str, dict[str, Any]] = {}
+    if isinstance(raw, dict):
+        for key, value in list(raw.items())[:200]:
+            if isinstance(value, dict) and isinstance(value.get("querySpec"), dict):
+                out[str(key)[:80]] = value
+    return out
+
+
+def _apply_query_override(block: dict[str, Any], specs: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """应用会话级板块查询定义覆盖；清空 dataHash 以便前端加载后立即按新 SQL 重查。"""
+    spec = specs.get(str(block.get("id") or ""))
+    if not isinstance(spec, dict):
+        return block
+    query_spec = spec.get("querySpec")
+    if not isinstance(query_spec, dict) or not query_spec:
+        return block
+    return {
+        **block,
+        "querySpec": query_spec,
+        "dataHash": "",
+        "refreshedAt": spec.get("refreshedAt") or block.get("refreshedAt") or "",
+    }
+
+
+def _save_conv_block_spec(conv_id: str, block_id: str, query_spec: dict[str, Any], refreshed_at: str = "") -> None:
+    """把板块最新查询定义写入会话 extraData.blockQuerySpecs（不存大结果集）。"""
+    try:
+        resp = chat_client.get_session(conv_id)
+        if not resp.get("success") or not isinstance(resp.get("data"), dict):
+            return
+        extra = _parse_metadata(resp["data"].get("extraData"))
+        specs = extra.get("blockQuerySpecs")
+        specs = dict(specs) if isinstance(specs, dict) else {}
+        specs[str(block_id)] = {"querySpec": query_spec, "refreshedAt": refreshed_at}
+        extra["blockQuerySpecs"] = specs
+        chat_client.update_session(conv_id, extraData=json.dumps(extra, ensure_ascii=False))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("保存会话板块查询定义失败: %s", exc)
 
 
 def _conversation_from_session(session: dict[str, Any]) -> dict[str, Any]:
-    """把 admin 返回的会话/历史索引记录统一成前端需要的结构。
-
-    注意：admin 的 /sessions 列表返回的是「历史索引表」记录，
-    真正的会话 id 在 sessionId 字段，记录自身的 id 是索引 id。
-    """
+    db_id, db_name = _parse_extra_database(session)
     return {
         "id": session.get("sessionId") or session.get("id"),
         "title": session.get("title") or "新对话",
         "summary": session.get("summary") or "",
         "messageCount": int(session.get("messageCount") or 0),
+        "databaseId": db_id,
+        "databaseName": db_name,
         "createdAt": session.get("createTime") or session.get("createdAt"),
         "updatedAt": session.get("lastActiveAt") or session.get("updateTime") or session.get("createTime"),
     }
+
+
+def _is_dashboard_block(block: Any) -> bool:
+    """判断是否为可展示在右侧动态看板的板块（文本回复类 block 不进入看板）。"""
+    return isinstance(block, dict) and str(block.get("type") or "").lower() != "text"
+
+
+def _assistant_reply(block: dict[str, Any]) -> str:
+    """提取写入对话记录的助手回复文本：文本板块取正文，看板板块取标题。"""
+    if not _is_dashboard_block(block):
+        return str(block.get("text") or "专题定制助手")
+    return str(block.get("title") or "已生成板块")
 
 
 def _load_conversation(conv_id: str) -> dict[str, Any]:
@@ -1645,6 +794,8 @@ def _load_conversation(conv_id: str) -> dict[str, Any]:
     if not resp.get("success") or not resp.get("data"):
         raise HTTPException(status_code=404, detail="会话不存在")
     session = resp["data"]
+    layouts = _parse_extra_layouts(session)
+    block_specs = _parse_extra_block_specs(session)
     messages = (chat_client.get_messages(conv_id).get("data") or [])
     blocks: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
@@ -1656,8 +807,9 @@ def _load_conversation(conv_id: str) -> dict[str, Any]:
             continue
         try:
             meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
-            if isinstance(meta, dict) and isinstance(meta.get("block"), dict):
-                blocks.append(meta["block"])
+            if isinstance(meta, dict) and _is_dashboard_block(meta.get("block")):
+                merged_block = _apply_layout(meta["block"], layouts)
+                blocks.append(_apply_query_override(merged_block, block_specs))
         except (json.JSONDecodeError, TypeError):
             continue
     info = _conversation_from_session(session)
@@ -1666,13 +818,71 @@ def _load_conversation(conv_id: str) -> dict[str, Any]:
     return info
 
 
+def _load_memory_for_session(conv_id: str, query: str) -> shared_memory.MemoryBundle:
+    try:
+        return shared_memory.prepare_memory(conv_id, query)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("专题记忆加载失败，降级无记忆: %s", exc)
+        return shared_memory.MemoryBundle()
+
+
+def _prepare_previous_block(conv_id: str) -> tuple[dict[str, Any] | None, str]:
+    try:
+        block, previous_question = load_previous_topic_block(conv_id)
+        if block:
+            # 若该板块保存过自定义 SQL，追问修订时以最新查询定义为准
+            resp = chat_client.get_session(conv_id)
+            if resp.get("success") and isinstance(resp.get("data"), dict):
+                block = _apply_query_override(block, _parse_extra_block_specs(resp["data"]))
+        return block, previous_question
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取上一板块失败: %s", exc)
+        return None, ""
+
+
+async def _topic_async_llm_call(system_prompt: str, user_message: str) -> str:
+    """专题记忆压缩使用的异步大模型调用。"""
+    def _sync() -> str:
+        cfg = _load_sql_llm_config()
+        if not cfg:
+            return ""
+        body = {
+            "temperature": 0.2,
+            "max_tokens": 900,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ],
+        }
+        payload = _post_llm(cfg, body, timeout=40)
+        if not payload:
+            return ""
+        try:
+            return str(payload["choices"][0]["message"]["content"] or "")
+        except (KeyError, IndexError, TypeError):
+            return ""
+    return await asyncio.to_thread(_sync)
+
+
 @router.post("/conversations")
 def create_conversation(payload: ConversationCreate):
     conv_id = uuid.uuid4().hex
     resp = chat_client.create_session(conv_id, SESSION_TYPE, payload.title or "新对话")
     if not resp.get("success"):
         raise HTTPException(status_code=503, detail=f"创建会话失败：{resp.get('error') or resp}")
-    return {"success": True, "data": {"id": conv_id, "title": payload.title or "新对话", "messages": [], "blocks": []}}
+    if payload.databaseId:
+        _save_extra_database(conv_id, payload.databaseId, payload.databaseName)
+    return {
+        "success": True,
+        "data": {
+            "id": conv_id,
+            "title": payload.title or "新对话",
+            "databaseId": payload.databaseId,
+            "databaseName": payload.databaseName,
+            "messages": [],
+            "blocks": [],
+        },
+    }
 
 
 @router.get("/conversations")
@@ -1698,35 +908,200 @@ def rename_conversation(conv_id: str, payload: ConversationRename):
 
 @router.delete("/conversations/{conv_id}")
 def delete_conversation(conv_id: str):
+    # 先显式清理记忆上下文，避免会话删除后残留 artifact/summary
+    try:
+        chat_client.update_context(conv_id, content="[]", context_type="artifact", token_estimate=1)
+        chat_client.update_context(conv_id, content="", context_type="summary", token_estimate=1)
+    except Exception:
+        pass
     if not chat_client.delete_session(conv_id).get("success"):
         raise HTTPException(status_code=503, detail="删除失败")
     return {"success": True, "message": "会话已删除"}
 
 
+class LayoutUpdateRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    layouts: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+@router.put("/conversations/{conv_id}/layout")
+def save_conversation_layout(conv_id: str, payload: LayoutUpdateRequest):
+    """保存会话画布布局到 extraData，页面刷新或自动刷新后保持拖拽位置。"""
+    resp = chat_client.get_session(conv_id)
+    if not resp.get("success") or not resp.get("data"):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    extra = _parse_metadata(resp["data"].get("extraData"))
+    extra["blockLayout"] = _normalize_layout_map(payload.layouts)
+    if not chat_client.update_session(
+        conv_id, extraData=json.dumps(extra, ensure_ascii=False)
+    ).get("success"):
+        raise HTTPException(status_code=503, detail="保存画布布局失败")
+    return {"success": True, "message": "画布布局已保存"}
+
+
 @router.post("/conversations/{conv_id}/ask")
-def ask_in_conversation(conv_id: str, payload: AskRequest):
-    """提指标 → 取结果 → 选模板 → 落库。"""
-    last_seq = chat_client.get_last_seq(conv_id)
+async def ask_in_conversation(conv_id: str, payload: AskRequest):
+    """提指标 → 记忆加载 → 意图路由 → 取数 → 选模板 → 落库 → 记忆回写。"""
+    session_resp = await asyncio.to_thread(chat_client.get_session, conv_id)
+    if not session_resp.get("success") or not session_resp.get("data"):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    bound_db_id, bound_db_name = _parse_extra_database(session_resp["data"])
+    database_id = payload.databaseId or bound_db_id
+    database_name = payload.databaseName or bound_db_name
+    if payload.databaseId and payload.databaseId != bound_db_id:
+        await asyncio.to_thread(_save_extra_database, conv_id, payload.databaseId, payload.databaseName)
+
+    last_seq = await asyncio.to_thread(chat_client.get_last_seq, conv_id)
     if last_seq is None:
         last_seq = -1
-
-    if not chat_client.add_message(conv_id, "user", payload.query, last_seq + 1).get("success"):
+    user_resp = await asyncio.to_thread(
+        chat_client.add_message, conv_id, "user", payload.query, last_seq + 1
+    )
+    if not user_resp.get("success"):
         raise HTTPException(status_code=503, detail="写入用户消息失败")
 
-    block, intent = _generate(payload.query)
-    reply = block.get("title") or "已生成板块"
-    metadata = json.dumps({"block": block, "intent": intent}, ensure_ascii=False)
+    memory = await asyncio.to_thread(_load_memory_for_session, conv_id, payload.query)
+    previous_block, previous_question = await asyncio.to_thread(_prepare_previous_block, conv_id)
+    block, intent = await asyncio.to_thread(
+        _generate,
+        payload.query,
+        database_id=database_id,
+        database_name=database_name,
+        memory_bundle=memory,
+        previous_block=previous_block,
+        previous_question=previous_question,
+        session_id=conv_id,
+    )
+    reply = _assistant_reply(block)
+    meta_payload = {
+        "block": block,
+        "intent": intent,
+        "memory": {
+            "tier": (memory.budget_info or {}).get("tier"),
+            "contextWindow": (memory.budget_info or {}).get("contextWindow"),
+            "remainingForMemory": (memory.budget_info or {}).get("remainingForMemory"),
+        },
+    }
+    metadata = json.dumps(meta_payload, ensure_ascii=False)
     is_first = last_seq < 0
-    if not chat_client.add_message(
-        conv_id, "assistant", reply, last_seq + 2, metadata=metadata,
-        title=payload.query[:30] if is_first else "",
-    ).get("success"):
+    asst_resp = await asyncio.to_thread(
+        chat_client.add_message, conv_id, "assistant", reply, last_seq + 2,
+        metadata=metadata, title=payload.query[:30] if is_first else "",
+    )
+    if not asst_resp.get("success"):
         raise HTTPException(status_code=503, detail="写入助手消息失败")
-
     if is_first:
-        chat_client.update_session(conv_id, title=payload.query[:30])
+        await asyncio.to_thread(chat_client.update_session, conv_id, title=payload.query[:30])
 
-    return {"success": True, "block": block, "intent": intent, "reply": reply, "conversationId": conv_id}
+    # 记忆回写：仅看板板块提取产物（文本回复无查询产物，避免污染后续路由上下文）
+    # 在主事件循环中调用，超预算时可 create_task 异步压缩而不阻塞本轮响应
+    try:
+        if _is_dashboard_block(block):
+            artifacts = shared_memory.extract_topic_artifacts(block, intent)
+            if artifacts:
+                shared_memory.save_turn_memory(
+                    conv_id,
+                    artifacts,
+                    last_seq + 2,
+                    llm_call_fn=_topic_async_llm_call,
+                    summary_label="专题定制系统",
+                )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("专题记忆回写失败（不影响本轮结果）: %s", exc)
+
+    return {
+        "success": True,
+        "block": block,
+        "intent": intent,
+        "reply": reply,
+        "conversationId": conv_id,
+    }
+
+
+# ─────────────────────────── 板块刷新 ───────────────────────────
+
+def _refresh_payload(
+    blocks: list[dict[str, Any]],
+    block_ids: list[str] | None,
+    known_hashes: dict[str, str] | None,
+) -> dict[str, Any]:
+    wanted = {str(x) for x in (block_ids or []) if str(x).strip()}
+    known = {str(k): str(v) for k, v in (known_hashes or {}).items()}
+    selected = [b for b in blocks if isinstance(b, dict) and (not wanted or b.get("id") in wanted)]
+    if not selected:
+        return {"success": True, "serverTime": _now_iso(), "blocks": [], "errors": []}
+
+    def _do(block: dict[str, Any]) -> dict[str, Any]:
+        return refresh_block(block)
+
+    results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [(block, pool.submit(_do, block)) for block in selected]
+        for block, future in futures:
+            try:
+                results.append((block, future.result(timeout=30)))
+            except Exception as exc:  # noqa: BLE001
+                results.append((block, {
+                    "ok": False, "block": None, "refreshable": True,
+                    "error": f"刷新超时或失败：{str(exc)[:150]}",
+                }))
+
+    out_blocks: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for old_block, result in results:
+        block_id = old_block.get("id", "")
+        if not result.get("refreshable", True):
+            out_blocks.append({
+                "id": block_id,
+                "refreshable": False,
+                "stale": True,
+                "message": result.get("error") or "该板块为旧版快照，请重新生成",
+            })
+            continue
+        if not result.get("ok") or not isinstance(result.get("block"), dict):
+            errors.append({
+                "id": block_id,
+                "message": result.get("error") or "刷新失败",
+                "stale": True,
+            })
+            continue
+        new_block = result["block"]
+        new_hash = compute_block_hash(new_block)
+        new_block["dataHash"] = new_hash
+        new_block["refreshedAt"] = _now_iso()
+        if known.get(str(block_id)) == new_hash:
+            out_blocks.append({
+                "id": block_id,
+                "unchanged": True,
+                "refreshedAt": new_block["refreshedAt"],
+                "stale": False,
+            })
+        else:
+            out_blocks.append({
+                "id": block_id,
+                "unchanged": False,
+                "block": new_block,
+                "refreshedAt": new_block["refreshedAt"],
+                "stale": False,
+            })
+    return {"success": True, "serverTime": _now_iso(), "blocks": out_blocks, "errors": errors}
+
+
+class RefreshRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    blockIds: list[str] = Field(default_factory=list)
+    knownHashes: dict[str, str] = Field(default_factory=dict)
+
+
+@router.post("/conversations/{conv_id}/refresh")
+def refresh_conversation_blocks(conv_id: str, payload: RefreshRequest | None = None):
+    try:
+        conv = _load_conversation(conv_id)
+    except HTTPException:
+        raise
+    blocks = conv.get("blocks") or []
+    body = payload or RefreshRequest()
+    return _refresh_payload(blocks, body.blockIds, body.knownHashes)
 
 
 # ─────────────────────────── 无状态生成 + 专题 ───────────────────────────
@@ -1735,11 +1110,17 @@ class TopicGenerateRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
     query: str = Field(min_length=2, max_length=500)
     title: str = Field(default="", max_length=200)
+    databaseId: str = Field(default="", max_length=100)
+    databaseName: str = Field(default="", max_length=200)
 
 
 @router.post("/generate")
 def generate_block(payload: TopicGenerateRequest, request: Request):
-    block, intent = _generate(payload.query)
+    block, intent = _generate(
+        payload.query,
+        database_id=payload.databaseId,
+        database_name=payload.databaseName,
+    )
     return {"success": True, "block": block, "intent": intent}
 
 
@@ -1747,6 +1128,8 @@ class TopicSaveRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
     id: str = Field(default="", max_length=64)
     title: str = Field(default="未命名专题", max_length=200)
+    databaseId: str = Field(default="", max_length=100)
+    databaseName: str = Field(default="", max_length=200)
     blocks: list[dict] = Field(default_factory=list)
 
 
@@ -1755,6 +1138,8 @@ def _ensure_dir() -> None:
 
 
 def _read_topic(topic_id: str) -> dict | None:
+    if not topic_id or "/" in topic_id or "\\" in topic_id or ".." in topic_id:
+        return None
     path = os.path.join(TOPIC_DIR, f"{topic_id}.json")
     if not os.path.exists(path):
         return None
@@ -1780,11 +1165,18 @@ def save_topic(payload: TopicSaveRequest, request: Request):
         topic_id = payload.id
         existing = _read_topic(topic_id)
         created_at = existing.get("createdAt", now) if existing else now
+        database_id = payload.databaseId or (existing or {}).get("databaseId", "")
+        database_name = payload.databaseName or (existing or {}).get("databaseName", "")
     else:
         topic_id = f"tpc_{uuid.uuid4().hex[:12]}"
         created_at = now
-    document = {"id": topic_id, "title": payload.title, "blocks": payload.blocks,
-                "createdAt": created_at, "updatedAt": now}
+        database_id = payload.databaseId
+        database_name = payload.databaseName
+    document = {
+        "id": topic_id, "title": payload.title, "blocks": payload.blocks,
+        "databaseId": database_id, "databaseName": database_name,
+        "createdAt": created_at, "updatedAt": now,
+    }
     _atomic_write(os.path.join(TOPIC_DIR, f"{topic_id}.json"), document)
     return {"success": True, "id": topic_id, "title": payload.title}
 
@@ -1799,14 +1191,132 @@ def list_topics():
         try:
             with open(os.path.join(TOPIC_DIR, name), encoding="utf-8") as fh:
                 doc = json.load(fh)
-            items.append({"id": doc.get("id"), "title": doc.get("title"),
-                          "blockCount": len(doc.get("blocks", [])),
-                          "createdAt": doc.get("createdAt"),
-                          "updatedAt": doc.get("updatedAt")})
+            items.append({
+                "id": doc.get("id"), "title": doc.get("title"),
+                "blockCount": len(doc.get("blocks", [])),
+                "databaseId": doc.get("databaseId", ""),
+                "databaseName": doc.get("databaseName", ""),
+                "createdAt": doc.get("createdAt"),
+                "updatedAt": doc.get("updatedAt"),
+            })
         except Exception:
             continue
     items.sort(key=lambda item: item.get("updatedAt") or item.get("createdAt") or "", reverse=True)
     return {"success": True, "total": len(items), "topics": items}
+
+
+class BlockLocatorRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    blockId: str = Field(min_length=1, max_length=80)
+    conversationId: str = Field(default="", max_length=80)
+    topicId: str = Field(default="", max_length=80)
+
+
+class BlockSqlSaveRequest(BlockLocatorRequest):
+    sql: str = Field(min_length=1, max_length=20000)
+
+
+def _find_topic_block_entry(topic_id: str, block_id: str) -> tuple[dict[str, Any] | None, int]:
+    """在专题 JSON 中查找板块，返回 (专题文档, 板块下标)。"""
+    if not topic_id:
+        return None, -1
+    document = _read_topic(topic_id)
+    if not document:
+        return None, -1
+    for idx, block in enumerate(document.get("blocks") or []):
+        if isinstance(block, dict) and str(block.get("id") or "") == block_id:
+            return document, idx
+    return None, -1
+
+
+def _find_conversation_block(conv_id: str, block_id: str) -> dict[str, Any] | None:
+    """在会话板块中查找指定 id 的板块。"""
+    if not conv_id:
+        return None
+    try:
+        conv = _load_conversation(conv_id)
+    except HTTPException:
+        return None
+    for block in conv.get("blocks") or []:
+        if isinstance(block, dict) and str(block.get("id") or "") == block_id:
+            return block
+    return None
+
+
+@router.post("/blocks/detail")
+def get_block_detail(payload: BlockLocatorRequest):
+    """返回卡片涉及的数据表（结构 + 样本）与当前 SQL。"""
+    block_id = payload.blockId.strip()
+    topic_doc, topic_idx = _find_topic_block_entry(payload.topicId.strip(), block_id)
+    block = topic_doc["blocks"][topic_idx] if topic_doc is not None else _find_conversation_block(
+        payload.conversationId.strip(), block_id
+    )
+    if not isinstance(block, dict):
+        raise HTTPException(status_code=404, detail="板块不存在或已删除")
+    try:
+        detail = build_block_detail(block)
+    except TopicDataError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"success": True, "data": detail}
+
+
+@router.post("/blocks/sql")
+def save_block_sql(payload: BlockSqlSaveRequest):
+    """校验并试跑用户自定义 SQL，成功后更新卡片并持久化。"""
+    block_id = payload.blockId.strip()
+    topic_id = payload.topicId.strip()
+    conv_id = payload.conversationId.strip()
+    topic_doc, topic_idx = _find_topic_block_entry(topic_id, block_id)
+    conv_block = _find_conversation_block(conv_id, block_id)
+    source_block = topic_doc["blocks"][topic_idx] if topic_doc is not None else conv_block
+    if not isinstance(source_block, dict):
+        raise HTTPException(status_code=404, detail="板块不存在或已删除")
+
+    updated, err = save_custom_sql(source_block, payload.sql)
+    if updated is None:
+        raise HTTPException(status_code=400, detail=err or "SQL 执行失败")
+
+    if topic_doc is not None:
+        blocks = list(topic_doc.get("blocks") or [])
+        blocks[topic_idx] = updated
+        topic_doc["blocks"] = blocks
+        topic_doc["updatedAt"] = _now_iso()
+        _ensure_dir()
+        _atomic_write(os.path.join(TOPIC_DIR, f"{topic_id}.json"), topic_doc)
+    if isinstance(conv_block, dict) and conv_id:
+        _save_conv_block_spec(
+            conv_id, block_id,
+            updated.get("querySpec") or {},
+            str(updated.get("refreshedAt") or _now_iso()),
+        )
+    return {"success": True, "message": "SQL 已保存并执行成功", "data": {"block": updated}}
+
+
+@router.post("/{topic_id}/refresh")
+def refresh_topic_blocks(topic_id: str, payload: RefreshRequest | None = None):
+    document = _read_topic(topic_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail="专题不存在")
+    blocks = document.get("blocks") or []
+    body = payload or RefreshRequest()
+    return _refresh_payload(blocks, body.blockIds, body.knownHashes)
+
+
+@router.put("/{topic_id}/layout")
+def save_topic_layout(topic_id: str, payload: LayoutUpdateRequest):
+    """保存已保存专题的画布布局到专题 JSON，重新打开后保持拖拽位置。"""
+    document = _read_topic(topic_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail="专题不存在")
+    normalized = _normalize_layout_map(payload.layouts)
+    blocks = document.get("blocks") or []
+    document["blocks"] = [
+        _apply_layout(b, normalized) if isinstance(b, dict) else b
+        for b in blocks
+    ]
+    document["updatedAt"] = datetime.now().isoformat(timespec="seconds")
+    _atomic_write(os.path.join(TOPIC_DIR, f"{topic_id}.json"), document)
+    return {"success": True, "message": "画布布局已保存"}
 
 
 @router.get("/{topic_id}")
@@ -1821,12 +1331,8 @@ def get_topic(topic_id: str):
 @router.delete("/{topic_id}")
 def delete_topic(topic_id: str):
     _ensure_dir()
-    path = os.path.join(TOPIC_DIR, f"{topic_id}.json")
-    if not os.path.exists(path):
+    document = _read_topic(topic_id)
+    if document is None:
         raise HTTPException(status_code=404, detail="专题不存在")
-    os.remove(path)
+    os.remove(os.path.join(TOPIC_DIR, f"{topic_id}.json"))
     return {"success": True, "message": "专题已删除"}
-
-
-# 启动时加载已生成的动态指标
-_load_dynamic()

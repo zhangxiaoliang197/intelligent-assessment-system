@@ -35,6 +35,13 @@ from agents.errors import (
     planning_error,
 )
 from agents.session_context import project_previous_result
+from agents.router_core import (
+    Candidate,
+    RouteContext,
+    RoutePlan,
+    RouteStep,
+    RouterPlanningError,
+)
 
 logger = logging.getLogger("evaluation.intent_router")
 
@@ -83,32 +90,6 @@ _ONTOLOGY_CACHE_TTL = 300.0
 _ONTOLOGY_CACHE: dict[str, tuple[float, tuple[str, Any, list[dict[str, Any]]]]] = {}
 
 
-class RouterPlanningError(EvaluationError):
-    """路由规划失败，携带具体错误码由入口直接展示。"""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        code: str = "PLANNING_SCHEMA_INVALID",
-        category: str = PLANNING_INVALID,
-        detail: str = "",
-        attempts: int = 0,
-        elapsed_ms: int = 0,
-    ):
-        super().__init__(
-            code=code,
-            message=message,
-            category=category,
-            recoverable=True,
-            action=ACTION_RETRY,
-            hint="请根据提示补充信息后重试。",
-            detail=detail,
-            attempts=attempts,
-            elapsed_ms=elapsed_ms,
-        )
-
-
 class RouteClarificationRequired(RuntimeError):
     """MCP 工具缺少必填参数，需要向用户补充。"""
 
@@ -118,116 +99,6 @@ class RouteClarificationRequired(RuntimeError):
         self.plan = plan
         labels = "、".join(str(item.get("label") or item.get("name")) for item in fields)
         super().__init__(f"需要补充 MCP 参数：{labels}")
-
-
-@dataclass
-class RouteContext:
-    """一次路由请求的上下文。
-
-    该结构只在进程内使用，不直接序列化给前端；actor 仅用于 Skill 权限判断。
-    """
-
-    question: str
-    session_id: str = ""
-    database_id: str = ""
-    database_name: str = ""
-    attachment_text: str = ""
-    ontology_id: str = ""
-    dimensions: dict[str, str] = field(default_factory=dict)
-    metric_keys: list[str] = field(default_factory=list)
-    actor: Any = None
-    actor_id: str = ""
-    timeout_seconds: int | None = None
-    llm_call_fn: Callable[..., Any] | None = None
-    cache: dict[str, Any] = field(default_factory=dict)
-    clarification: dict[str, Any] = field(default_factory=dict)
-
-    # ── 上一轮结果（供 result_transform 使用；None 表示没有可操作结果）──
-    previous_result: Any = None
-    previous_question: str = ""
-    has_previous_result: bool = False
-
-    # ── Phase 1: 多轮对话记忆（默认空字符串表示未注入任何历史）──
-    history_text: str = ""          # 最近几轮 user/assistant 对话文本
-    memory_artifacts: str = ""      # 结构化产物摘要（指标/SQL/图表/地图）
-    memory_summary: str = ""        # 旧轮次自动生成的自然语言总结
-    budget_info: dict[str, Any] = field(default_factory=dict)  # 预算元数据（调试用）
-
-
-@dataclass(frozen=True)
-class Candidate:
-    """一个当前上下文可用的能力候选。"""
-
-    name: str
-    display_name: str
-    description: str
-    scenario: str
-    input_schema: dict[str, Any]
-    hint: dict[str, Any] = field(default_factory=dict)
-
-    def to_prompt_dict(self) -> dict[str, Any]:
-        """转为给大模型挑选用的精简结构。"""
-        payload: dict[str, Any] = {
-            "name": self.name,
-            "displayName": self.display_name,
-            "description": self.description,
-            "scenario": self.scenario,
-            "inputSchema": self.input_schema,
-        }
-        if self.hint:
-            payload["hint"] = self.hint
-        return payload
-
-
-@dataclass
-class RouteStep:
-    """计划中的一个执行步骤。"""
-
-    id: str
-    tool: str
-    input: dict[str, Any] = field(default_factory=dict)
-    depends_on: list[str] = field(default_factory=list)
-    bind: dict[str, str] = field(default_factory=dict)
-    purpose: str = ""
-
-
-@dataclass
-class RoutePlan:
-    """一次路由规划的结果。"""
-
-    intent: str = "unknown"
-    needs_tools: bool = True
-    reason: str = ""
-    confidence: float = 0.7
-    steps: list[RouteStep] = field(default_factory=list)
-    parallel_groups: list[list[str]] = field(default_factory=list)
-    assembly: dict[str, Any] = field(default_factory=dict)
-    final_answer: str = ""
-
-    def to_public_dict(self) -> dict[str, Any]:
-        """转为可写入 step.thinking 与 routePlan 的公开结构。"""
-        payload: dict[str, Any] = {
-            "intent": self.intent,
-            "needsTools": self.needs_tools,
-            "confidence": self.confidence,
-            "reason": self.reason,
-            "steps": [
-                {
-                    "id": step.id,
-                    "tool": step.tool,
-                    "input": step.input,
-                    "dependsOn": list(step.depends_on),
-                    "bind": dict(step.bind),
-                    "purpose": step.purpose,
-                }
-                for step in self.steps
-            ],
-            "parallelGroups": [list(group) for group in self.parallel_groups],
-            "assembly": dict(self.assembly),
-        }
-        if not self.needs_tools:
-            payload["finalAnswer"] = self.final_answer
-        return payload
 
 
 # ── 配置读取 ──────────────────────────────────────────────────────
