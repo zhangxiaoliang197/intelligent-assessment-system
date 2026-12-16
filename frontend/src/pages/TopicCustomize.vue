@@ -239,6 +239,8 @@ function onLayoutChange(layout: Array<{ i: string; x: number; y: number; w: numb
         layouts[id] = item
     }
     blocks.value = blocks.value.map((b: any) => {
+        // 地图卡片固定右半屏不参与布局持久化
+        if (b.type === 'map') return b
         const l = layoutMap.get(String(b.id))
         return l ? { ...b, layout: l } : b
     })
@@ -312,7 +314,14 @@ async function submit() {
       // 右侧仅展示动态看板板块；文本类回复（寒暄/澄清/失败提示）只进入左侧对话
       const isDashboardBlock = block.type !== 'text'
       if (isDashboardBlock) {
-        blocks.value.push(block)
+        // 返回的板块 id 已存在（地图追加图层）时替换原卡片，不再新增卡片
+        const existIdx = blocks.value.findIndex((b: any) => String(b.id) === String(block.id))
+        if (existIdx >= 0) {
+          const oldBlock = blocks.value[existIdx]
+          blocks.value.splice(existIdx, 1, { ...block, layout: block.layout || oldBlock.layout })
+        } else {
+          blocks.value.push(block)
+        }
         if (!topicTitle.value) topicTitle.value = q.slice(0, 20)
       }
       messages.value.push({ role: 'assistant', content: res?.reply || block.text || `已生成板块：${block.title}` })
@@ -330,8 +339,24 @@ async function submit() {
 
 async function loadConversations() {
   try {
-    const res: any = await api.get('/topic/conversations')
-    conversations.value = res?.items || []
+    // 按后端 total 循环加载全部分页（带上限保护），避免只显示前 50 条
+    const size = 50
+    let page = 1
+    let total = 0
+    const all: any[] = []
+    for (let i = 0; i < 20; i++) {
+      const res: any = await api.get(`/topic/conversations?page=${page}&size=${size}`)
+      const items = Array.isArray(res?.items) ? res.items : []
+      total = Number(res?.total || items.length || 0)
+      all.push(...items)
+      if (!items.length || all.length >= total) break
+      page += 1
+    }
+    conversations.value = all
+    if (total > all.length) {
+      // 超出安全上限时保留已加载部分
+      console.warn(`[专题定制] 会话列表仅加载前 ${all.length}/${total} 条`)
+    }
   } catch { /* 忽略：会话列表不可用不阻塞主流程 */ }
 }
 

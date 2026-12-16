@@ -219,6 +219,61 @@ class TopicBlockDetailTest(unittest.TestCase):
         self.assertIsNone(updated)
         self.assertIn("模拟数据库错误", err)
 
+    def test_save_custom_sql_map_without_coords_degrades_to_table(self):
+        ctx = FakeCtx(rows=[{"faction": "红方", "cnt": 3}])
+        layer_qs = {
+            "databaseId": "db_test", "databaseName": "测试库",
+            "sqlSource": "generated", "sql": "SELECT dest_lng, dest_lat FROM aircraft",
+            "question": "在地图上展示配送终点",
+            "resultMapping": {
+                "columns": [], "template": "map", "resultKind": "geo",
+                "title": "地图", "geoFields": {"lng": "dest_lng", "lat": "dest_lat"},
+            },
+        }
+        block = {
+            "id": "blk_map", "type": "map", "template": "map", "title": "地图",
+            "querySpec": layer_qs,
+            "layers": [{
+                "id": "lyr_1", "name": "图层1", "title": "地图",
+                "querySpec": layer_qs, "geoPoints": [{"name": "旧点", "lng": 1, "lat": 2}],
+                "routes": [], "areas": [], "circles": [],
+            }],
+            "geoPoints": [{"name": "旧点", "lng": 1, "lat": 2}],
+        }
+        with patch.object(detail, "resolve_context", return_value=ctx):
+            updated, err = detail.save_custom_sql(block, "SELECT faction, cnt FROM aircraft")
+        self.assertEqual(err, "")
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated["type"], "table")
+        self.assertEqual(updated["template"], "table")
+        self.assertIn("未识别到可用的经纬度列", updated.get("hint", ""))
+        self.assertNotIn("layers", updated)
+
+    def test_build_block_detail_selects_map_layer(self):
+        layer1_qs = {
+            "databaseId": "db_test", "databaseName": "测试库",
+            "sqlSource": "generated", "sql": "SELECT * FROM aircraft", "tables": ["aircraft"],
+        }
+        layer2_qs = {
+            "databaseId": "db_test", "databaseName": "测试库",
+            "sqlSource": "generated", "sql": "SELECT * FROM strike_event", "tables": ["strike_event"],
+        }
+        block = {
+            "id": "blk_map", "type": "map", "template": "map", "title": "地图",
+            "querySpec": layer1_qs,
+            "layers": [
+                {"id": "lyr_1", "name": "图层1", "querySpec": layer1_qs, "geoPoints": []},
+                {"id": "lyr_2", "name": "图层2", "querySpec": layer2_qs, "geoPoints": []},
+            ],
+        }
+        ctx = FakeCtx()
+        with patch.object(detail, "resolve_context", return_value=ctx):
+            data = detail.build_block_detail(block, layer_id="lyr_2")
+        self.assertEqual(data["selectedLayerId"], "lyr_2")
+        self.assertEqual(len(data["layers"]), 2)
+        self.assertEqual(data["sql"], "SELECT * FROM strike_event")
+        self.assertEqual(data["tables"][0]["tableName"], "strike_event")
+
     def test_refresh_block_custom_executes_user_sql(self):
         ctx = FakeCtx(rows=[{"faction": "蓝方", "cnt": 5}])
         block = {

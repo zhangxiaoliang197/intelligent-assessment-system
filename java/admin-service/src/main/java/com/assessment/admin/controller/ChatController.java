@@ -4,6 +4,10 @@ import com.assessment.admin.model.*;
 import com.assessment.admin.repository.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
@@ -112,7 +116,7 @@ public class ChatController {
         return ResponseEntity.ok(Map.of("success", true, "message", "会话已删除"));
     }
 
-    /** 列出会话。 */
+    /** 列出会话：直接按 ChatSession 分页并按最近活跃时间倒序，返回真实总数与消息数。 */
     @GetMapping("/sessions")
     public ResponseEntity<Map<String, Object>> listSessions(
             @RequestParam(value = "userId", required = false) String userId,
@@ -120,23 +124,34 @@ public class ChatController {
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "size", defaultValue = "20") int size) {
 
-        List<ChatHistory> all;
-        if (userId != null && !userId.isEmpty()) {
-            all = historyRepo.findByUserIdAndTypeOrderByCreateTimeDesc(userId,
-                    type != null ? type : "qa");
+        int safePage = Math.max(0, page - 1);
+        int safeSize = Math.max(1, Math.min(size, 200));
+        Pageable pageable = PageRequest.of(safePage, safeSize,
+                Sort.by(Sort.Direction.DESC, "lastActiveAt"));
+        String effUser = userId == null ? "" : userId.trim();
+        String effType = type == null ? "" : type.trim();
+
+        Page<ChatSession> sessionPage;
+        if (!effUser.isEmpty() && !effType.isEmpty()) {
+            sessionPage = sessionRepo.findByUserIdAndType(effUser, effType, pageable);
+        } else if (!effUser.isEmpty()) {
+            sessionPage = sessionRepo.findByUserId(effUser, pageable);
+        } else if (!effType.isEmpty()) {
+            sessionPage = sessionRepo.findByType(effType, pageable);
         } else {
-            all = historyRepo.findAll();
-            all.sort((a, b) -> b.getCreateTime().compareTo(a.getCreateTime()));
+            sessionPage = sessionRepo.findAll(pageable);
         }
 
-        int total = all.size();
-        int from = Math.max(0, (page - 1) * size);
-        int to = Math.min(total, from + size);
         List<Map<String, Object>> items = new ArrayList<>();
-        for (ChatHistory h : all.subList(from, to)) {
-            items.add(toHistoryMap(h));
+        for (ChatSession s : sessionPage.getContent()) {
+            items.add(toSessionListItem(s));
         }
-        return ResponseEntity.ok(Map.of("success", true, "total", total, "page", page, "items", items));
+        return ResponseEntity.ok(Map.of(
+                "success", true,
+                "total", sessionPage.getTotalElements(),
+                "page", page,
+                "size", safeSize,
+                "items", items));
     }
 
     // ==================== 消息 CRUD ====================
@@ -177,6 +192,49 @@ public class ChatController {
 
         return ResponseEntity.ok(Map.of("success", true, "message", "消息已追加",
                 "data", toMessageMap(msg)));
+    }
+
+    /** 事务批量追加多条消息：一次事务内写入全部消息、分配连续序号并更新会话状态，任一步失败整体回滚。 */
+    @PostMapping("/sessions/{sessionId}/messages/batch")
+    @Transactional
+    public ResponseEntity<Map<String, Object>> addMessageBatch(@PathVariable String sessionId,
+                                                               @RequestBody Map<String, Object> body) {
+        Optional<ChatSession> opt = sessionRepo.findById(sessionId);
+        if (opt.isEmpty()) return notFound("会话不存在");
+        Object rawMessages = body.get("messages");
+        if (!(rawMessages instanceof List<?> list) || list.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "消息列表不能为空"));
+        }
+        ChatSession s = opt.get();
+        int seq = messageRepo.findMaxSequenceNum(sessionId);
+        List<Map<String, Object>> saved = new ArrayList<>();
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> m)) continue;
+            ChatMessage msg = new ChatMessage();
+            msg.setId(UUID.randomUUID().toString().replace("-", "").substring(0, 32));
+            msg.setSessionId(sessionId);
+            msg.setRole(m.get("role") == null ? "" : String.valueOf(m.get("role")));
+            msg.setContent(m.get("content") == null ? "" : String.valueOf(m.get("content")));
+            msg.setMetadata(toJson(m.get("metadata")));
+            seq += 1;
+            msg.setSequenceNum(seq);
+            messageRepo.save(msg);
+            saved.add(toMessageMap(msg));
+        }
+        if (saved.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "消息列表无有效内容"));
+        }
+        String title = getStr(body, "title");
+        if (!title.isEmpty()) s.setTitle(title);
+        s.setMessageCount(messageRepo.countBySessionId(sessionId));
+        s.setLastActiveAt(LocalDateTime.now());
+        sessionRepo.save(s);
+        upsertHistory(s, title);
+
+        Map<String, Object> data = new HashMap<>();
+        data.put("messages", saved);
+        data.put("session", toSessionMap(s));
+        return ResponseEntity.ok(Map.of("success", true, "message", "消息已批量追加", "data", data));
     }
 
     /** 批量获取消息（支持 limit 用于上下文窗口）。 */
@@ -302,6 +360,35 @@ public class ChatController {
         map.put("metadata", m.getMetadata());
         map.put("createTime", m.getCreateTime() != null ? m.getCreateTime().toString() : "");
         return map;
+    }
+
+    /** 会话列表项：返回活跃时间/消息数与数据源绑定，不整包返回大体积 extraData。 */
+    private Map<String, Object> toSessionListItem(ChatSession s) {
+        Map<String, Object> m = new HashMap<>();
+        m.put("id", s.getId());
+        m.put("sessionId", s.getId());
+        m.put("userId", s.getUserId());
+        m.put("type", s.getType());
+        m.put("title", s.getTitle());
+        m.put("summary", "");
+        m.put("messageCount", s.getMessageCount() == null ? 0 : s.getMessageCount());
+        m.put("lastActiveAt", s.getLastActiveAt() != null ? s.getLastActiveAt().toString() : "");
+        m.put("createTime", s.getCreateTime() != null ? s.getCreateTime().toString() : "");
+        m.put("updateTime", s.getUpdateTime() != null ? s.getUpdateTime().toString() : "");
+        String databaseId = "";
+        String databaseName = "";
+        try {
+            if (s.getExtraData() != null && !s.getExtraData().isEmpty()) {
+                Map<?, ?> extra = objectMapper.readValue(s.getExtraData(), Map.class);
+                if (extra.get("databaseId") != null) databaseId = String.valueOf(extra.get("databaseId"));
+                if (extra.get("databaseName") != null) databaseName = String.valueOf(extra.get("databaseName"));
+            }
+        } catch (Exception ignored) {
+            // extraData 非 JSON 时不影响列表返回
+        }
+        m.put("databaseId", databaseId);
+        m.put("databaseName", databaseName);
+        return m;
     }
 
     private Map<String, Object> toHistoryMap(ChatHistory h) {

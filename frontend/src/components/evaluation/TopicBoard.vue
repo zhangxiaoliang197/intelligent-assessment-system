@@ -6,18 +6,21 @@
       <span>{{ readonly ? '此专题暂无可展示的板块' : '添加板块后，可拖动标题栏调整位置，或拖动边角调整大小' }}</span>
     </div>
 
-    <GridLayout
-      v-else
-      v-model:layout="localLayout"
-      :col-num="12"
-      :row-height="38"
-      :margin="[12, 12]"
-      :is-draggable="!readonly"
-      :is-resizable="!readonly"
-      :vertical-compact="true"
-      :use-css-transforms="true"
-      @layout-updated="onLayoutUpdated"
-    >
+    <div v-else class="topic-board-split">
+      <div class="board-left" :class="{ 'is-half': !!mapBlock }">
+        <GridLayout
+          v-if="localLayout.length"
+          :key="`grid-${gridCols}`"
+          v-model:layout="localLayout"
+          :col-num="gridCols"
+          :row-height="38"
+          :margin="[12, 12]"
+          :is-draggable="!readonly"
+          :is-resizable="!readonly"
+          :vertical-compact="true"
+          :use-css-transforms="true"
+          @layout-updated="onLayoutUpdated"
+        >
       <GridItem
         v-for="(item, index) in localLayout"
         :key="item.i"
@@ -172,7 +175,103 @@
           </div>
         </div>
       </GridItem>
-    </GridLayout>
+        </GridLayout>
+      </div>
+
+      <!-- 右侧固定半屏地图卡片：不参与拖拽布局，后续地图提问只叠加图层 -->
+      <div v-if="mapBlock" class="board-right">
+        <div class="topic-block block-map topic-map-fixed">
+          <div class="topic-block-head">
+            <div class="topic-head-left">
+              <span class="block-index-badge">{{ mapBlockIndex + 1 }}</span>
+              <span class="topic-block-title">{{ mapBlock.title }}</span>
+              <el-tag
+                v-if="(mapBlock.layers || []).length > 1"
+                size="small"
+                type="success"
+                effect="plain"
+                class="block-source-tag"
+              >
+                {{ mapBlock.layers.length }} 个图层
+              </el-tag>
+              <el-tag
+                v-if="mapBlock.source"
+                size="small"
+                :type="mapBlock.sql ? 'success' : 'info'"
+                effect="plain"
+                class="block-source-tag"
+              >
+                {{ mapBlock.source }}
+              </el-tag>
+              <el-tag
+                v-if="mapBlock.stale"
+                size="small"
+                type="warning"
+                effect="plain"
+                class="block-source-tag"
+                :title="mapBlock.refreshError || '数据刷新失败，展示上次数据'"
+              >
+                数据可能过期
+              </el-tag>
+            </div>
+            <div class="topic-head-actions">
+              <el-button
+                link
+                size="small"
+                type="primary"
+                title="查看数据表与 SQL"
+                @click="$emit('open-detail', mapBlock)"
+              >
+                <el-icon>
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <ellipse cx="12" cy="5" rx="7.5" ry="3" />
+                    <path d="M4.5 5v6c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3V5" />
+                    <path d="M4.5 11v6c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-6" />
+                  </svg>
+                </el-icon>
+              </el-button>
+              <el-button
+                v-if="canInspectBlock"
+                link
+                size="small"
+                type="primary"
+                title="配置面板 / 查看与编辑 SQL"
+                @click="$emit('inspect', mapBlock)"
+              >
+                配置/SQL
+              </el-button>
+              <el-button
+                v-if="!readonly"
+                link
+                size="small"
+                type="danger"
+                :icon="Delete"
+                title="删除板块"
+                @click="$emit('remove', mapBlock.id)"
+              />
+            </div>
+          </div>
+
+          <div class="topic-block-body">
+            <div class="block-map">
+              <GeoMap
+                v-if="hasMapData(mapBlock)"
+                :points="mapBlock.geoPoints || []"
+                :routes="mapBlock.routes || []"
+                :areas="mapBlock.areas || []"
+                :circles="normalizeCircles(mapBlock.circles)"
+                :layers="mapLayers"
+                :density="mapDensity"
+              />
+              <div v-else class="map-hint">{{ mapBlock.hint || '暂无地理数据' }}</div>
+            </div>
+            <div v-if="mapBlock.truncated" class="map-truncate-tip">
+              已展示前 {{ mapBlock.rowCount || (mapBlock.geoPoints || []).length }} 条点位，数据已截断
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -249,6 +348,34 @@ function blockById(id: string | number) {
   return blockMap.value.get(String(id))
 }
 
+// ── 地图卡片：固定在右侧半屏，不参与拖拽布局 ──
+const mapBlock = computed(() => (props.blocks || []).find((b: any) => b && b.type === 'map') || null)
+const mapBlockIndex = computed(() => (props.blocks || []).findIndex((b: any) => b && b.type === 'map'))
+const gridCols = computed(() => (mapBlock.value ? 6 : 12))
+
+const mapLayers = computed(() => {
+  const b = mapBlock.value
+  if (!b || !Array.isArray(b.layers) || !b.layers.length) return []
+  return b.layers.map((layer: any, idx: number) => ({
+    id: String(layer?.id || `layer-${idx}`),
+    name: String(layer?.name || layer?.title || `图层${idx + 1}`),
+    color: layer?.color || '',
+    points: layer?.geoPoints || [],
+    routes: layer?.routes || [],
+    areas: layer?.areas || [],
+    circles: normalizeCircles(layer?.circles),
+  }))
+})
+
+/** 按点位数量与坐标重合度启用聚合，避免大量重复坐标叠在一起 */
+const mapDensity = computed(() => {
+  const pts = mapBlock.value?.geoPoints || []
+  if (!pts.length) return 'normal'
+  const unique = new Set(pts.map((p: any) => `${Number(p.lat).toFixed(4)},${Number(p.lng).toFixed(4)}`)).size
+  if (pts.length > 120 || (pts.length > 30 && unique < pts.length / 3)) return 'cluster'
+  return 'normal'
+})
+
 interface LayoutItem {
   i: string
   x: number
@@ -259,24 +386,41 @@ interface LayoutItem {
 
 const localLayout = ref<LayoutItem[]>([])
 
-function computeLayoutFromBlocks(blocks: any[]): LayoutItem[] {
+function computeLayoutFromBlocks(blocks: any[], cols: number): LayoutItem[] {
   let curX = 0
   let curY = 0
   let rowMaxH = 0
-  return (blocks || []).map(b => {
+  // 地图卡片固定在右侧半屏，不进入左侧网格布局
+  const normalBlocks = (blocks || []).filter(b => b && b.type !== 'map')
+  return normalBlocks.map(b => {
     if (b.layout && typeof b.layout.x === 'number' && typeof b.layout.y === 'number') {
+      let w = Math.max(3, Math.min(cols, Number(b.layout.w || cols)))
+      let x = Number(b.layout.x)
+      if (cols === 6) {
+        // 旧 12 栅格布局迁移到左侧半屏：整行卡片归一为 6 宽，位于右半屏的卡片迁回左侧
+        if (w >= 6) {
+          w = 6
+          x = 0
+        } else if (x >= 6) {
+          x = 0
+        }
+        x = Math.min(x, Math.max(0, cols - w))
+      } else {
+        x = Math.max(0, Math.min(cols - w, x))
+      }
       return {
         i: String(b.id),
-        x: Math.max(0, Math.min(12 - Number(b.layout.w || 6), Number(b.layout.x))),
+        x,
         y: Math.max(0, Number(b.layout.y)),
-        w: Math.max(3, Math.min(12, Number(b.layout.w || 6))),
+        w,
         h: Math.max(3, Math.min(16, Number(b.layout.h || 8)))
       }
     }
-    // 明细表格默认占满整行：5~6 列在 6 栅格宽度下会被截断
-    const w = (b.span || 1) >= 2 || ['kpi_group', 'map', 'summary', 'table'].includes(b.type) ? 12 : 6
-    const h = b.type === 'kpi_group' || b.type === 'summary' ? 4 : (b.type === 'map' ? 10 : (b.type === 'table' ? 10 : 8))
-    if (curX + w > 12) {
+    // 明细表格默认占满左侧列宽：5~6 列在窄宽度下会被截断
+    const wide = (b.span || 1) >= 2 || ['kpi_group', 'map', 'summary', 'table'].includes(b.type)
+    const w = cols === 6 ? 6 : (wide ? 12 : 6)
+    const h = b.type === 'kpi_group' || b.type === 'summary' ? 4 : (b.type === 'table' ? 10 : 8)
+    if (curX + w > cols) {
       curX = 0
       curY += rowMaxH
       rowMaxH = 0
@@ -284,7 +428,7 @@ function computeLayoutFromBlocks(blocks: any[]): LayoutItem[] {
     const item = { i: String(b.id), x: curX, y: curY, w, h }
     curX += w
     rowMaxH = Math.max(rowMaxH, h)
-    if (curX >= 12) {
+    if (curX >= cols) {
       curX = 0
       curY += rowMaxH
       rowMaxH = 0
@@ -300,7 +444,7 @@ function layoutSignature(items: LayoutItem[]): string {
 let lastEmittedSig = ''
 
 watch(
-  () => computeLayoutFromBlocks(props.blocks),
+  () => computeLayoutFromBlocks(props.blocks, gridCols.value),
   (next) => {
     const nextSig = layoutSignature(next)
     if (nextSig !== layoutSignature(localLayout.value)) {
@@ -541,10 +685,68 @@ watch([() => props.blocks, () => props.theme], renderAll, { deep: true })
   min-width: 0;
   max-width: 100%;
   height: 100%;
-  overflow-y: auto;
+  overflow: hidden;
   border-radius: 12px;
   padding: 6px;
   transition: background 0.25s;
+}
+.topic-board-split {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+.board-left {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.board-left.is-half {
+  flex: 0 0 50%;
+  max-width: 50%;
+}
+.board-right {
+  flex: 0 0 50%;
+  max-width: 50%;
+  height: 100%;
+  min-width: 0;
+  padding-left: 6px;
+  box-sizing: border-box;
+}
+.topic-map-fixed {
+  height: 100%;
+}
+.topic-map-fixed :deep(.geo-map-container) {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border: none;
+  border-radius: 0;
+}
+.topic-map-fixed :deep(.geo-map-content) {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+.topic-map-fixed :deep(.geo-map-header) {
+  padding: 8px 12px;
+}
+.topic-map-fixed :deep(.geo-point-table) {
+  flex-shrink: 0;
+  max-height: 30%;
+  overflow: auto;
+}
+.map-truncate-tip {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: #b45309;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 6px;
+  padding: 4px 8px;
+  flex-shrink: 0;
 }
 .topic-board.theme-light {
   background: #f8fafc;

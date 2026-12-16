@@ -68,6 +68,20 @@
         <el-empty v-else :image-size="60" description="未能识别到该卡片涉及的数据表" />
       </template>
 
+      <!-- 地图多图层：选择要查看/编辑 SQL 的图层 -->
+      <div v-if="layers.length > 1" class="layer-select-row">
+        <span class="section-title">地图图层</span>
+        <el-select
+          v-model="selectedLayerId"
+          size="small"
+          style="width: 260px"
+          :disabled="loading || saving"
+          @change="onLayerChange"
+        >
+          <el-option v-for="layer in layers" :key="layer.id" :label="layer.name" :value="layer.id" />
+        </el-select>
+      </div>
+
       <!-- SQL 区域：可编辑保存 -->
       <div class="section-title">
         查询 SQL
@@ -128,6 +142,8 @@ const sqlText = ref('')
 const sqlSource = ref('generated')
 const saving = ref(false)
 const saveError = ref('')
+const layers = ref<Array<{ id: string; name: string }>>([])
+const selectedLayerId = ref('')
 
 const dialogTitle = computed(() => {
   const title = props.block?.title
@@ -162,19 +178,28 @@ async function loadDetail() {
     const res: any = await api.post('/topic/blocks/detail', {
       blockId: props.block.id,
       conversationId: props.conversationId || '',
-      topicId: props.topicId || ''
+      topicId: props.topicId || '',
+      layerId: selectedLayerId.value || ''
     })
     const data = res?.data || {}
     tables.value = Array.isArray(data.tables) ? data.tables : []
     activeTable.value = tables.value[0]?.tableName || ''
     sqlText.value = data.sql || ''
     sqlSource.value = data.sqlSource || props.block?.querySpec?.sqlSource || 'generated'
+    layers.value = Array.isArray(data.layers) ? data.layers : []
+    if (data.selectedLayerId) selectedLayerId.value = String(data.selectedLayerId)
+    else if (layers.value.length === 1) selectedLayerId.value = layers.value[0].id
   } catch (e: any) {
     loadError.value = e?.serverMessage || e?.message || '加载卡片详情失败'
     tables.value = []
   } finally {
     loading.value = false
   }
+}
+
+function onLayerChange(layerId: string) {
+  selectedLayerId.value = layerId
+  loadDetail()
 }
 
 async function saveSql() {
@@ -187,7 +212,8 @@ async function saveSql() {
       blockId: props.block.id,
       sql,
       conversationId: props.conversationId || '',
-      topicId: props.topicId || ''
+      topicId: props.topicId || '',
+      layerId: selectedLayerId.value || ''
     })
     const updated = res?.data?.block
     if (updated) {
@@ -208,7 +234,11 @@ async function saveSql() {
 watch(
   () => [props.modelValue, props.block?.id] as const,
   ([visible, blockId]) => {
-    if (visible && blockId) loadDetail()
+    if (visible && blockId) {
+      layers.value = []
+      selectedLayerId.value = ''
+      loadDetail()
+    }
   },
   { immediate: true }
 )
@@ -217,6 +247,7 @@ watch(
 <style scoped>
 .detail-body { display: flex; flex-direction: column; gap: 10px; }
 .section-title { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; color: #111827; }
+.layer-select-row { display: flex; align-items: center; gap: 10px; }
 .source-tag { font-weight: 400; }
 .table-section { border: 1px solid #eef2f6; border-radius: 10px; padding: 6px 12px 12px; background: #fafcff; }
 .table-tabs :deep(.el-tabs__header) { margin-bottom: 10px; }

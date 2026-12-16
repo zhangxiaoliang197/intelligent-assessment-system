@@ -4,6 +4,8 @@
 作用：验证无数据源提示、派生指标强制走 SQL 生成器、生成 SQL 板块结构正确，
       且专题代码不依赖 CSV 数据。
 """
+import asyncio
+import json
 import os
 import sys
 import unittest
@@ -138,12 +140,13 @@ class TopicApiTest(unittest.TestCase):
         self.assertEqual(topic_api._top_n("前三个是什么"), 3)
         self.assertEqual(topic_api._top_n("前 5 名"), 5)
 
-    def test_card_title_uses_original_question_not_ai_normalized(self):
+    def test_card_title_uses_router_display_title(self):
         rows = [{"品类": "a", "订单数量": 1}, {"品类": "b", "订单数量": 2}]
         fake_ctx = FakeCtx()
         fake_ctx.execute = lambda sql, timeout=30: rows
         router_intent = make_intent(
             tool="topic_sql_query", template_hint="pie",
+            display_title="商品品类前10种占比饼图",
             normalized_question="统计各订单品类的订单数量，用饼图展示各品类占比（按订单数从高到低取前10个品类）",
         )
         with patch.object(topic_api, "resolve_context", return_value=fake_ctx), \
@@ -151,13 +154,34 @@ class TopicApiTest(unittest.TestCase):
                 patch.object(topic_api, "generate_sql",
                              return_value={"ok": True, "sql": "SELECT 品类, 订单数量 FROM orders GROUP BY 品类", "error": ""}):
             block, _ = topic_api._generate(
-                "展示订单品类的饼图", database_id="db_test", database_name="测试库",
+                "商品前是种品类的占比饼图", database_id="db_test", database_name="测试库",
             )
-        self.assertEqual(block["title"], "展示订单品类的饼图")
+        self.assertEqual(block["title"], "商品品类前10种占比饼图")
+        self.assertEqual(block["query"], "商品前是种品类的占比饼图")
         self.assertEqual(
             block["querySpec"]["question"],
             "统计各订单品类的订单数量，用饼图展示各品类占比（按订单数从高到低取前10个品类）",
         )
+
+    def test_card_title_falls_back_to_normalized_question_without_display_title(self):
+        rows = [{"品类": "a", "订单数量": 1}, {"品类": "b", "订单数量": 2}]
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: rows
+        normalized = "按商品品类统计占比，展示前10个品类的占比饼图"
+        router_intent = make_intent(
+            tool="topic_sql_query", template_hint="pie",
+            display_title="",
+            normalized_question=normalized,
+        )
+        with patch.object(topic_api, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_api, "route_topic_intent", return_value=router_intent), \
+                patch.object(topic_api, "generate_sql",
+                             return_value={"ok": True, "sql": "SELECT 品类, 数量 FROM orders GROUP BY 品类", "error": ""}):
+            block, _ = topic_api._generate(
+                "商品前是种品类的占比饼图", database_id="db_test", database_name="测试库",
+            )
+        self.assertEqual(block["title"], topic_api._make_result_title(normalized))
+        self.assertNotEqual(block["title"], "商品前是种品类的占比饼图")
 
     def test_result_title_not_cut_mid_parenthesis(self):
         question = "统计各订单品类的订单数量，用饼图展示各品类占比（按订单数从高到低取前10个品类）"
@@ -290,11 +314,251 @@ class TopicApiTest(unittest.TestCase):
         self.assertNotIn(".csv", source)
         self.assertNotIn("dynamic_indicators", source)
 
+    def test_validate_template_map_degrades_to_table(self):
+        from topic_result_infer import validate_template
+        result = {"rows": [{"a": 1}], "result_kind": "numeric", "geo_points": [], "geo_routes": []}
+        self.assertEqual(validate_template("map", result), "table")
+
+    def test_geo_detection_rejects_text_meaning_column(self):
+        from topic_result_infer import detect_geo_columns
+        lng, lat = detect_geo_columns(
+            ["note", "dest_lng", "dest_lat"],
+            column_meanings={"note": "经度纬度说明", "dest_lng": "终点经度", "dest_lat": "终点纬度"},
+            column_types={"note": "varchar", "dest_lng": "decimal", "dest_lat": "decimal"},
+            question="展示配送终点坐标",
+        )
+        self.assertEqual((lng, lat), ("dest_lng", "dest_lat"))
+
+    def test_geo_pair_scoring_matches_non_fixed_vocab(self):
+        from topic_result_infer import detect_geo_columns
+        columns = ["warehouse_lng", "warehouse_lat", "store_lng", "store_lat"]
+        meanings = {
+            "warehouse_lng": "仓库经度", "warehouse_lat": "仓库纬度",
+            "store_lng": "门店经度", "store_lat": "门店纬度",
+        }
+        lng, lat = detect_geo_columns(
+            columns, column_meanings=meanings, question="展示客户下单门店的位置分布",
+        )
+        self.assertEqual((lng, lat), ("store_lng", "store_lat"))
+
+    def test_build_param_context_uses_roles(self):
+        from topic_datasource import FieldSchema, SchemaIndex, TableSchema
+
+        class RoleCtx(TopicDataContext):
+            def __init__(self, fields, with_tables=True):
+                super().__init__("db", "库", "MySQL", "mysql")
+                if with_tables:
+                    self._index = SchemaIndex("db", [TableSchema("d", "表", "t", fields=fields)])
+                else:
+                    self._index = SchemaIndex("db", [])
+
+            def index(self):
+                return self._index
+
+        no_role = RoleCtx([FieldSchema(name="city", data_type="varchar")])
+        text = topic_api._build_param_context(no_role, {"side": "red", "dimension": "date", "topN": 5, "order": "desc"})
+        self.assertNotIn("阵营筛选", text)
+        self.assertNotIn("分组维度", text)
+        self.assertIn("前 5 条", text)
+        role_ctx = RoleCtx([
+            FieldSchema(name="faction", role="faction"),
+            FieldSchema(name="stat_date", role="time"),
+        ])
+        text2 = topic_api._build_param_context(role_ctx, {"side": "blue", "dimension": "date"})
+        self.assertIn("阵营筛选", text2)
+        self.assertIn("只保留蓝方", text2)
+        self.assertIn("分组维度", text2)
+
+    def test_load_conversation_folds_map_layers_and_snapshots(self):
+        map_block = {
+            "id": "blk_map", "type": "map", "template": "map", "title": "首个地图",
+            "geoPoints": [{"name": "A", "lng": 1, "lat": 2}],
+            "querySpec": {"databaseId": "db", "sql": "SELECT 1"}, "refreshedAt": "t1",
+        }
+        delta = topic_api.make_map_layer_delta(
+            "blk_map",
+            {
+                "id": "lyr_2", "name": "第二层",
+                "geoPoints": [{"name": "B", "lng": 3, "lat": 4}],
+                "querySpec": {"databaseId": "db", "sql": "SELECT 2"}, "rowCount": 1,
+            },
+            "第二层",
+        )
+        messages = [
+            {"role": "user", "content": "q1", "sequenceNum": 0},
+            {"role": "assistant", "content": "a1", "sequenceNum": 1,
+             "metadata": json.dumps({"block": map_block}, ensure_ascii=False)},
+            {"role": "user", "content": "q2", "sequenceNum": 2},
+            {"role": "assistant", "content": "a2", "sequenceNum": 3,
+             "metadata": json.dumps({"block": delta}, ensure_ascii=False)},
+        ]
+        with patch.object(topic_api.chat_client, "get_session",
+                          return_value={"success": True, "data": {"id": "c1", "title": "t", "extraData": ""}}), \
+                patch.object(topic_api.chat_client, "get_messages",
+                             return_value={"success": True, "data": messages}):
+            conv = topic_api._load_conversation("c1")
+        self.assertEqual(len(conv["blocks"]), 1)
+        self.assertEqual(len(conv["blocks"][0]["layers"]), 2)
+        self.assertEqual(len(conv["blocks"][0]["geoPoints"]), 2)
+
+        snap = dict(map_block)
+        snap["geoPoints"] = [{"name": "C", "lng": 5, "lat": 6}]
+        session = {"id": "c1", "title": "t",
+                   "extraData": json.dumps({"blockSnapshots": {"blk_map": snap}}, ensure_ascii=False)}
+        with patch.object(topic_api.chat_client, "get_session",
+                          return_value={"success": True, "data": session}), \
+                patch.object(topic_api.chat_client, "get_messages",
+                             return_value={"success": True, "data": messages}):
+            conv2 = topic_api._load_conversation("c1")
+        self.assertEqual(len(conv2["blocks"]), 1)
+        self.assertEqual(conv2["blocks"][0]["geoPoints"][0]["name"], "C")
+
+    def test_ask_uses_atomic_batch_and_no_partial_write(self):
+        from fastapi import HTTPException
+        session = {"id": "c1", "title": "t", "extraData": json.dumps({"databaseId": "db", "databaseName": "库"})}
+        text_block = {"id": "blk_t", "type": "text", "title": "助手", "text": "你好"}
+        intent = {"intentType": "direct_answer"}
+        ask = topic_api.AskRequest(query="你好")
+        with patch.object(topic_api.chat_client, "get_session", return_value={"success": True, "data": session}), \
+                patch.object(topic_api.chat_client, "get_last_seq", return_value=-1), \
+                patch.object(topic_api, "_load_memory_for_session") as mock_mem, \
+                patch.object(topic_api, "_prepare_previous_block", return_value=(None, "")), \
+                patch.object(topic_api, "_generate", return_value=(text_block, intent)), \
+                patch.object(topic_api.chat_client, "add_message_batch",
+                             return_value={"success": True, "data": {"messages": [{"sequenceNum": 1}]}}) as mock_batch, \
+                patch.object(topic_api.chat_client, "add_message") as mock_single:
+            mock_mem.return_value = topic_api.shared_memory.MemoryBundle()
+            res = asyncio.run(topic_api.ask_in_conversation("c1", ask))
+        self.assertTrue(res["success"])
+        self.assertEqual(mock_batch.call_count, 1)
+        mock_single.assert_not_called()
+        sent = mock_batch.call_args.args[1]
+        self.assertEqual([m["role"] for m in sent], ["user", "assistant"])
+
+        with patch.object(topic_api.chat_client, "get_session", return_value={"success": True, "data": session}), \
+                patch.object(topic_api.chat_client, "get_last_seq", return_value=-1), \
+                patch.object(topic_api, "_load_memory_for_session") as mock_mem2, \
+                patch.object(topic_api, "_prepare_previous_block", return_value=(None, "")), \
+                patch.object(topic_api, "_generate", return_value=(text_block, intent)), \
+                patch.object(topic_api.chat_client, "add_message_batch",
+                             return_value={"success": False, "message": "模拟事务失败"}) as mock_batch2, \
+                patch.object(topic_api.chat_client, "add_message") as mock_single2:
+            mock_mem2.return_value = topic_api.shared_memory.MemoryBundle()
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(topic_api.ask_in_conversation("c1", ask))
+        self.assertEqual(cm.exception.status_code, 503)
+        self.assertEqual(mock_batch2.call_count, 1)
+        mock_single2.assert_not_called()
+
     def test_no_preset_card_logic_remains(self):
         source = open(topic_api.__file__, encoding="utf-8").read()
         for forbidden in ("topic_sql_builders", "build_preset_query", "topic_metric_query", "_build_preset_block"):
             self.assertNotIn(forbidden, source)
         self.assertFalse(hasattr(topic_api, "_build_preset_block"))
+
+    def test_infer_result_detects_prefixed_geo_columns(self):
+        rows = [
+            {"dest_city": "圣保罗", "dest_lat": -23.55, "dest_lng": -46.63, "order_count": 10},
+            {"dest_city": "里约", "dest_lat": -22.91, "dest_lng": -43.17, "order_count": 8},
+        ]
+        result = topic_api._infer_generated_result(rows, "map", "在地图上展示商品配送终点的坐标")
+        self.assertEqual(result["result_kind"], "geo")
+        self.assertEqual(result["forced_template"], "map")
+        self.assertEqual(len(result["geo_points"]), 2)
+        self.assertEqual(result["geo_points"][0]["name"], "圣保罗")
+        self.assertEqual(result["geo_fields"], {"lng": "dest_lng", "lat": "dest_lat", "name": "dest_city"})
+
+    def test_detect_geo_columns_prefers_annotation_role(self):
+        from topic_result_infer import detect_geo_columns
+        columns = ["origin_lng", "origin_lat", "dest_lng", "dest_lat"]
+        # 无特征列名但注解角色标明经纬度时仍可识别
+        lng, lat = detect_geo_columns(
+            ["x_coord", "y_coord"],
+            column_roles={"x_coord": "lng", "y_coord": "lat"},
+        )
+        self.assertEqual((lng, lat), ("x_coord", "y_coord"))
+        # 多组经纬度：按问题中的终点语义选 dest 配对
+        lng, lat = detect_geo_columns(
+            columns,
+            column_meanings={
+                "origin_lng": "起点经度", "origin_lat": "起点纬度",
+                "dest_lng": "终点经度", "dest_lat": "终点纬度",
+            },
+            question="在地图上展示商品配送终点的坐标",
+        )
+        self.assertEqual((lng, lat), ("dest_lng", "dest_lat"))
+
+    def test_map_generation_retries_when_result_has_no_geo(self):
+        rows_by_sql = {
+            "SELECT city, count": [{"dest_city": "圣保罗", "order_count": 10}],
+            "SELECT detail": [
+                {"dest_city": "圣保罗", "dest_lat": -23.55, "dest_lng": -46.63},
+                {"dest_city": "里约", "dest_lat": -22.91, "dest_lng": -43.17},
+            ],
+        }
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: rows_by_sql[sql]
+        gen_results = [
+            {"ok": True, "sql": "SELECT city, count", "error": ""},
+            {"ok": True, "sql": "SELECT detail", "error": ""},
+        ]
+        with patch.object(topic_api, "generate_sql", side_effect=gen_results) as mock_gen:
+            block, err = topic_api._generate_via_sql(
+                question="在地图上展示商品配送终点的坐标",
+                ctx=fake_ctx,
+                query="在地图上展示商品配送终点的坐标",
+                intent={"intentType": "new_block"},
+                params={"side": "red", "dimension": "base"},
+                explicit_template="map",
+                memory_bundle=None,
+                previous_block=None,
+                previous_question="",
+            )
+        self.assertIsNotNone(block, err)
+        self.assertEqual(mock_gen.call_count, 2)
+        self.assertIn("未能识别出经纬度列", mock_gen.call_args_list[1].kwargs.get("previous_note", ""))
+        self.assertEqual(block["type"], "map")
+        self.assertEqual(len(block["geoPoints"]), 2)
+        self.assertEqual(block["querySpec"]["resultMapping"]["geoFields"]["lng"], "dest_lng")
+
+    def test_map_generation_degrades_to_table_after_retry(self):
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: [{"dest_city": "圣保罗", "order_count": 10}]
+        with patch.object(topic_api, "generate_sql",
+                          return_value={"ok": True, "sql": "SELECT city, count", "error": ""}) as mock_gen:
+            block, err = topic_api._generate_via_sql(
+                question="在地图上展示商品配送终点的坐标",
+                ctx=fake_ctx,
+                query="在地图上展示商品配送终点的坐标",
+                intent={"intentType": "new_block"},
+                params={"side": "red", "dimension": "base"},
+                explicit_template="map",
+                memory_bundle=None,
+                previous_block=None,
+                previous_question="",
+            )
+        self.assertIsNotNone(block, err)
+        self.assertEqual(mock_gen.call_count, 2)
+        self.assertEqual(block["type"], "table")
+        self.assertEqual(block["template"], "table")
+        self.assertIn("未识别到可用的经纬度列", block.get("hint", ""))
+
+    def test_router_template_hint_overrides_rule_keyword(self):
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: [{"基地": "东湾", "数值": 80}, {"基地": "西湾", "数值": 60}]
+        router_intent = make_intent(
+            tool="topic_sql_query", template_hint="bar",
+            normalized_question="统计各基地完好率并用柱状图展示",
+        )
+        with patch.object(topic_api, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_api, "route_topic_intent", return_value=router_intent), \
+                patch.object(topic_api, "generate_sql",
+                             return_value={"ok": True, "sql": "SELECT 基地, 数值 FROM t", "error": ""}) as mock_gen:
+            block, _ = topic_api._generate(
+                "在地图上展示各基地完好率", database_id="db_test", database_name="测试库",
+            )
+        self.assertEqual(mock_gen.call_args.kwargs.get("chart_hint"), "bar")
+        self.assertEqual(block["type"], "bar")
 
 
 if __name__ == "__main__":

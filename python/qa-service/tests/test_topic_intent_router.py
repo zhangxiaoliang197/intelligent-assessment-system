@@ -36,6 +36,7 @@ class TopicIntentRouterTest(unittest.TestCase):
             "side": "blue", "dimension": "base", "templateHint": None,
             "topN": None, "order": None, "blockId": "blk_1",
             "normalizedQuestion": "蓝方各基地战备完好率",
+            "displayTitle": "蓝方各基地战备完好率",
             "reason": "沿用上一板块", "confidence": 0.9,
         }
         fake_llm = lambda system, user: json.dumps(payload, ensure_ascii=False)
@@ -50,6 +51,8 @@ class TopicIntentRouterTest(unittest.TestCase):
         self.assertEqual(intent.tool, "topic_block_revise")
         self.assertEqual(intent.side, "blue")
         self.assertEqual(intent.normalized_question, "蓝方各基地战备完好率")
+        self.assertEqual(intent.display_title, "蓝方各基地战备完好率")
+        self.assertEqual(intent.to_dict()["displayTitle"], "蓝方各基地战备完好率")
 
     def test_revise_without_previous_block_repaired_or_raises(self):
         bad = json.dumps({"tool": "topic_block_revise", "intent": "followup_block"})

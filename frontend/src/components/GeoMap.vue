@@ -3,15 +3,15 @@
     <div v-if="showHeader && !compact" class="geo-map-header">
       <span class="geo-map-title">坐标可视化</span>
       <div class="geo-map-header-right">
-        <span class="geo-map-count">{{ points.length }} 个坐标点</span>
-        <span v-if="routes && routes.length > 0" class="geo-map-count geo-map-route-count">
-          {{ routes.length }} 条路线
+        <span class="geo-map-count">{{ mapPoints.length }} 个坐标点</span>
+        <span v-if="mapRoutes.length > 0" class="geo-map-count geo-map-route-count">
+          {{ mapRoutes.length }} 条路线
         </span>
-        <span v-if="areas && areas.length > 0" class="geo-map-count geo-map-area-count">
-          {{ areas.length }} 个区域
+        <span v-if="mapAreas.length > 0" class="geo-map-count geo-map-area-count">
+          {{ mapAreas.length }} 个区域
         </span>
-        <span v-if="circles && circles.length > 0" class="geo-map-count geo-map-circle-count">
-          {{ circles.length }} 个圆形区域
+        <span v-if="mapCircles.length > 0" class="geo-map-count geo-map-circle-count">
+          {{ mapCircles.length }} 个圆形区域
         </span>
         <span v-if="drawnCount > 0" class="geo-map-count geo-map-drawn-count">
           {{ drawnCount }} 个手绘元素
@@ -19,7 +19,33 @@
       </div>
     </div>
     <div ref="mapContainer" class="geo-map-content">
-      <div v-if="mapGroups.length > 1" class="geo-route-sidebar" :class="{ 'is-collapsed': !legendExpanded }">
+      <!-- 多图层模式：按图层显隐，替代按名称分组图例 -->
+      <div v-if="hasLayers && layerList.length > 1" class="geo-route-sidebar geo-layer-sidebar" :class="{ 'is-collapsed': !legendExpanded }">
+        <div class="geo-route-sidebar-toggle" :title="legendExpanded ? '收起图层' : '图层'" @click="legendExpanded = !legendExpanded">
+          <svg class="geo-route-sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+            <polyline points="2 17 12 22 22 17"></polyline>
+            <polyline points="2 12 12 17 22 12"></polyline>
+          </svg>
+        </div>
+        <div v-show="legendExpanded" class="geo-route-sidebar-body">
+          <div class="geo-route-sidebar-header">
+            <span class="geo-route-sidebar-title">图层 ({{ visibleLayerCount }}/{{ layerList.length }})</span>
+            <div class="geo-route-sidebar-actions">
+              <span class="geo-route-sidebar-action" @click="showAllLayers">全选</span>
+              <span class="geo-route-sidebar-action" @click="hideAllLayers">隐藏</span>
+            </div>
+          </div>
+          <div class="geo-route-sidebar-list">
+            <label v-for="layer in layerList" :key="layer.id" class="geo-route-sidebar-item">
+              <input type="checkbox" :checked="layer.visible" @change="toggleLayer(layer.id)" />
+              <span class="geo-route-sidebar-color" :style="{ background: layer.color || getColorByName(layer.name) }"></span>
+              <span class="geo-route-sidebar-name" :title="layer.name">{{ layer.name }}</span>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div v-if="(!hasLayers || layerList.length <= 1) && mapGroups.length > 1" class="geo-route-sidebar" :class="{ 'is-collapsed': !legendExpanded }">
         <div class="geo-route-sidebar-toggle" :title="legendExpanded ? '收起图层' : '图层'" @click="legendExpanded = !legendExpanded">
           <svg class="geo-route-sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
@@ -45,9 +71,9 @@
         </div>
       </div>
     </div>
-    <div v-if="!compact && points.length > 0" class="geo-point-table">
+    <div v-if="!compact && mapPoints.length > 0" class="geo-point-table">
       <div class="geo-table-header" @click="tableExpanded = !tableExpanded" style="cursor:pointer; user-select:none">
-        <span class="geo-table-title">{{ tableExpanded ? '▼' : '▶' }} 提取坐标点 ({{ points.length }})</span>
+        <span class="geo-table-title">{{ tableExpanded ? '▼' : '▶' }} 提取坐标点 ({{ mapPoints.length }})</span>
       </div>
       <table v-if="tableExpanded">
         <thead>
@@ -73,7 +99,7 @@
         </tbody>
       </table>
       <div v-if="tableExpanded && tableTruncated" class="geo-table-truncated">
-        仅展示前 {{ displayPoints.length }} 行，共 {{ points.length }} 行（地图已显示全部坐标点）
+        仅展示前 {{ displayPoints.length }} 行，共 {{ mapPoints.length }} 行（地图已显示全部坐标点）
       </div>
     </div>
   </div>
@@ -96,11 +122,23 @@ import { type CircleArea } from '@/utils/mapAnnotationParser'
 import { cnLabel } from '@/utils/mapAnnotationParser'
 import { type MapLayerConfig, loadMapLayersConfig } from '@/utils/mapTileConfig'
 
+interface GeoMapLayer {
+  id?: string
+  name?: string
+  color?: string
+  points?: GeoPoint[]
+  routes?: GeoRoute[]
+  areas?: GeoArea[]
+  circles?: CircleArea[]
+}
+
 const props = withDefaults(defineProps<{
   points: GeoPoint[]
   routes?: GeoRoute[]
   areas?: GeoArea[]
   circles?: CircleArea[]
+  /** 专题定制多图层地图；传入后按图层显隐并兼容原有单层 props */
+  layers?: GeoMapLayer[]
   /** WGS84 视口。态势插槽恢复历史报告时以它为准。 */
   viewport?: { center: [number, number]; zoom: number }
   title?: string
@@ -145,6 +183,87 @@ const tableExpanded = ref(false)
 const hiddenGroups = ref<Set<string>>(new Set())
 const legendExpanded = ref(false)
 
+// ── 专题多图层控制：按图层显隐各层点位/路线/区域/圆 ──
+const hiddenLayers = ref<Set<string>>(new Set())
+const LAYER_FALLBACK_COLORS = ['#2563eb', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4']
+
+const hasLayers = computed(() => Array.isArray(props.layers) && props.layers.length > 0)
+
+interface ResolvedLayer {
+  id: string
+  name: string
+  color: string
+  visible: boolean
+  points: GeoPoint[]
+  routes: GeoRoute[]
+  areas: GeoArea[]
+  circles: CircleArea[]
+}
+
+const layerList = computed<ResolvedLayer[]>(() => {
+  if (hasLayers.value) {
+    return (props.layers || []).map((layer, idx) => {
+      const id = String(layer.id || layer.name || `layer-${idx}`)
+      return {
+        id,
+        name: String(layer.name || `图层${idx + 1}`),
+        color: String(layer.color || LAYER_FALLBACK_COLORS[idx % LAYER_FALLBACK_COLORS.length]),
+        visible: !hiddenLayers.value.has(id),
+        points: layer.points || [],
+        routes: layer.routes || [],
+        areas: layer.areas || [],
+        circles: layer.circles || [],
+      }
+    })
+  }
+  return [{
+    id: '__single__',
+    name: '',
+    color: '',
+    visible: true,
+    points: props.points || [],
+    routes: props.routes || [],
+    areas: props.areas || [],
+    circles: props.circles || [],
+  }]
+})
+
+const visibleLayerCount = computed(() => layerList.value.filter(l => l.visible).length)
+
+const mapPoints = computed<GeoPoint[]>(() => {
+  const out: GeoPoint[] = []
+  for (const layer of layerList.value) {
+    if (!layer.visible) continue
+    for (const p of layer.points) {
+      // 图层色优先于名称哈希色，保留点自身显式颜色
+      out.push({
+        ...p,
+        color: (p as any).color || layer.color || undefined,
+        layerName: layer.name,
+      } as GeoPoint)
+    }
+  }
+  return out
+})
+
+const mapRoutes = computed<GeoRoute[]>(() =>
+  layerList.value.filter(l => l.visible).flatMap(l => l.routes.map(r => ({
+    ...r,
+    color: (r as any).color || l.color || undefined,
+    layerName: l.name,
+  }) as GeoRoute)))
+const mapAreas = computed<GeoArea[]>(() =>
+  layerList.value.filter(l => l.visible).flatMap(l => l.areas.map(a => ({
+    ...a,
+    color: (a as any).color || l.color || undefined,
+    layerName: l.name,
+  }) as GeoArea)))
+const mapCircles = computed<CircleArea[]>(() =>
+  layerList.value.filter(l => l.visible).flatMap(l => l.circles.map(c => ({
+    ...c,
+    layerName: l.name,
+  }) as CircleArea)))
+
 const pointGroupKey = (p: GeoPoint) => p.routeName || p.name || ''
 const routeGroupKey = (r: GeoRoute) => r.name || ''
 
@@ -157,10 +276,10 @@ const mapGroups = computed(() => {
     seen.add(k)
     keys.push(k)
   }
-  for (const r of props.routes || []) push(routeGroupKey(r))
-  for (const p of props.points || []) push(pointGroupKey(p))
-  for (const a of props.areas || []) push(a.name)
-  for (const c of props.circles || []) push(c.name)
+  for (const r of mapRoutes.value) push(routeGroupKey(r))
+  for (const p of mapPoints.value) push(pointGroupKey(p))
+  for (const a of mapAreas.value) push(a.name)
+  for (const c of mapCircles.value) push(c.name)
   return keys
 })
 
@@ -173,7 +292,7 @@ const visibleGroupCount = computed(() => {
 const extraColumns = computed(() => {
   const seen = new Set<string>()
   const result: string[] = []
-  for (const p of props.points) {
+  for (const p of mapPoints.value) {
     if (p.props) {
       for (const k of Object.keys(p.props)) {
         if (!seen.has(k)) {
@@ -188,8 +307,8 @@ const extraColumns = computed(() => {
 
 /** 表格展示上限：超过 200 行只渲染前 200 行，避免数千行 DOM 卡死浏览器 */
 const TABLE_DISPLAY_LIMIT = 200
-const displayPoints = computed(() => props.points.slice(0, TABLE_DISPLAY_LIMIT))
-const tableTruncated = computed(() => props.points.length > TABLE_DISPLAY_LIMIT)
+const displayPoints = computed(() => mapPoints.value.slice(0, TABLE_DISPLAY_LIMIT))
+const tableTruncated = computed(() => mapPoints.value.length > TABLE_DISPLAY_LIMIT)
 
 // ── 地图图层配置：共享工具（ArtifactSandbox 沙箱同源复用）──
 // MapLayerConfig / DEFAULT_BASE_URL / buildLayers / loadActiveTileLayers 从 @/utils/mapTileConfig 导入
@@ -237,7 +356,7 @@ function getColorByName(name: string): string {
 // ── 根据 type + baseUrl 客户端构建图层（buildLayers 已抽至共享工具）──
 
 const fitViewport = computed(() => {
-  const pts = props.points
+  const pts = mapPoints.value
   if (pts.length === 0) return { center: [35.0, 104.0] as L.LatLngTuple, zoom: 4 }
   if (pts.length === 1) return { center: [pts[0].lat, pts[0].lng] as L.LatLngTuple, zoom: 9 }
   const lngs = pts.map(p => p.lng)
@@ -662,7 +781,7 @@ function addMarkers(fit = true) {
   if (!map) return
   clearMarkers()
 
-  const visiblePoints = props.points.filter((p) => !hiddenGroups.value.has(pointGroupKey(p)))
+  const visiblePoints = mapPoints.value.filter((p) => !hiddenGroups.value.has(pointGroupKey(p)))
   const useCluster = clusterEnabled(visiblePoints.length)
   const skipLabels = visiblePoints.length > LABEL_SKIP_THRESHOLD || useCluster
 
@@ -738,6 +857,8 @@ function addMarkers(fit = true) {
 
       // 构建弹窗内容：基础信息 + 动态属性（中文化）
       let tooltip = `<strong>${escapeHtml(p.name)}</strong>`
+      const layerName = String((p as any).layerName || '')
+      if (layerName) tooltip += `<br/><small>图层: ${escapeHtml(layerName)}</small>`
       tooltip += `<br/>经度: ${p.lng.toFixed(4)}`
       tooltip += `<br/>纬度: ${p.lat.toFixed(4)}`
       if (n > 1) tooltip += `<br/><em>该位置共 ${n} 个点</em>`
@@ -771,8 +892,8 @@ function addMarkers(fit = true) {
     })
   })
 
-  if (fit && props.points.length > 0 && !props.viewport && !mapUserInteracted) {
-    const bounds = props.points.map(p => {
+  if (fit && mapPoints.value.length > 0 && !props.viewport && !mapUserInteracted) {
+    const bounds = mapPoints.value.map(p => {
       const [lat, lng] = transformCoord(p.lng, p.lat)
       return [lat, lng] as L.LatLngTuple
     }) as L.LatLngBoundsExpression
@@ -809,9 +930,9 @@ function bearing(lat1: number, lng1: number, lat2: number, lng2: number): number
 }
 
 function addRoutes() {
-  if (!map || !props.routes) return
+  if (!map) return
   clearRoutes()
-  props.routes.forEach((route) => {
+  mapRoutes.value.forEach((route) => {
     if (hiddenGroups.value.has(route.name)) return
     const latlngs = route.points.map(p => {
       const [lat, lng] = transformCoord(p.lng, p.lat)
@@ -890,10 +1011,29 @@ function hideAllGroups() {
   refreshVisibleLayers()
 }
 
+/** 切换专题地图某一图层显隐并即时重绘。 */
+function toggleLayer(layerId: string) {
+  const next = new Set(hiddenLayers.value)
+  if (next.has(layerId)) next.delete(layerId)
+  else next.add(layerId)
+  hiddenLayers.value = next
+  refreshVisibleLayers()
+}
+
+function showAllLayers() {
+  hiddenLayers.value = new Set()
+  refreshVisibleLayers()
+}
+
+function hideAllLayers() {
+  hiddenLayers.value = new Set(layerList.value.map(l => l.id))
+  refreshVisibleLayers()
+}
+
 function addAreas() {
-  if (!map || !props.areas) return
+  if (!map) return
   clearAreas()
-  props.areas.forEach((area) => {
+  mapAreas.value.forEach((area) => {
     if (hiddenGroups.value.has(area.name)) return
     const latlngs = area.points.map(p => {
       const [lat, lng] = transformCoord(p.lng, p.lat)
@@ -928,9 +1068,9 @@ function clearAreas() {
 }
 
 function addCircles() {
-  if (!map || !props.circles) return
+  if (!map) return
   clearCircles()
-  props.circles.forEach((c) => {
+  mapCircles.value.forEach((c) => {
     if (hiddenGroups.value.has(c.name)) return
     const [lat, lng] = transformCoord(c.center.lng, c.center.lat)
     const radiusMeters = c.radiusKm * 1000
@@ -991,6 +1131,21 @@ watch(() => props.areas, () => {
 
 watch(() => props.circles, () => {
   if (map) addCircles()
+}, { deep: true })
+
+watch(() => props.layers, () => {
+  // 数据刷新会重新生成 layers 数组，这里只清理已不存在的图层显隐状态，保留用户当前开关选择
+  const ids = new Set((props.layers || []).map((layer, idx) => String(layer.id || layer.name || `layer-${idx}`)))
+  const kept = new Set([...hiddenLayers.value].filter(id => ids.has(id)))
+  if (kept.size !== hiddenLayers.value.size) hiddenLayers.value = kept
+  if (!map) return
+  nextTick(() => {
+    map!.invalidateSize()
+    addMarkers(false)
+    addRoutes()
+    addAreas()
+    addCircles()
+  })
 }, { deep: true })
 
 watch(() => props.viewport, () => {

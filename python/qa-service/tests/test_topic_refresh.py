@@ -114,6 +114,127 @@ class TopicRefreshTest(unittest.TestCase):
         self.assertTrue(res["refreshable"])
         self.assertIn("数据源不存在", res["error"])
 
+    def test_geo_block_refresh_rebuilds_geo_points(self):
+        block = _base_block()
+        block["type"] = "map"
+        block["template"] = "map"
+        block["geoPoints"] = [{"name": "旧点", "lng": 1.0, "lat": 2.0}]
+        block.pop("rows", None)
+        block.pop("columns", None)
+        block.pop("config", None)
+        block["querySpec"].update({
+            "sqlSource": "generated",
+            "question": "在地图上展示商品配送终点的坐标",
+            "sql": "SELECT dest_city, dest_lat, dest_lng FROM delivery_track",
+            "resultMapping": {
+                "columns": [],
+                "xField": "dest_lng",
+                "yField": "dest_lat",
+                "template": "map",
+                "resultKind": "geo",
+                "title": "在地图上展示商品配送终点的坐标",
+                "geoFields": {"lng": "dest_lng", "lat": "dest_lat", "name": "dest_city"},
+            },
+        })
+        rows = [
+            {"dest_city": "圣保罗", "dest_lat": -23.55, "dest_lng": -46.63},
+            {"dest_city": "里约", "dest_lat": -22.91, "dest_lng": -43.17},
+        ]
+        fake_ctx = FakeCtx(rows=rows)
+        with patch.object(topic_refresh, "resolve_context", return_value=fake_ctx):
+            res = topic_refresh.refresh_block(block)
+        self.assertTrue(res["ok"], res.get("error"))
+        refreshed = res["block"]
+        self.assertEqual(refreshed["type"], "map")
+        self.assertEqual(refreshed["template"], "map")
+        self.assertEqual(len(refreshed["geoPoints"]), 2)
+        self.assertEqual(refreshed["geoPoints"][0]["name"], "圣保罗")
+        self.assertEqual(refreshed["querySpec"]["resultMapping"]["geoFields"]["lng"], "dest_lng")
+
+    def test_geo_block_refresh_without_geo_fields_falls_back_to_detection(self):
+        block = _base_block()
+        block["type"] = "map"
+        block["template"] = "map"
+        block.pop("rows", None)
+        block.pop("columns", None)
+        block.pop("config", None)
+        block["querySpec"].update({
+            "sqlSource": "generated",
+            "question": "在地图上展示商品配送终点的坐标",
+            "sql": "SELECT dest_city, dest_lat, dest_lng FROM delivery_track",
+            "resultMapping": {
+                "columns": [],
+                "template": "map",
+                "resultKind": "geo",
+                "title": "在地图上展示商品配送终点的坐标",
+            },
+        })
+        rows = [{"dest_city": "圣保罗", "dest_lat": -23.55, "dest_lng": -46.63}]
+        fake_ctx = FakeCtx(rows=rows)
+        with patch.object(topic_refresh, "resolve_context", return_value=fake_ctx):
+            res = topic_refresh.refresh_block(block)
+        self.assertTrue(res["ok"], res.get("error"))
+        refreshed = res["block"]
+        self.assertEqual(refreshed["type"], "map")
+        self.assertEqual(len(refreshed["geoPoints"]), 1)
+        self.assertEqual(refreshed["geoPoints"][0]["name"], "圣保罗")
+
+
+    def test_multi_layer_map_refresh_isolates_layer_failure(self):
+        class LayerCtx(FakeCtx):
+            def execute(self, sql, timeout=30):
+                if "bad" in sql:
+                    from topic_datasource import TopicDataError
+                    raise TopicDataError("执行查询失败：模拟失败")
+                return [{"dest_city": "兰州", "dest_lng": 103.8, "dest_lat": 36.0}]
+
+        def layer(layer_id, name, sql, with_old_point=False):
+            return {
+                "id": layer_id,
+                "name": name,
+                "title": name,
+                "querySpec": {
+                    "databaseId": "db_test",
+                    "databaseName": "测试库",
+                    "sqlSource": "generated",
+                    "question": "在地图上展示配送终点",
+                    "sql": sql,
+                    "resultMapping": {
+                        "columns": [],
+                        "template": "map",
+                        "resultKind": "geo",
+                        "title": name,
+                        "geoFields": {"lng": "dest_lng", "lat": "dest_lat", "name": "dest_city"},
+                    },
+                },
+                "geoPoints": [{"name": "旧点", "lng": 1.0, "lat": 2.0}] if with_old_point else [],
+                "routes": [], "areas": [], "circles": [],
+                "truncated": False, "rowCount": 1 if with_old_point else 0,
+            }
+
+        block = {
+            "id": "blk_map", "type": "map", "template": "map", "title": "首个地图",
+            "layers": [layer("lyr_1", "第一层", "SELECT ok1", with_old_point=True),
+                       layer("lyr_2", "第二层", "SELECT bad", with_old_point=True)],
+            "geoPoints": [], "routes": [], "areas": [], "circles": [],
+            "querySpec": {},
+        }
+        fake_ctx = LayerCtx()
+        with patch.object(topic_refresh, "resolve_context", return_value=fake_ctx):
+            res = topic_refresh.refresh_block(block)
+        self.assertTrue(res["ok"], res.get("error"))
+        out = res["block"]
+        self.assertEqual(out["type"], "map")
+        self.assertEqual(len(out["layers"]), 2)
+        self.assertFalse(out["layers"][0]["stale"])
+        self.assertTrue(out["layers"][1]["stale"])
+        self.assertIn("模拟失败", out["layers"][1]["refreshError"])
+        # 失败层保留旧点位，成功层更新为新点位
+        self.assertEqual(out["layers"][1]["geoPoints"][0]["name"], "旧点")
+        self.assertEqual(out["layers"][0]["geoPoints"][0]["name"], "兰州")
+        self.assertTrue(out["stale"])
+        self.assertEqual(len(out["geoPoints"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

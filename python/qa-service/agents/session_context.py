@@ -187,8 +187,9 @@ def load_previous_topic_block(session_id: str) -> tuple[Optional[dict[str, Any]]
             continue
         meta = _parse_metadata(message.get("metadata"))
         block = meta.get("block")
-        # 文本回复不是看板板块，不能作为「上一板块」供追问修订
-        if isinstance(block, dict) and block and str(block.get("type") or "").lower() != "text":
+        # 文本回复与地图图层增量块不是完整看板板块，不能直接作为「上一板块」
+        block_type = str((block or {}).get("type") or "").lower() if isinstance(block, dict) else ""
+        if isinstance(block, dict) and block and block_type not in ("text", "map_layer"):
             return block, previous_question
     return None, ""
 

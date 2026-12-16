@@ -101,6 +101,20 @@ def add_message(session_id: str, role: str, content: str, sequence_num: int,
     return _http("POST", f"/api/admin/chat/sessions/{session_id}/messages", body)
 
 
+def add_message_batch(session_id: str, messages: list[dict], title: str = "") -> dict:
+    """事务批量追加多条消息（用户消息与助手消息一起成功或一起回滚）。
+
+    Args:
+        session_id: 会话 id。
+        messages: 消息列表，每项含 role、content，助手消息可带 metadata。
+        title: 首次提问时一并更新的会话标题。
+    """
+    body: dict = {"messages": messages}
+    if title:
+        body["title"] = title
+    return _http("POST", f"/api/admin/chat/sessions/{session_id}/messages/batch", body)
+
+
 def get_messages(session_id: str, limit: int = None) -> dict:
     """获取消息列表（支持 limit 用于上下文窗口）。返回 {"success": True, "data": [...]}。"""
     path = f"/api/admin/chat/sessions/{session_id}/messages"

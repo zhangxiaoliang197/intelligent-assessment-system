@@ -21,12 +21,19 @@ from topic_datasource import (
     TableSchema,
     TopicDataContext,
     TopicDataError,
+    column_semantics,
     limit_clause,
     quote_ident,
     resolve_context,
 )
+from topic_map_layers import combine_map_block, normalize_map_block
 from topic_refresh import apply_query_result, compute_block_hash
-from topic_result_infer import choose_template, infer_generated_result
+from topic_result_infer import (
+    MAP_DEGRADE_HINT,
+    TOPIC_MAP_MAX_POINTS,
+    choose_template,
+    infer_generated_result,
+)
 
 logger = logging.getLogger("topic.block_detail")
 
@@ -183,9 +190,28 @@ def build_table_details(block: dict[str, Any], ctx: TopicDataContext) -> list[di
     return [_build_table_page(name, index, ctx) for name in names]
 
 
-def build_block_detail(block: dict[str, Any]) -> dict[str, Any]:
-    """组装卡片下钻弹窗所需的完整数据（表清单 + SQL）。"""
-    qs = block.get("querySpec") if isinstance(block.get("querySpec"), dict) else {}
+def build_block_detail(block: dict[str, Any], layer_id: str = "") -> dict[str, Any]:
+    """组装卡片下钻弹窗所需的完整数据（表清单 + SQL），地图卡片按图层返回。"""
+    layer_meta: list[dict[str, str]] = []
+    selected_layer: dict[str, Any] | None = None
+    source_block = block
+    if str(block.get("type") or "") == "map":
+        normalized = normalize_map_block(block)
+        layers = [l for l in (normalized.get("layers") or []) if isinstance(l, dict)]
+        layer_meta = [
+            {"id": str(l.get("id") or ""), "name": str(l.get("name") or l.get("title") or "")}
+            for l in layers
+        ]
+        if layers:
+            selected_layer = next(
+                (l for l in layers if str(l.get("id") or "") == str(layer_id or "")),
+                layers[0],
+            )
+            source_block = {
+                **normalized,
+                "querySpec": selected_layer.get("querySpec") if isinstance(selected_layer.get("querySpec"), dict) else {},
+            }
+    qs = source_block.get("querySpec") if isinstance(source_block.get("querySpec"), dict) else {}
     if not qs or not str(qs.get("sql") or "").strip():
         raise TopicDataError("该卡片为旧版快照，缺少 SQL 定义，请重新生成")
     database_id = str(qs.get("databaseId") or "").strip()
@@ -195,12 +221,14 @@ def build_block_detail(block: dict[str, Any]) -> dict[str, Any]:
     # 新卡片 querySpec.sql 本身就是卡片内容对应的业务 SQL，直接展示
     stored_sql = str(qs.get("sql") or "")
     return {
-        "blockId": str(block.get("id") or ""),
+        "blockId": str(source_block.get("id") or ""),
         "title": str(block.get("title") or ""),
         "sql": stored_sql,
         "sqlSource": str(qs.get("sqlSource") or "generated"),
         "sqlEditedAt": str(qs.get("sqlEditedAt") or ""),
-        "tables": build_table_details(block, ctx),
+        "tables": build_table_details(source_block, ctx),
+        "layers": layer_meta,
+        "selectedLayerId": str(selected_layer.get("id") or "") if selected_layer else "",
     }
 
 
@@ -209,9 +237,25 @@ def _normalize_user_sql(sql: str) -> str:
     return _clean_sql(str(sql or "").strip())
 
 
-def save_custom_sql(block: dict[str, Any], sql: str) -> tuple[dict[str, Any] | None, str]:
-    """校验并试跑用户自定义 SQL，成功返回更新后的板块与空错误，失败返回 (None, 中文错误)。"""
-    qs = block.get("querySpec") if isinstance(block.get("querySpec"), dict) else {}
+def save_custom_sql(
+    block: dict[str, Any],
+    sql: str,
+    layer_id: str = "",
+) -> tuple[dict[str, Any] | None, str]:
+    """校验并试跑用户自定义 SQL，支持地图卡片按图层保存，返回更新后的板块与空错误。"""
+    normalized_block = normalize_map_block(block) if str(block.get("type") or "") == "map" else block
+    layers = [dict(l) for l in (normalized_block.get("layers") or []) if isinstance(l, dict)]
+    target_layer: dict[str, Any] | None = None
+    target_index = -1
+    if layers:
+        target_index = next(
+            (idx for idx, l in enumerate(layers) if str(l.get("id") or "") == str(layer_id or "")),
+            0,
+        )
+        target_layer = layers[target_index]
+        qs = target_layer.get("querySpec") if isinstance(target_layer.get("querySpec"), dict) else {}
+    else:
+        qs = normalized_block.get("querySpec") if isinstance(normalized_block.get("querySpec"), dict) else {}
     if not qs:
         return None, "该卡片为旧版快照，缺少查询定义，无法修改 SQL"
     database_id = str(qs.get("databaseId") or "").strip()
@@ -242,16 +286,35 @@ def save_custom_sql(block: dict[str, Any], sql: str) -> tuple[dict[str, Any] | N
             return None, f"SQL 校验失败：{error_msg}"
 
     try:
-        raw_rows = ctx.execute(cleaned, timeout=EXECUTE_TIMEOUT)
+        raw_meta = ctx.execute_meta(cleaned, timeout=EXECUTE_TIMEOUT)
     except TopicDataError as exc:
         return None, str(exc)
     except Exception as exc:  # noqa: BLE001
         return None, f"SQL 执行失败：{str(exc)[:300]}"
+    raw_rows = raw_meta.get("rows") or []
 
     existing_type = str(block.get("type") or block.get("template") or "")
     template_hint = existing_type if existing_type in ("map", "bar", "line", "pie", "table", "metric") else None
-    question = str(block.get("title") or qs.get("question") or "分析结果")
-    result = infer_generated_result(raw_rows, template_hint, question, max_rows=CUSTOM_SQL_MAX_ROWS)
+    question = str(normalized_block.get("title") or qs.get("question") or "分析结果")
+    index: SchemaIndex | None = None
+    try:
+        index = ctx.index()
+    except Exception:  # noqa: BLE001
+        index = None
+    raw_columns = [str(k) for k in raw_rows[0].keys()] if raw_rows and isinstance(raw_rows[0], dict) else []
+    roles, meanings, types = column_semantics(index, raw_columns) if index is not None else ({}, {}, {})
+    max_rows = TOPIC_MAP_MAX_POINTS if template_hint == "map" else CUSTOM_SQL_MAX_ROWS
+    result = infer_generated_result(
+        raw_rows,
+        template_hint,
+        question,
+        max_rows=max_rows,
+        column_roles=roles,
+        column_meanings=meanings,
+        column_types=types,
+    )
+    if raw_meta.get("truncated"):
+        result["truncated"] = True
     params = qs.get("params") if isinstance(qs.get("params"), dict) else {}
     dimension = str(params.get("dimension") or "base")
 
@@ -265,13 +328,31 @@ def save_custom_sql(block: dict[str, Any], sql: str) -> tuple[dict[str, Any] | N
         if template == "text":
             template = "table"
         result["forced_template"] = template
+    degrade_hint = ""
+    if template_hint == "map" and result.get("result_kind") != "geo":
+        # 与生成链路保持一致：地图 SQL 缺坐标统一降级表格并提示原因
+        template = "table"
+        result["forced_template"] = "table"
+        degrade_hint = MAP_DEGRADE_HINT
 
-    result["title"] = block.get("title") or result.get("title") or "分析结果"
+    result["title"] = normalized_block.get("title") or result.get("title") or "分析结果"
     try:
-        index = ctx.index()
-        tables = extract_sql_tables(cleaned, index)
+        tables = extract_sql_tables(cleaned, index) if index is not None else []
     except Exception:  # noqa: BLE001
         tables = []
+
+    result_mapping: dict[str, Any] = {
+        "columns": result.get("columns") or [],
+        "xField": result.get("x_field", ""),
+        "yField": result.get("y_field", ""),
+        "unit": result.get("unit", ""),
+        "template": template,
+        "resultKind": result.get("result_kind") or "numeric",
+        "title": result.get("title") or "",
+    }
+    geo_fields = result.get("geo_fields")
+    if result.get("result_kind") == "geo" and isinstance(geo_fields, dict) and geo_fields:
+        result_mapping["geoFields"] = dict(geo_fields)
 
     new_qs = dict(qs)
     new_qs.update({
@@ -280,39 +361,56 @@ def save_custom_sql(block: dict[str, Any], sql: str) -> tuple[dict[str, Any] | N
         "tables": tables,
         "template": template,
         "sqlEditedAt": datetime.now().isoformat(timespec="seconds"),
-        "resultMapping": {
-            "columns": result.get("columns") or [],
-            "xField": result.get("x_field", ""),
-            "yField": result.get("y_field", ""),
-            "unit": result.get("unit", ""),
-            "template": template,
-            "resultKind": result.get("result_kind") or "numeric",
-            "title": result.get("title") or "",
-        },
+        "resultMapping": result_mapping,
     })
 
     base: dict[str, Any] = {
-        **block,
+        **normalized_block,
         "type": template,
         "template": template,
         "title": result["title"],
         "querySpec": new_qs,
-        "intent": block.get("intent") if isinstance(block.get("intent"), dict) else {},
+        "intent": normalized_block.get("intent") if isinstance(normalized_block.get("intent"), dict) else {},
     }
     base.pop("hint", None)
     updated = apply_query_result(base, result, params)
-    updated["id"] = block.get("id")
+    updated["id"] = normalized_block.get("id")
     updated["title"] = result["title"]
-    if isinstance(block.get("layout"), dict):
-        updated["layout"] = dict(block["layout"])
+    if isinstance(normalized_block.get("layout"), dict):
+        updated["layout"] = dict(normalized_block["layout"])
     updated["querySpec"] = new_qs
     updated["source"] = f"业务库 · {ctx.database_name} · 自定义 SQL"
-    updated["query"] = str(block.get("query") or qs.get("question") or "")
+    updated["query"] = str(normalized_block.get("query") or qs.get("question") or "")
     updated["stale"] = False
     updated["refreshError"] = ""
+    if degrade_hint:
+        updated["hint"] = degrade_hint
+        updated.pop("layers", None)
+    elif target_layer is not None and updated.get("type") == "map":
+        # 更新对应图层后重新合并为多图层地图板块
+        new_layer = dict(target_layer)
+        new_layer.update({
+            "querySpec": new_qs,
+            "geoPoints": updated.get("geoPoints") or [],
+            "routes": updated.get("routes") or [],
+            "areas": updated.get("areas") or [],
+            "circles": updated.get("circles") or [],
+            "truncated": bool(updated.get("truncated")),
+            "rowCount": int(updated.get("rowCount") or len(updated.get("geoPoints") or [])),
+            "refreshedAt": str(updated.get("refreshedAt") or ""),
+            "stale": False,
+            "refreshError": "",
+            "source": updated.get("source") or target_layer.get("source") or "",
+        })
+        if target_index >= 0:
+            layers[target_index] = new_layer
+        updated = combine_map_block(updated, layers)
+        updated["querySpec"] = layers[0].get("querySpec") or new_qs
+    elif updated.get("type") == "map":
+        updated = normalize_map_block(updated)
     updated["dataHash"] = compute_block_hash(updated)
     logger.info(
-        "自定义 SQL 保存成功 block=%s tables=%s rows=%s",
-        block.get("id"), tables, result.get("row_count"),
+        "自定义 SQL 保存成功 block=%s, layer=%s, tables=%s, rows=%s, template=%s",
+        block.get("id"), layer_id or "-", tables, result.get("row_count"), template,
     )
     return updated, ""

@@ -28,8 +28,8 @@ public class ChatSession {
     @Column(length = 30)
     private String stage;                    // indicator 专用
 
-    @Column(name = "extra_data", columnDefinition = "TEXT")
-    private String extraData;                // pending_indicators JSON 等扩展数据
+    @Column(name = "extra_data", columnDefinition = "MEDIUMTEXT")
+    private String extraData;                // pending_indicators / 画布布局 / 板块刷新快照等扩展数据
 
     @Column(name = "message_count")
     private Integer messageCount = 0;

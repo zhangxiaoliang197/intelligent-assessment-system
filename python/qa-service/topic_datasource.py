@@ -108,6 +108,10 @@ class TopicDataContext:
 
     def execute(self, sql: str, timeout: int = 30) -> list[dict[str, Any]]:
         """执行只读 SQL，失败抛出 TopicDataError。"""
+        return self.execute_detail(sql, timeout=timeout)["rows"]
+
+    def execute_detail(self, sql: str, timeout: int = 30) -> dict[str, Any]:
+        """执行只读 SQL 并返回行数据、列名与数据源侧截断标记。"""
         if not sql or not sql.strip():
             raise TopicDataError("SQL 为空")
         try:
@@ -117,7 +121,17 @@ class TopicDataContext:
         if not result.get("success"):
             message = result.get("message") or result.get("error") or "未知错误"
             raise TopicDataError(f"执行查询失败：{str(message)[:300]}")
-        return result.get("rows") or []
+        return {
+            "rows": result.get("rows") or [],
+            "columns": result.get("columns") or [],
+            "truncated": bool(result.get("truncated")),
+        }
+
+    def execute_meta(self, sql: str, timeout: int = 30) -> dict[str, Any]:
+        """执行查询并返回行数据与元信息；测试桩仅重写 execute 时自动降级兼容。"""
+        if type(self).execute is not TopicDataContext.execute:
+            return {"rows": self.execute(sql, timeout=timeout), "columns": [], "truncated": False}
+        return self.execute_detail(sql, timeout=timeout)
 
     def index(self) -> SchemaIndex:
         return load_index(self.database_id)
@@ -342,6 +356,92 @@ def resolve_by_role_or_keyword(
     keywords: tuple[str, ...] = (),
 ) -> FieldSchema | None:
     return resolve_field(table, role=role, names=names, keywords=keywords)
+
+
+def column_role_map(index: SchemaIndex, columns: list[str]) -> dict[str, str]:
+    """按结果列名在语义索引中匹配字段角色（同名列取首个带角色的字段）。
+
+    Args:
+        index: 当前数据源的语义索引。
+        columns: 查询结果列名列表。
+
+    Returns:
+        以结果列名为键、字段角色为值的映射，未匹配到角色的列不出现。
+    """
+    targets = {str(c).strip().lower(): str(c) for c in (columns or [])}
+    roles: dict[str, str] = {}
+    for table in getattr(index, "tables", None) or []:
+        for f in getattr(table, "fields", None) or []:
+            key = f.name.strip().lower()
+            if key in targets and key not in roles and f.role:
+                roles[targets[key]] = f.role
+    return roles
+
+
+def column_meaning_map(index: SchemaIndex, columns: list[str]) -> dict[str, str]:
+    """按结果列名汇总字段注释、注解与业务含义，供地理字段消歧与名称列识别使用。"""
+    targets = {str(c).strip().lower(): str(c) for c in (columns or [])}
+    meanings: dict[str, str] = {}
+    for table in getattr(index, "tables", None) or []:
+        for f in getattr(table, "fields", None) or []:
+            key = str(getattr(f, "name", "") or "").strip().lower()
+            if key not in targets or targets[key] in meanings:
+                continue
+            text = " ".join(v for v in (f.comment, f.annotation, f.business_meaning) if v)
+            if text:
+                meanings[targets[key]] = text
+    return meanings
+
+
+def column_type_map(index: SchemaIndex, columns: list[str]) -> dict[str, str]:
+    """按结果列名匹配字段数据类型，用于防止文本列被含义关键词误判为坐标。"""
+    targets = {str(c).strip().lower(): str(c) for c in (columns or [])}
+    types: dict[str, str] = {}
+    for table in getattr(index, "tables", None) or []:
+        for f in getattr(table, "fields", None) or []:
+            key = str(getattr(f, "name", "") or "").strip().lower()
+            if key in targets and targets[key] not in types and getattr(f, "data_type", ""):
+                types[targets[key]] = str(f.data_type)
+    return types
+
+
+def column_semantics(
+    index: SchemaIndex,
+    columns: list[str],
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """一次性返回列名对应的角色、含义与数据类型映射。"""
+    return (
+        column_role_map(index, columns),
+        column_meaning_map(index, columns),
+        column_type_map(index, columns),
+    )
+
+
+def index_has_role(index: SchemaIndex, role: str) -> bool:
+    """判断语义索引中是否存在指定角色的字段（如 faction/time）。"""
+    target = str(role or "").strip().lower()
+    if not target:
+        return False
+    for table in getattr(index, "tables", None) or []:
+        for f in getattr(table, "fields", None) or []:
+            if str(getattr(f, "role", "") or "").strip().lower() == target:
+                return True
+    return False
+
+
+def role_fields_map(index: SchemaIndex, role: str) -> dict[str, str]:
+    """返回指定角色字段的 {字段名: 表名} 映射，供参数上下文提示使用。"""
+    target = str(role or "").strip().lower()
+    result: dict[str, str] = {}
+    if not target:
+        return result
+    for table in getattr(index, "tables", None) or []:
+        for f in getattr(table, "fields", None) or []:
+            if str(getattr(f, "role", "") or "").strip().lower() == target:
+                name = str(getattr(f, "name", "") or "").strip()
+                if name and name not in result:
+                    result[name] = str(getattr(table, "table_name", "") or "")
+    return result
 
 
 # ─────────────────────────── SQL 方言工具 ───────────────────────────

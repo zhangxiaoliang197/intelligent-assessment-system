@@ -26,8 +26,26 @@ from agents.text_to_sql import (
     _validate_sql,
 )
 from topic_datasource import SchemaIndex, TableSchema, TopicDataContext
+from topic_result_infer import TOPIC_MAP_MAX_POINTS, TOPIC_MAX_ROWS
 
 logger = logging.getLogger("topic.sql_generator")
+
+_ROW_LIMIT_RE = re.compile(r"(?i)\blimit\s+\d+|\brownum\b|\bfetch\s+(?:first|next)\b|\btop\s*\(?\d+\)?")
+
+
+def _default_row_limit(chart_hint: str | None) -> int:
+    """按图表类型返回默认结果行数上限：地图点位上限高于普通图表。"""
+    return TOPIC_MAP_MAX_POINTS if chart_hint == "map" else TOPIC_MAX_ROWS
+
+
+def _ensure_row_limit(sql: str, dialect: str, limit: int) -> str:
+    """确定性兜底：SQL 未写行数限制且方言支持时补 LIMIT，避免拉取全量数据。"""
+    text = str(sql or "").strip()
+    if not text or limit <= 0 or _ROW_LIMIT_RE.search(text):
+        return text
+    if dialect in ("mysql", "postgresql", "sqlite"):
+        return f"{text.rstrip().rstrip(';')} LIMIT {int(limit)}"
+    return text
 
 
 def _load_llm_config() -> dict[str, str] | None:
@@ -120,9 +138,16 @@ def generate_sql(
     memory_text: str = "",
     chart_hint: str | None = None,
     previous_error: str = "",
+    previous_note: str = "",
     extra_context: str = "",
+    param_context: str = "",
+    max_rows: int | None = None,
 ) -> dict[str, Any]:
     """调用大模型生成只读 SELECT SQL。
+
+    Args:
+        param_context: 由路由意图与数据源语义生成的角色/分组/排序提示，注入"过滤条件"段。
+        max_rows: 结果行数上限，未指定时按图表类型取默认值（地图 2000，其余 500）。
 
     Returns:
         {"ok": bool, "sql": str, "error": str}
@@ -135,20 +160,34 @@ def generate_sql(
         index = ctx.index()
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "sql": "", "error": f"读取数据集结构失败：{str(exc)[:200]}"}
-    if not index.tables:
+    if not getattr(index, "tables", None):
         return {"ok": False, "sql": "", "error": "当前数据源未登记任何数据集，无法生成 SQL"}
 
     table_context, table_count = _table_context(index, question, memory_text)
     if table_count == 0:
         return {"ok": False, "sql": "", "error": "当前数据源没有可用表结构"}
 
-    dialect_context = sql_dialect_prompt(_dialect_profile(ctx))
-    chart_context = (
-        f"用户希望以 {chart_hint} 形式展示，SQL 应返回多行分组结果（第一列为分类/时间维度，后续列为数值），"
-        "不要把所有指标聚合成单行。"
-        if chart_hint and chart_hint not in ("metric",)
-        else "按问题需要返回结果，若问题只问一个总值可返回单行单值。"
+    row_limit = int(max_rows) if max_rows and max_rows > 0 else _default_row_limit(chart_hint)
+    limit_hint = (
+        f"结果行数必须控制在 {row_limit} 行以内，按当前数据库方言使用 LIMIT / ROWNUM / FETCH 等分页写法，"
+        "不要把全表数据都返回。"
     )
+    dialect_context = sql_dialect_prompt(_dialect_profile(ctx))
+    if chart_hint == "map":
+        chart_context = (
+            "用户希望在地图上展示点位，SQL 只返回逐条点位明细（每行一个点位），不要按坐标分组聚合。"
+            "必须查询出经度列和纬度列并保留可识别的列名或别名（列名或别名包含 lng/lon/longitude 与 lat/latitude，"
+            "例如 dest_lng、dest_lat），优先使用表结构中标注 [角色: lng] 与 [角色: lat] 的字段；"
+            "严禁对经纬度列使用 AVG、MAX、MIN、SUM、ROUND 等聚合函数，也不要按经纬度或城市分组后取平均；"
+            "同一地点有多条记录时保留每行一条，不要合并去重。" + limit_hint
+        )
+    elif chart_hint and chart_hint not in ("metric",):
+        chart_context = (
+            f"用户希望以 {chart_hint} 形式展示，SQL 应返回多行分组结果（第一列为分类/时间维度，后续列为数值），"
+            "不要把所有指标聚合成单行。" + limit_hint
+        )
+    else:
+        chart_context = "按问题需要返回结果，若问题只问一个总值可返回单行单值。" + limit_hint
     analysis_plan_parts = []
     if memory_text:
         analysis_plan_parts.append("会话上下文（用于补全省略与指代）：\n" + memory_text[:4000])
@@ -156,12 +195,20 @@ def generate_sql(
         analysis_plan_parts.append("上一板块参考：\n" + extra_context[:2000])
     analysis_plan = "\n\n".join(analysis_plan_parts) or "无额外上下文，直接回答用户问题。"
     error_context = ""
+    feedback_parts: list[str] = []
     if previous_error:
-        error_context = (
+        feedback_parts.append(
             "上一次 SQL 在校验或数据库执行阶段返回以下错误，请修正：\n"
             f"```\n{previous_error[:1000]}\n```\n"
             "请结合当前数据库方言分析错误原因并重新生成正确的 SQL。"
         )
+    if previous_note:
+        feedback_parts.append(
+            "上一次 SQL 执行成功但结果不符合展示要求，请按以下反馈修正：\n"
+            f"{previous_note[:800]}\n"
+            "请重新生成正确的 SQL。"
+        )
+    error_context = "\n\n".join(feedback_parts)
 
     try:
         system_prompt = TEXT_TO_SQL_SYSTEM_PROMPT.format(
@@ -171,9 +218,14 @@ def generate_sql(
             indicator_context="请直接基于当前数据源表结构生成只读业务查询 SQL。",
             question=question,
             analysis_plan=analysis_plan,
-            filters="无",
+            filters=param_context or "无",
             chart_context=chart_context,
             previous_error=error_context,
+        )
+        # 通用 text_to_sql 提示词第 6 条要求"不要添加 LIMIT"，专题定制需要按上限取数，这里显式覆盖
+        system_prompt += (
+            "\n\n## 专题定制补充规则（优先于上方规则 6）\n"
+            f"- 必须按图表/过滤要求限制返回行数，不超过 {row_limit} 行，使用当前数据库方言支持的分页/行数限制语法。\n"
         )
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "sql": "", "error": f"构建 SQL 提示词失败：{str(exc)[:200]}"}
@@ -198,6 +250,7 @@ def generate_sql(
     if not sql:
         return {"ok": False, "sql": "", "error": "大模型未返回有效 SELECT SQL"}
     sql = _clean_sql(sql)
+    sql = _ensure_row_limit(sql, ctx.dialect, row_limit)
     is_valid, error_msg = _validate_sql(sql, ctx.dialect)
     if not is_valid:
         # 通用校验器对 CTE / 窗口函数中的聚合存在误报（把 OVER() 或子查询聚合
