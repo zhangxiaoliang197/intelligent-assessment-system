@@ -14,13 +14,49 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-# 图层固定配色顺序，按添加顺序循环分配
-LAYER_COLORS = ["#2563eb", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4"]
+# 图层固定配色顺序：内置 12 色，超出后按 HSL 黄金角动态生成，避免少量颜色循环混淆
+LAYER_COLORS = [
+    "#2563eb", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4",
+    "#ec4899", "#84cc16", "#f97316", "#14b8a6", "#6366f1", "#eab308",
+]
+
+
+def _hsl_to_hex(hue: float, saturation: float, lightness: float) -> str:
+    """把 HSL（h 0~360，s/l 0~1）转换为 #rrggbb 颜色字符串。"""
+    h = (hue % 360) / 360.0
+    s = max(0.0, min(1.0, saturation))
+    l = max(0.0, min(1.0, lightness))
+
+    def _hue_to_rgb(p: float, q: float, t: float) -> float:
+        t = t % 1.0
+        if t < 1 / 6:
+            return p + (q - p) * 6 * t
+        if t < 1 / 2:
+            return q
+        if t < 2 / 3:
+            return p + (q - p) * (2 / 3 - t) * 6
+        return p
+
+    if s == 0:
+        r = g = b = l
+    else:
+        q = l * (1 + s) if l < 0.5 else l + s - l * s
+        p = 2 * l - q
+        r = _hue_to_rgb(p, q, h + 1 / 3)
+        g = _hue_to_rgb(p, q, h)
+        b = _hue_to_rgb(p, q, h - 1 / 3)
+    return "#{:02x}{:02x}{:02x}".format(
+        int(round(r * 255)), int(round(g * 255)), int(round(b * 255)),
+    )
 
 
 def layer_color(index: int) -> str:
-    """按图层序号返回固定色板颜色。"""
-    return LAYER_COLORS[max(0, int(index)) % len(LAYER_COLORS)]
+    """按图层序号返回色板颜色，超过内置色板时按黄金角动态生成区分度更高的颜色。"""
+    idx = max(0, int(index))
+    if idx < len(LAYER_COLORS):
+        return LAYER_COLORS[idx]
+    hue = (idx * 137.508) % 360.0
+    return _hsl_to_hex(hue, 0.65, 0.52)
 
 
 def make_layer_from_block(block: dict[str, Any], name: str = "") -> dict[str, Any]:
@@ -146,6 +182,47 @@ def append_layer_to_map(block: dict[str, Any], layer: dict[str, Any]) -> dict[st
     new_layer["color"] = str(new_layer.get("color") or layer_color(len(layers)))
     layers.append(new_layer)
     return combine_map_block(normalized, layers)
+
+
+def replace_layer_in_map(
+    block: dict[str, Any],
+    layer_id: str,
+    new_layer: dict[str, Any],
+) -> dict[str, Any]:
+    """原地替换地图板块中的指定图层，保留原图层 id 与配色，其他图层保持不变。"""
+    normalized = normalize_map_block(block)
+    layers = [dict(item) for item in (normalized.get("layers") or []) if isinstance(item, dict)]
+    if not layers:
+        return append_layer_to_map(normalized, new_layer)
+    target_idx = next(
+        (idx for idx, item in enumerate(layers) if str(item.get("id") or "") == str(layer_id or "")),
+        len(layers) - 1,
+    )
+    old_layer = layers[target_idx]
+    replaced = dict(new_layer or {})
+    replaced["id"] = str(old_layer.get("id") or replaced.get("id") or "")
+    replaced["color"] = str(old_layer.get("color") or replaced.get("color") or layer_color(target_idx))
+    layers[target_idx] = replaced
+    return combine_map_block(normalized, layers)
+
+
+def make_map_layer_update_delta(
+    target_block_id: str,
+    layer_id: str,
+    layer: dict[str, Any],
+    title: str = "",
+) -> dict[str, Any]:
+    """构造写入助手消息 metadata 的地图图层更新增量块（替换目标图层，不新增图层）。"""
+    return {
+        "id": f"blk_layer_{uuid.uuid4().hex[:8]}",
+        "type": "map_layer_update",
+        "targetBlockId": str(target_block_id or ""),
+        "layerId": str(layer_id or ""),
+        "title": title or str(layer.get("title") or layer.get("name") or "地图图层"),
+        "layer": layer,
+        "truncated": bool(layer.get("truncated")),
+        "rowCount": int(layer.get("rowCount") or 0),
+    }
 
 
 def make_map_layer_delta(

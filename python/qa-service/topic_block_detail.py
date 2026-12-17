@@ -27,19 +27,23 @@ from topic_datasource import (
     resolve_context,
 )
 from topic_map_layers import combine_map_block, normalize_map_block
+import topic_config
+import topic_sql_harness
 from topic_refresh import apply_query_result, compute_block_hash
 from topic_result_infer import (
     MAP_DEGRADE_HINT,
-    TOPIC_MAP_MAX_POINTS,
+    TRUNCATED_REASON_SOURCE,
     choose_template,
+    choose_template_with_hint,
     infer_generated_result,
+    resolve_row_limit,
 )
 
 logger = logging.getLogger("topic.block_detail")
 
-PREVIEW_ROW_LIMIT = 20
-CUSTOM_SQL_MAX_ROWS = 500
-EXECUTE_TIMEOUT = 30
+PREVIEW_ROW_LIMIT = topic_config.TOPIC_PREVIEW_ROW_LIMIT
+CUSTOM_SQL_MAX_ROWS = topic_config.TOPIC_CUSTOM_SQL_MAX_ROWS
+EXECUTE_TIMEOUT = topic_config.TOPIC_SQL_EXEC_TIMEOUT
 
 _TABLE_REF_RE = re.compile(r"(?i)\b(?:from|join)\s+([`\"\[\]A-Za-z0-9_$.\u4e00-\u9fff]+)")
 _CTE_RE = re.compile(r"(?i)(?:with|,)\s*([`\"\[\]A-Za-z0-9_$]+)\s+as\s*\(")
@@ -92,9 +96,11 @@ def _quote_table_name(name: str, dialect: str) -> str:
     return ".".join(quote_ident(p, dialect) for p in parts)
 
 
-def _preview_sql(table_name: str, dialect: str, limit: int = PREVIEW_ROW_LIMIT,
+def _preview_sql(table_name: str, dialect: str, limit: int | None = None,
                  columns: list[str] | None = None) -> str:
     """按方言生成表样本查询 SQL；有字段结构时按结构顺序显式选列，保证列顺序与个数一致。"""
+    if limit is None:
+        limit = max(1, int(topic_config.TOPIC_PREVIEW_ROW_LIMIT))
     table_expr = _quote_table_name(table_name, dialect)
     if columns:
         select_list = ", ".join(quote_ident(c, dialect) for c in columns)
@@ -151,21 +157,24 @@ def _build_table_page(table_name: str, index: SchemaIndex, ctx: TopicDataContext
         ]
         field_names = [f.name for f in table.fields]
     try:
+        preview_timeout = max(1, int(topic_config.TOPIC_PREVIEW_TIMEOUT))
+        preview_limit = max(1, int(topic_config.TOPIC_PREVIEW_ROW_LIMIT))
         try:
             rows = ctx.execute(
                 _preview_sql(page["tableName"], ctx.dialect, columns=field_names or None),
-                timeout=10,
+                timeout=preview_timeout,
             )
         except TopicDataError:
             # 字段结构与物理表有出入时退回 SELECT *，仍按字段结构顺序投影，保证与结构页一致
             if not field_names:
                 raise
-            rows = ctx.execute(_preview_sql(page["tableName"], ctx.dialect), timeout=10)
+            rows = ctx.execute(_preview_sql(page["tableName"], ctx.dialect), timeout=preview_timeout)
         rows = [dict(r) for r in (rows or []) if isinstance(r, dict)]
         rows = _project_preview_rows(rows, field_names)
         page["previewColumns"] = field_names or (list(rows[0].keys()) if rows else [])
-        page["previewRows"] = rows[:PREVIEW_ROW_LIMIT]
+        page["previewRows"] = rows[:preview_limit]
         page["rowCount"] = len(rows)
+        page["previewTruncated"] = len(rows) > preview_limit
     except TopicDataError as exc:
         page["previewError"] = str(exc)[:200]
         page["previewColumns"] = field_names
@@ -241,8 +250,13 @@ def save_custom_sql(
     block: dict[str, Any],
     sql: str,
     layer_id: str = "",
+    allow_empty: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
-    """校验并试跑用户自定义 SQL，支持地图卡片按图层保存，返回更新后的板块与空错误。"""
+    """校验并试跑用户自定义 SQL，支持地图卡片按图层保存，返回更新后的板块与空错误。
+
+    试跑返回 0 行时默认拒绝覆盖原卡片并给出诊断，需调用方显式 allow_empty=True 才保存，
+    避免错误的 WHERE 条件把原本有数据的卡片清空。
+    """
     normalized_block = normalize_map_block(block) if str(block.get("type") or "") == "map" else block
     layers = [dict(l) for l in (normalized_block.get("layers") or []) if isinstance(l, dict)]
     target_layer: dict[str, Any] | None = None
@@ -286,12 +300,24 @@ def save_custom_sql(
             return None, f"SQL 校验失败：{error_msg}"
 
     try:
-        raw_meta = ctx.execute_meta(cleaned, timeout=EXECUTE_TIMEOUT)
+        raw_meta = ctx.execute_meta(cleaned, timeout=max(1, int(topic_config.TOPIC_SQL_EXEC_TIMEOUT)))
     except TopicDataError as exc:
         return None, str(exc)
     except Exception as exc:  # noqa: BLE001
         return None, f"SQL 执行失败：{str(exc)[:300]}"
     raw_rows = raw_meta.get("rows") or []
+    if not raw_rows and not allow_empty:
+        diagnosis = topic_sql_harness.zero_row_diagnosis(ctx, cleaned)
+        detail = f"（诊断：{diagnosis}）" if diagnosis else ""
+        logger.info(
+            "自定义 SQL 返回 0 行，已阻止覆盖原卡片: block=%s, diagnosis=%s",
+            block.get("id"), diagnosis[:200],
+        )
+        return None, (
+            "EMPTY_RESULT: SQL 执行成功但返回 0 行结果，未覆盖原卡片"
+            f"{detail}。请检查 WHERE 条件取值是否与数据库实际值一致；"
+            "确认要保存空结果时请再次确认。"
+        )
 
     existing_type = str(block.get("type") or block.get("template") or "")
     template_hint = existing_type if existing_type in ("map", "bar", "line", "pie", "table", "metric") else None
@@ -303,7 +329,13 @@ def save_custom_sql(
         index = None
     raw_columns = [str(k) for k in raw_rows[0].keys()] if raw_rows and isinstance(raw_rows[0], dict) else []
     roles, meanings, types = column_semantics(index, raw_columns) if index is not None else ({}, {}, {})
-    max_rows = TOPIC_MAP_MAX_POINTS if template_hint == "map" else CUSTOM_SQL_MAX_ROWS
+    params = qs.get("params") if isinstance(qs.get("params"), dict) else {}
+    max_rows = resolve_row_limit(
+        template_hint,
+        params,
+        map_limit=int(topic_config.TOPIC_CUSTOM_SQL_MAP_MAX_POINTS),
+        normal_limit=int(topic_config.TOPIC_CUSTOM_SQL_MAX_ROWS),
+    )
     result = infer_generated_result(
         raw_rows,
         template_hint,
@@ -313,18 +345,22 @@ def save_custom_sql(
         column_meanings=meanings,
         column_types=types,
     )
+    result["maxRows"] = max_rows
     if raw_meta.get("truncated"):
         result["truncated"] = True
-    params = qs.get("params") if isinstance(qs.get("params"), dict) else {}
-    dimension = str(params.get("dimension") or "base")
+        result["truncatedLimit"] = max_rows
+        if not result.get("truncatedReason"):
+            result["truncatedReason"] = TRUNCATED_REASON_SOURCE
+    dimension = str(params.get("dimension") or "")
 
     if not result.get("rows") and not result.get("columns"):
         # 用户 SQL 执行成功但无数据：保持看板卡片（空表格）而不是退化为文本板块
         result["result_kind"] = "list"
         result["forced_template"] = "table"
         template = "table"
+        template_note = ""
     else:
-        template = choose_template(result, template_hint, dimension)
+        template, template_note = choose_template_with_hint(result, template_hint, dimension)
         if template == "text":
             template = "table"
         result["forced_template"] = template
@@ -334,6 +370,8 @@ def save_custom_sql(
         template = "table"
         result["forced_template"] = "table"
         degrade_hint = MAP_DEGRADE_HINT
+    elif template_note:
+        degrade_hint = template_note
 
     result["title"] = normalized_block.get("title") or result.get("title") or "分析结果"
     try:

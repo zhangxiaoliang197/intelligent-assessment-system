@@ -335,9 +335,10 @@ def extract_topic_artifacts(block: dict[str, Any], intent: dict[str, Any] | None
     routes = block.get("routes") if isinstance(block.get("routes"), list) else []
     circles = block.get("circles") if isinstance(block.get("circles"), list) else []
 
+    block_id = str(block.get("id", "") or "")
     artifacts.append({
         "type": "topic_block",
-        "blockId": block.get("id", ""),
+        "blockId": block_id,
         "title": block.get("title", ""),
         "template": block.get("template") or block_type,
         "metric": query_spec.get("metric") or (intent or {}).get("metric") or "",
@@ -353,6 +354,7 @@ def extract_topic_artifacts(block: dict[str, Any], intent: dict[str, Any] | None
     if block_type == "metric":
         artifacts.append({
             "type": "metric",
+            "blockId": block_id,
             "name": block.get("title", ""),
             "value": str(block.get("value", ""))[:50],
             "unit": block.get("unit", ""),
@@ -368,6 +370,7 @@ def extract_topic_artifacts(block: dict[str, Any], intent: dict[str, Any] | None
             columns = [str(c) for c in rows[0].keys()][:12]
         artifacts.append({
             "type": "data_query",
+            "blockId": block_id,
             "sql": str(query_spec.get("sql") or "")[:500],
             "columns": columns,
             "rows_sample": rows_sample,
@@ -378,6 +381,7 @@ def extract_topic_artifacts(block: dict[str, Any], intent: dict[str, Any] | None
         cfg = block.get("config") or {}
         artifacts.append({
             "type": "chart",
+            "blockId": block_id,
             "title": block.get("title", ""),
             "kind": block_type,
             "xAxis": cfg.get("xField", ""),
@@ -387,6 +391,7 @@ def extract_topic_artifacts(block: dict[str, Any], intent: dict[str, Any] | None
     if block_type == "map" or geo_points or routes:
         artifacts.append({
             "type": "geo",
+            "blockId": block_id,
             "bbox": [],
             "featureCount": len(geo_points) + sum(len(r.get("points") or []) for r in routes if isinstance(r, dict)),
             "categories": [
@@ -486,12 +491,36 @@ def save_turn_memory(
     *,
     llm_call_fn: Callable[[str, str], Awaitable[str]] | None = None,
     summary_label: str = "专题定制系统",
+    replaces_block_id: str = "",
 ) -> None:
-    """每轮结束后写入本轮产物，并按 token 预算决定是否触发异步压缩。"""
+    """每轮结束后写入本轮产物，并按 token 预算决定是否触发异步压缩。
+
+    replaces_block_id 非空表示本轮原地修订了该卡片，写入前移除历史轮次中同卡片的旧产物，
+    避免后续路由同时看到同一卡片的新旧两个版本。
+    """
     if not session_id or not artifacts:
         return
     try:
         existing_rounds = _read_artifact_rounds(session_id)
+        target_block_id = str(replaces_block_id or "").strip()
+        if target_block_id:
+            cleaned_rounds: list[dict[str, Any]] = []
+            for round_item in existing_rounds:
+                if not isinstance(round_item, dict):
+                    continue
+                items = round_item.get("items")
+                if not isinstance(items, list):
+                    continue
+                kept_items = [
+                    item for item in items
+                    if not (
+                        isinstance(item, dict)
+                        and str(item.get("blockId") or "") == target_block_id
+                    )
+                ]
+                if kept_items:
+                    cleaned_rounds.append({**round_item, "items": kept_items})
+            existing_rounds = cleaned_rounds
         existing_rounds.append({"round": seq_asst, "items": artifacts})
         merged_json = json.dumps(existing_rounds, ensure_ascii=False)
         token_est = estimate_tokens(merged_json)

@@ -7,22 +7,61 @@
 """
 from __future__ import annotations
 
-import os
+import logging
 import re
 from typing import Any
 
+import topic_config
+
+logger = logging.getLogger("topic.result_infer")
+
 TEMPLATES = {"map", "bar", "line", "pie", "table", "metric"}
-TITLE_MAX_CHARS = 24
+TITLE_MAX_CHARS = topic_config.TOPIC_TITLE_MAX_CHARS
 _TITLE_PUNCTUATIONS = "，。；;：:、,. ）)"
 # 地图板块缺经纬度时的统一提示文案，生成/自定义 SQL/刷新三处共用
 MAP_DEGRADE_HINT = "结果中未识别到可用的经纬度列，已按表格展示查询明细"
-# 普通板块与地图板块的结果行上限，地图需要更多点位但通过聚合/截断提示控制体积
-TOPIC_MAX_ROWS = max(1, int(os.getenv("TOPIC_MAX_ROWS", "500") or 500))
-TOPIC_MAP_MAX_POINTS = max(1, int(os.getenv("TOPIC_MAP_MAX_POINTS", "2000") or 2000))
+# 截断原因常量：前端据此展示明确提示
+TRUNCATED_REASON_ROW_LIMIT = "行数上限"
+TRUNCATED_REASON_SOURCE = "数据源侧"
+TRUNCATED_REASON_PREVIEW = "预览限制"
+# 普通板块与地图板块的结果行上限（保留别名兼容旧引用，实际按 topic_config 动态读取）
+TOPIC_MAX_ROWS = topic_config.TOPIC_DEFAULT_MAX_ROWS
+TOPIC_MAP_MAX_POINTS = topic_config.TOPIC_MAP_MAX_POINTS
 
 
-def make_result_title(question: str, max_len: int = TITLE_MAX_CHARS) -> str:
+def resolve_row_limit(
+    template_hint: str | None,
+    params: dict[str, Any] | None = None,
+    *,
+    map_limit: int | None = None,
+    normal_limit: int | None = None,
+) -> int:
+    """统一计算生效行数上限：卡片级 params.max_rows 优先，其次地图/普通默认值。"""
+    if isinstance(params, dict):
+        raw = params.get("max_rows")
+        try:
+            value = int(raw) if raw is not None and str(raw).strip() != "" else 0
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            return value
+    if template_hint == "map":
+        limit = map_limit if map_limit is not None else topic_config.TOPIC_MAP_MAX_POINTS
+    else:
+        limit = normal_limit if normal_limit is not None else topic_config.TOPIC_DEFAULT_MAX_ROWS
+    return max(1, int(limit))
+
+
+def _sample_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按配置抽样判断行；行数不超过阈值时为全量。"""
+    limit = max(1, int(topic_config.TOPIC_INFER_SAMPLE_ROWS))
+    return rows[:limit]
+
+
+def make_result_title(question: str, max_len: int | None = None) -> str:
     """根据用户问题生成完整自然的卡片标题，避免固定字数截断出现半个括号等残句。"""
+    if max_len is None:
+        max_len = int(topic_config.TOPIC_TITLE_MAX_CHARS)
     text = str(question or "").strip()
     if not text:
         return "分析结果"
@@ -46,8 +85,10 @@ def make_result_title(question: str, max_len: int = TITLE_MAX_CHARS) -> str:
     return text[:max_len].rstrip() + "…"
 
 
-def validate_template(template: str, result: dict[str, Any], max_pie: int = 8) -> str:
+def validate_template(template: str, result: dict[str, Any], max_pie: int | None = None) -> str:
     """按结果形态校验模板是否可渲染，不可渲染时降级为可用模板。"""
+    if max_pie is None:
+        max_pie = int(topic_config.TOPIC_AUTO_PIE_MAX_SLICES)
     rows = result.get("rows") or []
     has_geo = bool(result.get("geo_points") or result.get("geo_routes"))
     kind = result.get("result_kind")
@@ -67,12 +108,12 @@ def validate_template(template: str, result: dict[str, Any], max_pie: int = 8) -
     return template
 
 
-def choose_template(
+def choose_template_with_hint(
     result: dict[str, Any],
     explicit_hint: str | None,
     dimension: str,
-) -> str:
-    """根据结果形态、用户图表提示与分组维度选择最终模板。"""
+) -> tuple[str, str]:
+    """选择最终模板并返回降级提示；显式饼图分类超上限时降级柱状图并给出提示。"""
     has_geo = bool(result.get("geo_points") or result.get("geo_routes"))
     rows = result.get("rows") or []
     kind = result.get("result_kind")
@@ -95,22 +136,63 @@ def choose_template(
         candidate = "pie"
     if kind == "list" and candidate not in ("table", "bar", "line", "pie"):
         candidate = "table"
-    # 用户显式要求饼图时尊重用户选择，不因分类数量多而擅自改成柱状图；
-    # 自动推断出的饼图仍按 8 个分类上限做可读性保护。
-    max_pie = 10000 if (explicit_hint == "pie" and candidate == "pie") else 8
-    return validate_template(candidate, result, max_pie)
+    # 用户显式要求饼图时允许更多分类；超过显式上限则降级柱状图并提示
+    # 自动推断出的饼图仍按自动分类上限做可读性保护。
+    hint = ""
+    if explicit_hint == "pie" and candidate == "pie":
+        max_pie = int(topic_config.TOPIC_EXPLICIT_PIE_MAX_SLICES)
+        if len(rows) > max_pie:
+            hint = "分类过多，已改用柱状图展示"
+            logger.info("显式饼图分类数超过上限已降级柱状图: rows=%s, limit=%s", len(rows), max_pie)
+    else:
+        max_pie = int(topic_config.TOPIC_AUTO_PIE_MAX_SLICES)
+    template = validate_template(candidate, result, max_pie)
+    return template, hint
 
 
-_LNG_TOKENS = {"lng", "lon", "long", "longitude"}
-_LAT_TOKENS = {"lat", "latitude"}
-_GEO_TOKENS = _LNG_TOKENS | _LAT_TOKENS
-_LNG_WORDS = ("经度",)
-_LAT_WORDS = ("纬度",)
-_NAME_COLUMNS = ("name", "名称", "aircraft_name", "ship_name", "base_name", "target_name", "radar_name")
-_NAME_WORDS = ("city", "城市", "名称", "站点", "name", "地点", "地址")
-# 用于多组经纬度消歧的问题关键词
-_DEST_HINTS = ("终点", "目的", "收货", "配送", "dest", "receiver", "customer")
-_ORIGIN_HINTS = ("起点", "出发", "发货", "origin", "start", "seller")
+def choose_template(
+    result: dict[str, Any],
+    explicit_hint: str | None,
+    dimension: str,
+) -> str:
+    """根据结果形态、用户图表提示与分组维度选择最终模板。"""
+    return choose_template_with_hint(result, explicit_hint, dimension)[0]
+
+
+def _lng_tokens() -> set[str]:
+    return {w.lower() for w in topic_config.lexicon_list("geo", "lngTokens")}
+
+
+def _lat_tokens() -> set[str]:
+    return {w.lower() for w in topic_config.lexicon_list("geo", "latTokens")}
+
+
+def _geo_tokens() -> set[str]:
+    return _lng_tokens() | _lat_tokens()
+
+
+def _lng_words() -> list[str]:
+    return topic_config.lexicon_list("geo", "lngWords")
+
+
+def _lat_words() -> list[str]:
+    return topic_config.lexicon_list("geo", "latWords")
+
+
+def _name_columns() -> list[str]:
+    return [w.lower() for w in topic_config.lexicon_list("", "nameColumns")]
+
+
+def _name_words() -> list[str]:
+    return [w.lower() for w in topic_config.lexicon_list("", "nameWords")]
+
+
+def _dest_hints() -> list[str]:
+    return [w.lower() for w in topic_config.lexicon_list("geo", "destHints")]
+
+
+def _origin_hints() -> list[str]:
+    return [w.lower() for w in topic_config.lexicon_list("geo", "originHints")]
 
 
 def _to_float(value: Any) -> float | None:
@@ -160,33 +242,38 @@ def _geo_kind(name: Any, meaning: str = "", role: str = "", data_type: str = "")
 
     优先级：注解角色 > 列名分词/中文列名 > 字段含义（仅数值类型列允许按含义兜底）。
     """
+    lng_tokens = _lng_tokens()
+    lat_tokens = _lat_tokens()
+    lng_words = _lng_words()
+    lat_words = _lat_words()
     role_low = str(role or "").strip().lower()
-    if role_low in _LNG_TOKENS:
+    if role_low in lng_tokens or role_low == "lng":
         return "lng"
-    if role_low in _LAT_TOKENS:
+    if role_low in lat_tokens or role_low == "lat":
         return "lat"
     tokens = _tokenize_column(name)
     col_text = str(name or "")
-    if any(t in _LNG_TOKENS for t in tokens) or any(w in col_text for w in _LNG_WORDS):
+    if any(t in lng_tokens for t in tokens) or any(w in col_text for w in lng_words):
         return "lng"
-    if any(t in _LAT_TOKENS for t in tokens) or any(w in col_text for w in _LAT_WORDS):
+    if any(t in lat_tokens for t in tokens) or any(w in col_text for w in lat_words):
         return "lat"
     if data_type and not _is_numeric_type(data_type):
         return ""
-    if any(w in str(meaning or "") for w in _LNG_WORDS):
+    if any(w in str(meaning or "") for w in lng_words):
         return "lng"
-    if any(w in str(meaning or "") for w in _LAT_WORDS):
+    if any(w in str(meaning or "") for w in lat_words):
         return "lat"
     return ""
 
 
 def _prefix_key(name: Any) -> str:
     """提取经纬度列的非地理词元作为配对键，例如 dest_lng -> dest。"""
+    geo_tokens = _geo_tokens()
     cleaned: list[str] = []
     for token in _tokenize_column(name):
-        if token in _GEO_TOKENS:
+        if token in geo_tokens:
             continue
-        for word in ("经度", "纬度"):
+        for word in _lng_words() + _lat_words():
             token = token.replace(word, "")
         if token:
             cleaned.append(token)
@@ -225,16 +312,18 @@ def _pair_score(
         lng_key.replace("_", " "), lat_key.replace("_", " "),
         str(meanings.get(lng_col, "")), str(meanings.get(lat_col, "")),
     ]).lower()
-    # 固定终点/起点词表加分（保留对常见中英文表述的稳定识别）
-    if any(w in q for w in _DEST_HINTS):
-        if any(w in text for w in _DEST_HINTS):
+    # 终点/起点词表加分（来自可配置词表，保留对常见中英文表述的稳定识别）
+    dest_hints = _dest_hints()
+    origin_hints = _origin_hints()
+    if any(w in q for w in dest_hints):
+        if any(w in text for w in dest_hints):
             score += 30.0
-        elif any(w in text for w in _ORIGIN_HINTS):
+        elif any(w in text for w in origin_hints):
             score -= 15.0
-    if any(w in q for w in _ORIGIN_HINTS):
-        if any(w in text for w in _ORIGIN_HINTS):
+    if any(w in q for w in origin_hints):
+        if any(w in text for w in origin_hints):
             score += 30.0
-        elif any(w in text for w in _DEST_HINTS):
+        elif any(w in text for w in dest_hints):
             score -= 15.0
     # 通用词元重合度打分：适配收货地/门店/仓库/客户位置等非固定表述
     q_tokens = _question_tokens(question)
@@ -298,26 +387,217 @@ def _pick_name_column(
     lng_col: str,
     lat_col: str,
     meanings: dict[str, str] | None = None,
+    column_roles: dict[str, str] | None = None,
 ) -> str | None:
-    """选择点位名称列：优先标准名称列，其次语义含城市/名称的文本列，最后首个非数值文本列。"""
+    """选择点位名称列：优先字段角色/标准名称列，其次语义含城市/名称的文本列，最后首个非数值文本列。"""
+    roles = {str(k).strip().lower(): str(v or "").strip().lower() for k, v in (column_roles or {}).items()}
+    for col in columns:
+        if col in (lng_col, lat_col):
+            continue
+        if roles.get(str(col).strip().lower(), "") in ("name", "label", "title"):
+            return col
     lower_map = {str(c).strip().lower(): c for c in columns}
-    for key in _NAME_COLUMNS:
+    for key in _name_columns():
         if key in lower_map:
             return lower_map[key]
     meanings = meanings or {}
+    name_words = _name_words()
     for col in columns:
         if col in (lng_col, lat_col):
             continue
         text = f"{col} {meanings.get(col, '')}".lower()
-        if any(w in text for w in _NAME_WORDS):
+        if any(w in text for w in name_words):
             return col
     for col in columns:
         if col in (lng_col, lat_col):
             continue
-        vals = [r.get(col) for r in rows[:20] if r.get(col) not in (None, "")]
+        vals = [r.get(col) for r in _sample_rows(rows) if r.get(col) not in (None, "")]
         if vals and not all(_is_number(v) for v in vals):
             return col
     return None
+
+
+# ── 轨迹组装：通用分组键与顺序键识别（词表来自 topic_config / topic_lexicon.json） ──
+
+def _route_lexicon() -> dict[str, Any]:
+    """返回轨迹识别所需词表集合，支持通过 topic_lexicon.json 扩展。"""
+    return {
+        "group_roles": {w.lower() for w in topic_config.lexicon_list("route", "groupRoles")},
+        "group_subject_tokens": {w.lower() for w in topic_config.lexicon_list("route", "groupSubjectTokens")},
+        "group_subject_words": topic_config.lexicon_list("route", "groupSubjectWords"),
+        "group_suffix_tokens": {w.lower() for w in topic_config.lexicon_list("route", "groupSuffixTokens")},
+        "group_suffix_words": topic_config.lexicon_list("route", "groupSuffixWords"),
+        "seq_first_tokens": {w.lower() for w in topic_config.lexicon_list("route", "seqFirstTokens")},
+        "seq_words": topic_config.lexicon_list("route", "seqWords"),
+        "time_tokens": {w.lower() for w in topic_config.lexicon_list("route", "timeTokens")},
+        "time_words": topic_config.lexicon_list("route", "timeWords"),
+    }
+
+
+def _point_type_rank(value: Any) -> int | None:
+    """识别点位类型文本的先后次序：起点/出发类为 0，终点/到达类为 1，其余返回 None。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    start_words = topic_config.lexicon_list("route", "pointStartWords")
+    end_words = topic_config.lexicon_list("route", "pointEndWords")
+    if any(word.lower() in text for word in start_words):
+        return 0
+    if any(word.lower() in text for word in end_words):
+        return 1
+    return None
+
+
+def _pick_route_columns(
+    columns: list[str],
+    rows: list[dict[str, Any]],
+    lng_col: str,
+    lat_col: str,
+    name_col: str | None,
+    meanings: dict[str, str] | None,
+    column_roles: dict[str, str] | None,
+    route_fields: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """识别结果中的轨迹分组列、顺序序号列、时间列与点类型列，供路线组装使用。
+
+    优先级：调用方保存的 route_fields > 字段注解角色 > 列名/字段含义启发式。
+    找不到分组列时返回各键为空，调用方保持纯点位展示。
+    """
+    roles = {
+        str(k).strip().lower(): str(v or "").strip().lower()
+        for k, v in (column_roles or {}).items()
+    }
+    lex = _route_lexicon()
+    meanings = meanings or {}
+    saved = route_fields or {}
+    # 分组列可能是名称列的兜底结果，仅排除经纬度列；序号/时间/类型列还需排除名称列
+    excluded = {c for c in (lng_col, lat_col) if c}
+    soft_excluded = {c for c in (name_col,) if c}
+
+    def _valid(col: Any) -> str:
+        text = str(col or "").strip()
+        return text if text and text in columns and text not in excluded else ""
+
+    group_col = _valid(saved.get("group"))
+    seq_col = _valid(saved.get("seq"))
+    time_col = _valid(saved.get("time"))
+    type_col = _valid(saved.get("type"))
+
+    def _col_text(col: str) -> str:
+        return f"{col} {meanings.get(col, '')}".lower()
+
+    def _tokens(col: str) -> list[str]:
+        return _tokenize_column(col)
+
+    if not group_col:
+        # 1. 字段注解明确标注分组角色（含数据集 trackGroupKey 映射的 trackgroup 角色）
+        for col in columns:
+            if col in excluded:
+                continue
+            if roles.get(col.strip().lower(), "") in lex["group_roles"]:
+                group_col = col
+                break
+    if not group_col:
+        # 2. 列名启发式：轨迹/订单等主题词 + id/no/code 等标识后缀（排除纯主键 id）
+        for col in columns:
+            if col in excluded:
+                continue
+            tokens = _tokens(col)
+            if not tokens:
+                continue
+            raw = str(col)
+            has_subject = (
+                any(t in lex["group_subject_tokens"] for t in tokens)
+                or any(w in raw for w in lex["group_subject_words"])
+            )
+            has_suffix = (
+                any(t in lex["group_suffix_tokens"] for t in tokens)
+                or any(w in raw for w in lex["group_suffix_words"])
+            )
+            if has_subject and has_suffix:
+                group_col = col
+                break
+    if not group_col:
+        # 3. 字段含义兜底：含义同时包含主题词与编号类描述
+        for col in columns:
+            if col in excluded:
+                continue
+            meaning = str(meanings.get(col, "") or "")
+            if not meaning:
+                continue
+            if any(w in meaning for w in lex["group_subject_words"]) and (
+                any(w in meaning for w in lex["group_suffix_words"])
+                or any(w in meaning.lower() for w in ("id", "编号", "编码"))
+            ):
+                group_col = col
+                break
+
+    if not seq_col:
+        for col in columns:
+            if col in excluded or col in soft_excluded or col == group_col:
+                continue
+            tokens = _tokens(col)
+            raw = str(col)
+            if roles.get(col.strip().lower(), "") == "seq":
+                seq_col = col
+                break
+            if tokens and tokens[0] in lex["seq_first_tokens"]:
+                seq_col = col
+                break
+            if any(w in raw for w in lex["seq_words"]):
+                seq_col = col
+                break
+
+    if not time_col:
+        for col in columns:
+            if col in excluded or col in soft_excluded or col in (group_col, seq_col):
+                continue
+            tokens = _tokens(col)
+            raw = str(col)
+            if roles.get(col.strip().lower(), "") == "time":
+                time_col = col
+                break
+            if any(t in lex["time_tokens"] for t in tokens) or any(w in raw for w in lex["time_words"]):
+                time_col = col
+                break
+
+    if not type_col:
+        # 从样本值识别起终点类型列（抽样行数按配置，行数少时即全量）
+        sample = _sample_rows(rows)
+        for col in columns:
+            if col in excluded or col in soft_excluded or col in (group_col, seq_col, time_col):
+                continue
+            ranks = {
+                _point_type_rank(row.get(col))
+                for row in sample
+                if row.get(col) not in (None, "")
+            }
+            ranks.discard(None)
+            if ranks:
+                type_col = col
+                break
+
+    return {"group": group_col, "seq": seq_col, "time": time_col, "type": type_col}
+
+
+def _route_sort_key(
+    row: dict[str, Any],
+    row_idx: int,
+    route_meta: dict[str, str],
+) -> tuple[int, Any, int]:
+    """生成轨迹点排序键：序号优先，其次时间、起终点类型，最后保持原始行序。"""
+    seq_col = route_meta.get("seq") or ""
+    if seq_col and row.get(seq_col) not in (None, ""):
+        num = _to_float(row.get(seq_col))
+        return (0, num if num is not None else float("inf"), row_idx)
+    time_col = route_meta.get("time") or ""
+    if time_col and row.get(time_col) not in (None, ""):
+        return (1, str(row.get(time_col)), row_idx)
+    type_col = route_meta.get("type") or ""
+    if type_col:
+        rank = _point_type_rank(row.get(type_col))
+        return (2, rank if rank is not None else 2, row_idx)
+    return (3, row_idx, row_idx)
 
 
 def build_geo_result(
@@ -330,11 +610,23 @@ def build_geo_result(
     *,
     name_col: str | None = None,
     meanings: dict[str, str] | None = None,
+    column_roles: dict[str, str] | None = None,
+    route_fields: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """把带经纬度列的结果转为地图点位结构（结构归一化，不做聚合）。"""
+    """把带经纬度列的结果转为地图点位结构（结构归一化，不做聚合）。
+
+    当结果中存在轨迹分组列且同组点数不少于 2 时，按顺序列/时间列/起终点类型
+    组装 geo_routes 供前端绘制轨迹线；否则保持纯点位展示。
+    """
     if name_col is None:
-        name_col = _pick_name_column(columns, rows, lng_col, lat_col, meanings)
+        name_col = _pick_name_column(columns, rows, lng_col, lat_col, meanings, column_roles)
+    route_meta = _pick_route_columns(
+        columns, rows, lng_col, lat_col, name_col, meanings, column_roles, route_fields,
+    )
+    group_col = route_meta.get("group") or ""
     points: list[dict[str, Any]] = []
+    # 按分组键收集点位，值为 (排序键, 点位) 列表
+    route_buckets: dict[str, list[tuple[tuple[int, Any, int], dict[str, Any]]]] = {}
     for idx, row in enumerate(rows):
         lng = _to_float(row.get(lng_col))
         lat = _to_float(row.get(lat_col))
@@ -347,24 +639,48 @@ def build_geo_result(
         }
         name = str(row.get(name_col)) if name_col and row.get(name_col) not in (None, "") else f"点{idx + 1}"
         # 序列化精简：省略与 props 键完全一致的 propLabels，前端已有 cnLabel 兜底
-        points.append({
+        point: dict[str, Any] = {
             "name": name,
             "lng": lng,
             "lat": lat,
             "props": props,
             "raw": f"{name} ({lng:.4f}, {lat:.4f})",
-        })
+        }
+        group_value = row.get(group_col) if group_col else None
+        if group_col and group_value not in (None, ""):
+            key = str(group_value)
+            point["routeName"] = key
+            route_buckets.setdefault(key, []).append((_route_sort_key(row, idx, route_meta), point))
+        points.append(point)
     if not points:
         return None
+    routes: list[dict[str, Any]] = []
+    for key, items in route_buckets.items():
+        if len(items) < 2:
+            # 单点分组不构成轨迹，去掉路线归属标记，避免图例多出无意义的单点分组
+            for _sort_key, item_point in items:
+                item_point.pop("routeName", None)
+            continue
+        items.sort(key=lambda item: item[0])
+        routes.append({
+            "name": key,
+            "points": [item_point for _sort_key, item_point in items],
+        })
+    geo_fields: dict[str, str] = {"lng": lng_col, "lat": lat_col, "name": name_col or ""}
+    # 仅保存识别到的轨迹字段，未识别时保持原有字段结构，刷新时可按保存字段重建路线
+    for field_key in ("group", "seq", "time", "type"):
+        field_value = route_meta.get(field_key) or ""
+        if field_value:
+            geo_fields[field_key] = field_value
     return {
         "ok": True, "rows": [], "columns": columns,
         "x_field": lng_col, "y_field": lat_col, "unit": "",
         "title": make_result_title(question) if question else "地理分布", "result_kind": "geo",
         "forced_template": "map",
-        "geo_points": points, "geo_routes": [], "geo_circles": [],
+        "geo_points": points, "geo_routes": routes, "geo_circles": [],
         "truncated": truncated, "row_count": len(points),
-        # 记录识别出的坐标字段，刷新时按保存字段重建点位
-        "geo_fields": {"lng": lng_col, "lat": lat_col, "name": name_col or ""},
+        # 记录识别出的坐标字段与轨迹字段，刷新时按保存字段重建点位与路线
+        "geo_fields": geo_fields,
     }
 
 
@@ -385,9 +701,18 @@ def infer_generated_result(
     )
     # 地图板块点位上限高于普通图表；调用方显式指定 max_rows 时以调用方为准
     if max_rows is None:
-        max_rows = TOPIC_MAP_MAX_POINTS if (template_hint == "map" or (lng_col and lat_col)) else TOPIC_MAX_ROWS
-    truncated = len(rows) > max_rows
+        if template_hint == "map" or (lng_col and lat_col):
+            max_rows = int(topic_config.TOPIC_MAP_MAX_POINTS)
+        else:
+            max_rows = int(topic_config.TOPIC_DEFAULT_MAX_ROWS)
+    max_rows = max(1, int(max_rows))
+    exceeded = len(rows) > max_rows
+    truncated = exceeded
     rows = rows[:max_rows]
+    truncation_meta: dict[str, Any] = {"maxRows": max_rows}
+    if truncated:
+        truncation_meta["truncatedLimit"] = max_rows
+        truncation_meta["truncatedReason"] = TRUNCATED_REASON_ROW_LIMIT
     if not columns or not rows:
         return {
             "ok": True, "rows": [], "columns": columns,
@@ -395,20 +720,23 @@ def infer_generated_result(
             "unit": "", "title": make_result_title(question), "result_kind": "numeric",
             "forced_template": template_hint or "bar",
             "geo_points": [], "geo_routes": [], "geo_circles": [],
-            "truncated": False, "row_count": 0,
+            "truncated": False, "row_count": 0, **truncation_meta,
         }
 
     if lng_col and lat_col:
         geo_result = build_geo_result(
             rows, columns, lng_col, lat_col, question, truncated,
             meanings=column_meanings,
+            column_roles=column_roles,
         )
         if geo_result is not None:
+            geo_result.update(truncation_meta)
             return geo_result
 
     numeric_cols = []
+    sample = _sample_rows(rows)
     for col in columns:
-        vals = [r.get(col) for r in rows[:20] if r.get(col) is not None]
+        vals = [r.get(col) for r in sample if r.get(col) is not None]
         if vals and all(_is_number(v) for v in vals):
             numeric_cols.append(col)
     if len(columns) == 1 and len(rows) == 1:
@@ -419,7 +747,7 @@ def infer_generated_result(
         x_field = next((c for c in columns if c != y_field), y_field)
         if template_hint:
             forced = template_hint
-        elif len(columns) >= 5:
+        elif len(columns) >= int(topic_config.TOPIC_TABLE_MIN_COLUMNS):
             forced = "table"
         elif len(rows) == 1:
             forced = "bar"
@@ -443,4 +771,5 @@ def infer_generated_result(
         "geo_points": [], "geo_routes": [], "geo_circles": [],
         "truncated": truncated,
         "row_count": len(rows),
+        **truncation_meta,
     }

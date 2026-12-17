@@ -388,10 +388,11 @@ def _extract_sql(response_text: str) -> str:
     """
     从 LLM 响应文本中提取 SQL 语句。
 
-    支持三种输出格式：
-    1. ```sql ... ``` 代码块（优先匹配）
-    2. ``` ... ``` 通用代码块（无语言标记，取第一个代码块内容）
-    3. 裸文本中以 SELECT 开头的语句（正则兜底）
+    提取策略：
+    1. 解析全部代码块（语言标记大小写不敏感，兼容未闭合的最后一个代码块）；
+    2. 优先选择语言标记为 sql 且清理注释后以 SELECT/WITH 开头的代码块，
+       其次选择任意包含 SELECT/WITH 的代码块，跳过仅含注释或空白说明的代码块；
+    3. 没有可用代码块时，用正则从全文兜底匹配 SELECT/WITH 开头的语句。
 
     Args:
         response_text: LLM 返回的原始文本
@@ -399,31 +400,51 @@ def _extract_sql(response_text: str) -> str:
     Returns:
         str: 提取出的 SQL 语句（已去除末尾分号和特殊字符）；无法提取时返回空字符串
     """
-    text = response_text.strip()
-    sql = ""
+    text = str(response_text or "").strip()
+    if not text:
+        return ""
 
-    # 策略 1：优先匹配 ```sql 标记的代码块
-    if "```sql" in text:
-        start = text.index("```sql") + 6
-        end = text.index("```", start) if "```" in text[start:] else len(text)
-        sql = text[start:end].strip()
-    elif "```" in text:
-        # 策略 2：无语言标记，取第一个代码块的内容
-        lines = text.split("\n")
-        in_block, sql_lines = False, []
-        for line in lines:
-            if line.strip().startswith("```"):
-                if in_block:
-                    break  # 遇到闭合标记，结束
-                in_block = True
-                continue  # 跳过开启标记行
+    # ── 1. 逐行解析代码块，兼容大小写语言标记与未闭合代码块 ──
+    blocks: list[tuple[str, str]] = []
+    in_block = False
+    block_lang = ""
+    block_lines: list[str] = []
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```"):
             if in_block:
-                sql_lines.append(line)
-        if sql_lines:
-            sql = "\n".join(sql_lines).strip()
-    else:
-        # 策略 3：无代码块时，用正则匹配 SELECT 开头的语句
-        select_match = re.search(r'(SELECT\s+.+?(?:;|$))', text, re.IGNORECASE | re.DOTALL)
+                blocks.append((block_lang, "\n".join(block_lines).strip()))
+                in_block, block_lang, block_lines = False, "", []
+            else:
+                in_block = True
+                block_lang = stripped[3:].strip().lower()
+                block_lines = []
+            continue
+        if in_block:
+            block_lines.append(line)
+    if in_block:
+        blocks.append((block_lang, "\n".join(block_lines).strip()))
+
+    def _is_sql_block(content: str) -> bool:
+        """清理注释后以 SELECT/WITH 开头的代码块才视为可用 SQL 块。"""
+        cleaned = _clean_sql(content)
+        return bool(re.match(r"^(?:SELECT|WITH)\b", cleaned, flags=re.IGNORECASE))
+
+    # ── 2. 优先 sql 标记代码块，其次任意含 SQL 的代码块 ──
+    sql = ""
+    for require_sql_lang in (True, False):
+        for lang, content in blocks:
+            if require_sql_lang and not lang.startswith("sql"):
+                continue
+            if _is_sql_block(content):
+                sql = content
+                break
+        if sql:
+            break
+
+    # ── 3. 无可用代码块时，用正则从全文兜底匹配 SELECT/WITH 语句 ──
+    if not sql:
+        select_match = re.search(r'((?:SELECT|WITH)\b.+?(?:;|$))', text, re.IGNORECASE | re.DOTALL)
         if select_match:
             sql = select_match.group(1).strip()
 
@@ -674,12 +695,17 @@ def _validate_sql(sql: str, dialect: str = "") -> tuple:
         if re.search(pattern, safety_sql_upper):
             return False, f"SQL包含禁止的高风险函数: {label}"
 
-    # 检查 2：SQL 必须以 SELECT 或 WITH（CTE 公共表表达式）开头
+    # 检查 2：SQL 必须非空且以 SELECT 或 WITH（CTE 公共表表达式）开头
+    if not cleaned:
+        return False, "SQL为空（模型返回内容清理注释后没有有效SQL），请重新生成"
     if not (sql_upper.startswith("SELECT") or sql_upper.startswith("WITH")):
         return False, f"SQL必须以SELECT或WITH开头（当前以 '{cleaned[:30]}...' 开头）"
 
-    # 检查 3：括号必须成对
-    if cleaned.count("(") != cleaned.count(")"):
+    # 检查 3：括号必须成对（忽略字符串字面量与块注释中的括号，避免误判）
+    paren_text = re.sub(r"/\*.*?\*/", " ", cleaned, flags=re.DOTALL)
+    paren_text = re.sub(r"'(?:''|[^'])*'", "''", paren_text)
+    paren_text = re.sub(r'"(?:""|[^"])*"', '""', paren_text)
+    if paren_text.count("(") != paren_text.count(")"):
         return False, "括号不匹配"
 
     # 检查 4：拒绝明显属于其他数据库产品的方言，避免把 MySQL SQL 发往 Oracle 等。

@@ -100,7 +100,8 @@ function applyRefreshResult(res: any) {
 
 const { refreshNow, lastUpdated, refreshing } = useTopicAutoRefresh({
   fetcher: (blockIds, knownHashes) =>
-    api.post(`/topic/${route.params.id}/refresh`, { blockIds, knownHashes }),
+    // 板块刷新含 SQL 执行与可能的重试，放宽超时避免全局 30 秒限制误报
+    api.post(`/topic/${route.params.id}/refresh`, { blockIds, knownHashes }, { timeout: 120000 }),
   getBlocks: () => topic.value?.blocks || [],
   applyResult: applyRefreshResult
 })

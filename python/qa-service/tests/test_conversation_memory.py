@@ -59,6 +59,8 @@ class ConversationMemoryTest(unittest.TestCase):
         self.assertIn("data_query", types)
         self.assertIn("chart", types)
         self.assertEqual(arts[0]["blockId"], "blk_1")
+        # 所有产物条目都要携带卡片 id，便于修订时按卡片去旧
+        self.assertTrue(all(item.get("blockId") == "blk_1" for item in arts))
 
     def test_prepare_memory_reads_history_and_summary(self):
         store = MemoryStore()
@@ -91,6 +93,37 @@ class ConversationMemoryTest(unittest.TestCase):
         data = json.loads(raw)
         self.assertEqual(len(data), 1)
         self.assertEqual(data[0]["round"], 2)
+
+    def test_save_turn_memory_replaces_old_block_artifacts(self):
+        store = MemoryStore()
+        store.ctx[("sid4", "artifact")] = json.dumps([
+            {"round": 1, "items": [
+                {"type": "topic_block", "blockId": "blk_1", "title": "旧卡片"},
+                {"type": "data_query", "blockId": "blk_1", "sql": "SELECT old"},
+            ]},
+            {"round": 2, "items": [
+                {"type": "topic_block", "blockId": "blk_2", "title": "另一张卡片"},
+            ]},
+        ], ensure_ascii=False)
+        with patch.object(cm.chat_client, "get_context", side_effect=store.get_context), \
+                patch.object(cm.chat_client, "update_context", side_effect=store.update_context), \
+                patch.object(cm, "_load_llm_config", return_value={"model": "deepseek-chat"}), \
+                patch.object(cm, "should_trigger_memory_compact", return_value=False):
+            cm.save_turn_memory(
+                "sid4",
+                [
+                    {"type": "topic_block", "blockId": "blk_1", "title": "新卡片"},
+                    {"type": "data_query", "blockId": "blk_1", "sql": "SELECT new"},
+                ],
+                4,
+                replaces_block_id="blk_1",
+            )
+        data = json.loads(store.ctx[("sid4", "artifact")])
+        self.assertEqual([r["round"] for r in data], [2, 4])
+        all_items = [item for r in data for item in r["items"]]
+        self.assertEqual(sum(1 for item in all_items if item.get("blockId") == "blk_1"), 2)
+        self.assertEqual(sum(1 for item in all_items if item.get("blockId") == "blk_2"), 1)
+        self.assertNotIn("SELECT old", json.dumps(data, ensure_ascii=False))
 
     def test_compact_keeps_recent_two_rounds_and_writes_summary(self):
         store = MemoryStore()

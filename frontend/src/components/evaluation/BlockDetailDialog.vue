@@ -114,7 +114,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '@/services/api'
 
 const props = withDefaults(defineProps<{
@@ -205,6 +205,11 @@ function onLayerChange(layerId: string) {
 async function saveSql() {
   const sql = sqlText.value.trim()
   if (!sql || !props.block?.id || saving.value) return
+  await postSave(sql, false)
+}
+
+async function postSave(sql: string, allowEmpty: boolean) {
+  if (!props.block?.id) return
   saving.value = true
   saveError.value = ''
   try {
@@ -213,8 +218,9 @@ async function saveSql() {
       sql,
       conversationId: props.conversationId || '',
       topicId: props.topicId || '',
-      layerId: selectedLayerId.value || ''
-    })
+      layerId: selectedLayerId.value || '',
+      allowEmpty
+    }, { timeout: 120000 })
     const updated = res?.data?.block
     if (updated) {
       emit('saved', updated)
@@ -224,7 +230,25 @@ async function saveSql() {
       saveError.value = '保存失败：后端未返回更新后的卡片'
     }
   } catch (e: any) {
-    saveError.value = e?.serverMessage || e?.message || 'SQL 保存失败'
+    const msg = String(e?.serverMessage || e?.message || 'SQL 保存失败')
+    // 试跑返回 0 行时后端默认阻止覆盖原卡片：二次确认后允许保存空结果
+    if (!allowEmpty && msg.includes('EMPTY_RESULT')) {
+      saving.value = false
+      const cleanMsg = msg.replace(/EMPTY_RESULT:?/g, '').trim()
+      try {
+        await ElMessageBox.confirm(cleanMsg, 'SQL 返回 0 行数据', {
+          confirmButtonText: '仍要保存空结果',
+          cancelButtonText: '返回修改',
+          type: 'warning'
+        })
+      } catch {
+        saveError.value = cleanMsg
+        return
+      }
+      await postSave(sql, true)
+      return
+    }
+    saveError.value = msg
     ElMessage.error(saveError.value)
   } finally {
     saving.value = false

@@ -23,12 +23,25 @@ from typing import Any
 
 from agents.sql_dialect import normalize_database_dialect
 from agents.tools import _api_get, execute_sql_on_database, fetch_all_databases
+import topic_config
 
 logger = logging.getLogger("topic.datasource")
 
-_INDEX_TTL = 300.0
 _INDEX_CACHE: dict[str, tuple[float, "SchemaIndex"]] = {}
 _INDEX_LOCK = threading.Lock()
+
+# 枚举取值采样缓存：key=(database_id, schema_version, table, column) -> (采集时间, 取值列表)
+_ENUM_CACHE: dict[tuple[str, str, str, str], tuple[float, list[str]]] = {}
+_ENUM_LOCK = threading.Lock()
+_ENUM_SKIP_ROLES = {"id", "time", "lng", "lat", "seq", "measure", "path", "radius"}
+_ENUM_ROLE_CANDIDATES = {"faction", "status", "dimension", "name", "type"}
+_STRING_TYPE_MARKERS = ("char", "text", "string", "enum", "clob", "citext")
+_SAFE_IDENTIFIER_RE = re.compile(
+    r"^[A-Za-z_\u4e00-\u9fff][\w$\u4e00-\u9fff]*(\.[A-Za-z_\u4e00-\u9fff][\w$\u4e00-\u9fff]*)*$"
+)
+
+# 判断 SQL 是否已自带行数限制：LIMIT / ROWNUM / FETCH / TOP
+_ROW_LIMIT_RE = re.compile(r"(?i)\blimit\s+\d+|\brownum\b|\bfetch\s+(?:first|next)\b|\btop\s*\(?\d+\)?")
 
 
 class TopicDataError(RuntimeError):
@@ -92,9 +105,40 @@ class SchemaIndex:
     tables: list[TableSchema]
 
     def version(self) -> str:
+        """对全部表级与字段级语义信息做稳定哈希，任一注解变化都会产生新版本。"""
         import hashlib
-        raw = "|".join(sorted(f"{t.table_name}:{len(t.fields)}" for t in self.tables))
-        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+        def _semantic_key(value: Any) -> str:
+            try:
+                return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+            except (TypeError, ValueError):
+                return str(value or "")
+
+        payload: list[dict[str, Any]] = []
+        for table in sorted(
+            self.tables,
+            key=lambda t: (str(t.table_name or ""), str(t.dataset_id or "")),
+        ):
+            payload.append({
+                "tableName": table.table_name,
+                "datasetName": table.dataset_name,
+                "description": table.description,
+                "semantic": _semantic_key(table.semantic if isinstance(table.semantic, dict) else {}),
+                "fields": [
+                    {
+                        "name": f.name,
+                        "dataType": f.data_type,
+                        "role": f.role,
+                        "comment": f.comment,
+                        "annotation": f.annotation,
+                        "businessMeaning": f.business_meaning,
+                        "semantic": _semantic_key(f.semantic if isinstance(f.semantic, dict) else {}),
+                    }
+                    for f in table.fields
+                ],
+            })
+        raw = _semantic_key(payload)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass
@@ -117,10 +161,19 @@ class TopicDataContext:
         try:
             result = execute_sql_on_database(self.database_id, sql, timeout=timeout)
         except Exception as exc:  # noqa: BLE001
-            raise TopicDataError(f"执行查询失败：{str(exc)[:200]}") from exc
+            message = str(exc)
+            if "timeout" in message.lower() or "timed out" in message.lower() or "超时" in message:
+                raise TopicDataError(
+                    f"SQL 执行超时（超过 {timeout} 秒），请简化查询或缩小数据范围后重试"
+                ) from exc
+            raise TopicDataError(f"执行查询失败：{message[:200]}") from exc
         if not result.get("success"):
-            message = result.get("message") or result.get("error") or "未知错误"
-            raise TopicDataError(f"执行查询失败：{str(message)[:300]}")
+            message = str(result.get("message") or result.get("error") or "未知错误")
+            if "timeout" in message.lower() or "timed out" in message.lower() or "超时" in message:
+                raise TopicDataError(
+                    f"SQL 执行超时（超过 {timeout} 秒），请简化查询或缩小数据范围后重试"
+                )
+            raise TopicDataError(f"执行查询失败：{message[:300]}")
         return {
             "rows": result.get("rows") or [],
             "columns": result.get("columns") or [],
@@ -222,9 +275,10 @@ def _parse_table(schema: dict[str, Any]) -> TableSchema:
 def load_index(database_id: str, force: bool = False) -> SchemaIndex:
     """加载并缓存指定数据源的语义索引。"""
     now = time.time()
+    ttl = max(0, int(topic_config.TOPIC_INDEX_TTL_SECONDS))
     with _INDEX_LOCK:
         cached = _INDEX_CACHE.get(database_id)
-        if cached and not force and now - cached[0] <= _INDEX_TTL:
+        if cached and not force and now - cached[0] < ttl:
             return cached[1]
     try:
         payload = _api_get("export/for-llm?databaseId=" + database_id, timeout=15)
@@ -239,16 +293,160 @@ def load_index(database_id: str, force: bool = False) -> SchemaIndex:
     index = SchemaIndex(database_id=database_id, tables=tables)
     with _INDEX_LOCK:
         _INDEX_CACHE[database_id] = (now, index)
+    logger.info(
+        "专题语义索引已加载: database_id=%s, tables=%s, version=%s, ttl=%ss",
+        database_id, len(tables), index.version(), ttl,
+    )
     return index
 
 
 def invalidate_index(database_id: str = "") -> None:
-    """清理语义索引缓存（测试或注解更新后使用）。"""
+    """清理语义索引缓存（测试或注解更新后使用），同时清空枚举取值采样缓存。"""
     with _INDEX_LOCK:
         if database_id:
             _INDEX_CACHE.pop(database_id, None)
         else:
             _INDEX_CACHE.clear()
+    with _ENUM_LOCK:
+        if database_id:
+            for key in [k for k in _ENUM_CACHE if k[0] == database_id]:
+                _ENUM_CACHE.pop(key, None)
+        else:
+            _ENUM_CACHE.clear()
+    logger.info("专题语义索引缓存已失效: database_id=%s", database_id or "全部")
+
+
+def invalidate_enum_cache(database_id: str = "") -> None:
+    """清空枚举取值采样缓存（测试或数据变更后使用）。"""
+    with _ENUM_LOCK:
+        if database_id:
+            for key in [k for k in _ENUM_CACHE if k[0] == database_id]:
+                _ENUM_CACHE.pop(key, None)
+        else:
+            _ENUM_CACHE.clear()
+
+
+def is_enum_candidate(field: Any) -> bool:
+    """判断字段是否适合采样枚举取值集合：跳过编号/时间/度量/坐标等列。"""
+    role = str(getattr(field, "role", "") or "").strip().lower()
+    if role in _ENUM_SKIP_ROLES:
+        return False
+    if role in _ENUM_ROLE_CANDIDATES:
+        return True
+    data_type = str(getattr(field, "data_type", "") or "").lower()
+    if not data_type:
+        return False
+    return any(marker in data_type for marker in _STRING_TYPE_MARKERS)
+
+
+def find_table_schema(index: Any, table_name: str) -> "TableSchema | None":
+    """按表名在语义索引中查找表（忽略大小写与 schema 前缀）。"""
+    target = str(table_name or "").strip().strip('`"[] ').lower()
+    if not target:
+        return None
+    for table in getattr(index, "tables", None) or []:
+        name = str(getattr(table, "table_name", "") or "").strip().lower()
+        if not name:
+            continue
+        if name == target or name.split(".")[-1] == target:
+            return table
+    return None
+
+
+def sample_column_values(
+    ctx: Any,
+    table_name: str,
+    column: str,
+    *,
+    limit: int | None = None,
+    timeout: int | None = None,
+    schema_version: str | None = None,
+) -> list[str]:
+    """从数据库采样某列的去重取值（最多 limit 条），失败静默返回空列表。
+
+    用于构建 SQL 事实清单与值域校验，结果按 (数据源, 索引版本, 表, 列) 缓存，
+    缓存 TTL 由 TOPIC_SCHEMA_ENUM_CACHE_TTL 控制（默认 600 秒）。
+    """
+    table = str(table_name or "").strip()
+    col = str(column or "").strip()
+    if not table or not col:
+        return []
+    if not _SAFE_IDENTIFIER_RE.match(table) or not _SAFE_IDENTIFIER_RE.match(col):
+        return []
+    sample_limit = max(
+        2,
+        int(limit or topic_config.TOPIC_SCHEMA_ENUM_SAMPLE_LIMIT),
+    )
+    db_id = str(getattr(ctx, "database_id", "") or "")
+    version = schema_version
+    if version is None:
+        try:
+            index = ctx.index()
+            version_fn = getattr(index, "version", None)
+            version = str(version_fn()) if callable(version_fn) else ""
+        except Exception:  # noqa: BLE001
+            version = ""
+    key = (db_id, str(version or ""), table.lower(), col.lower())
+    ttl = max(0, int(topic_config.TOPIC_SCHEMA_ENUM_CACHE_TTL))
+    now = time.time()
+    if ttl > 0:
+        with _ENUM_LOCK:
+            cached = _ENUM_CACHE.get(key)
+            if cached and now - cached[0] < ttl:
+                return list(cached[1])
+    execute = getattr(ctx, "execute", None)
+    if not callable(execute):
+        return []
+    dialect = str(getattr(ctx, "dialect", "") or "")
+    sql = wrap_query_with_limit(dialect, f"SELECT DISTINCT {col} FROM {table}", sample_limit)
+    try:
+        rows = execute(sql, timeout=max(1, int(timeout or topic_config.TOPIC_SCHEMA_ENUM_TIMEOUT)))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("枚举取值采样失败，已跳过: table=%s, column=%s, err=%s", table, col, exc)
+        return []
+    values: list[str] = []
+    seen: set[str] = set()
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        raw = row.get(col)
+        if raw is None and row:
+            # SQL 可能按别名返回不同大小写列名，取该行首个非空值兜底
+            for fallback in row.values():
+                if fallback is not None:
+                    raw = fallback
+                    break
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        values.append(text)
+        if len(values) >= sample_limit:
+            break
+    if ttl > 0:
+        with _ENUM_LOCK:
+            _ENUM_CACHE[key] = (now, values)
+    return values
+
+
+def enum_values_for(
+    ctx: Any,
+    table_name: str,
+    column: str,
+    *,
+    schema_version: str | None = None,
+) -> list[str]:
+    """返回低基数列的完整取值集合；取值数量超过上限或无数据时返回空列表。"""
+    max_values = max(1, int(topic_config.TOPIC_SCHEMA_ENUM_MAX_VALUES))
+    sample_limit = max(int(topic_config.TOPIC_SCHEMA_ENUM_SAMPLE_LIMIT), max_values + 1)
+    values = sample_column_values(
+        ctx, table_name, column, limit=sample_limit, schema_version=schema_version,
+    )
+    if not values or len(values) > max_values:
+        return []
+    return list(values)
 
 
 def resolve_context(database_id: str, database_name: str = "") -> TopicDataContext:
@@ -361,6 +559,9 @@ def resolve_by_role_or_keyword(
 def column_role_map(index: SchemaIndex, columns: list[str]) -> dict[str, str]:
     """按结果列名在语义索引中匹配字段角色（同名列取首个带角色的字段）。
 
+    若字段被数据集语义的 trackGroupKey 声明为轨迹分组键，且不是经纬度/序号角色，
+    则归为 trackgroup 角色，供轨迹分组列识别优先使用。
+
     Args:
         index: 当前数据源的语义索引。
         columns: 查询结果列名列表。
@@ -371,10 +572,23 @@ def column_role_map(index: SchemaIndex, columns: list[str]) -> dict[str, str]:
     targets = {str(c).strip().lower(): str(c) for c in (columns or [])}
     roles: dict[str, str] = {}
     for table in getattr(index, "tables", None) or []:
+        semantic = table.semantic if isinstance(getattr(table, "semantic", None), dict) else {}
+        raw_track_key = semantic.get("trackGroupKey")
+        if isinstance(raw_track_key, (list, tuple)):
+            track_keys = {str(k).strip().lower() for k in raw_track_key if str(k).strip()}
+        elif str(raw_track_key or "").strip():
+            track_keys = {str(raw_track_key).strip().lower()}
+        else:
+            track_keys = set()
         for f in getattr(table, "fields", None) or []:
             key = f.name.strip().lower()
-            if key in targets and key not in roles and f.role:
-                roles[targets[key]] = f.role
+            if key not in targets:
+                continue
+            role = str(getattr(f, "role", "") or "")
+            if key in track_keys and role not in ("lng", "lat", "seq"):
+                role = "trackgroup"
+            if key not in roles and role:
+                roles[targets[key]] = role
     return roles
 
 
@@ -444,6 +658,34 @@ def role_fields_map(index: SchemaIndex, role: str) -> dict[str, str]:
     return result
 
 
+def role_field_details(index: SchemaIndex, role: str) -> list[dict[str, Any]]:
+    """返回指定角色字段的完整语义明细，供筛选提示判断是否需要使用红蓝等业务词。"""
+    target = str(role or "").strip().lower()
+    details: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    if not target:
+        return details
+    for table in getattr(index, "tables", None) or []:
+        for f in getattr(table, "fields", None) or []:
+            if str(getattr(f, "role", "") or "").strip().lower() != target:
+                continue
+            name = str(getattr(f, "name", "") or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            details.append({
+                "name": name,
+                "table": str(getattr(table, "table_name", "") or ""),
+                "datasetName": str(getattr(table, "dataset_name", "") or ""),
+                "comment": str(getattr(f, "comment", "") or ""),
+                "annotation": str(getattr(f, "annotation", "") or ""),
+                "businessMeaning": str(getattr(f, "business_meaning", "") or ""),
+                "semantic": f.semantic if isinstance(getattr(f, "semantic", None), dict) else {},
+                "tableSemantic": table.semantic if isinstance(getattr(table, "semantic", None), dict) else {},
+            })
+    return details
+
+
 # ─────────────────────────── SQL 方言工具 ───────────────────────────
 
 _SAFE_IDENT = re.compile(r"^[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_$\u4e00-\u9fff]*$")
@@ -470,6 +712,49 @@ def limit_clause(dialect: str, rows: int) -> str:
     if dialect in ("mysql", "postgresql", "sqlite"):
         return f" LIMIT {int(rows)}"
     return ""
+
+
+def has_row_limit(sql: str) -> bool:
+    """判断 SQL 是否已经包含 LIMIT / ROWNUM / FETCH / TOP 等行数限制。"""
+    return bool(_ROW_LIMIT_RE.search(str(sql or "")))
+
+
+def wrap_query_with_limit(dialect: str, sql: str, limit: int) -> str:
+    """按数据库方言为未写行数限制的 SQL 确定性包装行数上限。
+
+    Args:
+        dialect: 已归一化的数据库方言（mysql/postgresql/sqlite/sqlserver/oracle/dm 等）。
+        sql: 原始单条只读 SQL。
+        limit: 行数上限，<=0 时不处理。
+
+    Returns:
+        包装后的 SQL；SQL 为空、已有限制、或包含无法安全子查询包裹的子句时返回原 SQL。
+    """
+    text = str(sql or "").strip()
+    if not text or limit <= 0 or has_row_limit(text):
+        return text
+    body = text.rstrip().rstrip(";").strip()
+    if not body:
+        return text
+    d = str(dialect or "").strip().lower()
+    upper = body.lstrip().upper()
+    if "FOR UPDATE" in upper:
+        logger.warning("SQL 含 FOR UPDATE，无法安全包裹行数限制，已跳过包装")
+        return text
+    if d in ("mysql", "postgresql", "sqlite"):
+        return f"{body} LIMIT {int(limit)}"
+    if d == "sqlserver":
+        if not upper.startswith("SELECT"):
+            logger.warning("SQL Server 方言下非 SELECT 开头语句无法安全包裹 TOP，已跳过包装")
+            return text
+        return f"SELECT TOP ({int(limit)}) * FROM ({body}) AS _topic_limited"
+    if d in ("oracle", "dm", "dameng"):
+        if not upper.startswith("SELECT"):
+            logger.warning("Oracle/达梦方言下非 SELECT 开头语句无法安全包裹 ROWNUM，已跳过包装")
+            return text
+        return f"SELECT * FROM ({body}) WHERE ROWNUM <= {int(limit)}"
+    logger.warning("未知数据库方言 %r，无法自动补充行数限制，返回原 SQL", dialect)
+    return text
 
 
 def string_literal(value: Any) -> str:

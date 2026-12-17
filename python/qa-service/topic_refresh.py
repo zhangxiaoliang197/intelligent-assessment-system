@@ -25,13 +25,16 @@ from topic_datasource import (
     resolve_context,
 )
 from topic_map_layers import combine_map_block, normalize_map_block
+import topic_config
+import topic_sql_harness
 from topic_result_infer import (
     MAP_DEGRADE_HINT,
-    TOPIC_MAP_MAX_POINTS,
-    TOPIC_MAX_ROWS,
+    TRUNCATED_REASON_ROW_LIMIT,
+    TRUNCATED_REASON_SOURCE,
     build_geo_result,
     detect_geo_columns,
     make_result_title,
+    resolve_row_limit,
 )
 from topic_sql_generator import generate_sql
 
@@ -80,6 +83,8 @@ def normalize_generated_result(
     column_meanings: dict[str, str] | None = None,
     column_types: dict[str, str] | None = None,
     source_truncated: bool = False,
+    map_limit: int | None = None,
+    normal_limit: int | None = None,
 ) -> dict[str, Any]:
     """把生成 SQL 的原始行结果按保存的 resultMapping 还原成统一结果结构。"""
     mapping = mapping or {}
@@ -99,9 +104,20 @@ def normalize_generated_result(
         if isinstance(row, dict):
             normalized_rows.append(dict(row))
     is_map_target = result_kind == "geo" or template == "map"
-    default_max = TOPIC_MAP_MAX_POINTS if is_map_target else TOPIC_MAX_ROWS
-    max_rows = int(params.get("max_rows") or default_max) if isinstance(params, dict) else default_max
-    truncated = source_truncated or len(normalized_rows) > max_rows
+    max_rows = resolve_row_limit(
+        "map" if is_map_target else None,
+        params,
+        map_limit=map_limit,
+        normal_limit=normal_limit,
+    )
+    exceeded = len(normalized_rows) > max_rows
+    truncated = source_truncated or exceeded
+    truncation_meta: dict[str, Any] = {"maxRows": max_rows}
+    if truncated:
+        truncation_meta["truncatedLimit"] = max_rows
+        truncation_meta["truncatedReason"] = (
+            TRUNCATED_REASON_ROW_LIMIT if exceeded else TRUNCATED_REASON_SOURCE
+        )
     normalized_rows = normalized_rows[:max_rows]
 
     # 地图板块：按保存的坐标字段（或语义注解兜底）从最新行数据重建点位
@@ -127,9 +143,18 @@ def normalize_generated_result(
                 truncated,
                 name_col=name_field or None,
                 meanings=column_meanings,
+                column_roles=column_roles,
+                # 优先复用首次生成时保存的轨迹字段，保证刷新后路线分组与顺序稳定
+                route_fields={
+                    "group": str(geo_fields.get("group") or ""),
+                    "seq": str(geo_fields.get("seq") or ""),
+                    "time": str(geo_fields.get("time") or ""),
+                    "type": str(geo_fields.get("type") or ""),
+                },
             )
             if geo is not None:
                 geo["title"] = title or geo.get("title") or ""
+                geo.update(truncation_meta)
                 return geo
         # 拿不到坐标时降级为表格明细，避免地图卡片刷新后空白
         return {
@@ -147,6 +172,7 @@ def normalize_generated_result(
             "geo_circles": [],
             "truncated": truncated,
             "row_count": len(normalized_rows),
+            **truncation_meta,
         }
 
     return {
@@ -165,6 +191,7 @@ def normalize_generated_result(
         "geo_params": {},
         "truncated": truncated,
         "row_count": len(normalized_rows),
+        **truncation_meta,
     }
 
 
@@ -253,6 +280,19 @@ def apply_query_result(
                 out["hint"] = out.get("hint", "") if out.get("hint") else ""
         out.pop("geoPoints", None) if not result.get("geo_points") else None
 
+    # 统一回写截断信息与生效上限，便于前端展示明确提示
+    truncated = bool(result.get("truncated"))
+    out["truncated"] = truncated
+    if truncated:
+        if result.get("truncatedLimit") is not None:
+            out["truncatedLimit"] = int(result.get("truncatedLimit") or 0)
+        if result.get("truncatedReason"):
+            out["truncatedReason"] = str(result.get("truncatedReason"))
+    else:
+        out.pop("truncatedLimit", None)
+        out.pop("truncatedReason", None)
+    if result.get("maxRows"):
+        out["limits"] = {"maxRows": int(result.get("maxRows") or 0)}
     out["refreshedAt"] = out.get("refreshedAt") or ""
     out["stale"] = False
     out["refreshError"] = ""
@@ -277,7 +317,11 @@ def apply_query_result(
     return out
 
 
-def _refresh_generated(block: dict[str, Any], ctx: TopicDataContext) -> tuple[dict[str, Any], str]:
+def _refresh_generated(
+    block: dict[str, Any],
+    ctx: TopicDataContext,
+    filter_override: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
     qs = block.get("querySpec") or {}
     sql = str(qs.get("sql") or "").strip()
     question = str(qs.get("question") or block.get("query") or "").strip()
@@ -288,29 +332,93 @@ def _refresh_generated(block: dict[str, Any], ctx: TopicDataContext) -> tuple[di
     template_hint = str(mapping.get("template") or "") or None
     fingerprint = ctx.index().version()
     need_regen = bool(qs.get("schemaFingerprint") and qs.get("schemaFingerprint") != f"sha1:{fingerprint}")
-    if need_regen and question:
-        gen = generate_sql(
-            question, ctx, chart_hint=template_hint,
-            extra_context="请按当前数据源最新结构重新生成 SQL",
+    exec_timeout = max(1, int(topic_config.TOPIC_SQL_EXEC_TIMEOUT))
+    row_limit = resolve_row_limit(template_hint, params)
+    # 交互式筛选切换：强制按新筛选值重新生成 SQL（行不含筛选列时的重查路径）
+    filter_param_context = ""
+    if isinstance(filter_override, dict) and str(filter_override.get("value") or "").strip():
+        field = str(filter_override.get("field") or "").strip()
+        value = str(filter_override.get("value") or "").strip()
+        filter_param_context = (
+            f"筛选要求：只保留筛选列 {field} 取值为“{value}”的记录，禁止输出其他取值的数据。"
+            if field else f"筛选要求：只保留符合“{value}”的记录。"
         )
-        if gen.get("ok"):
-            sql = gen["sql"]
-            qs["sql"] = sql
-            qs["schemaFingerprint"] = f"sha1:{fingerprint}"
-        else:
-            raise TopicDataError(f"数据源结构变化且重新生成 SQL 失败：{gen.get('error')}")
-    try:
-        raw_meta = ctx.execute_meta(sql, timeout=20)
-    except TopicDataError as exc:
-        if not question:
-            raise
-        gen = generate_sql(question, ctx, chart_hint=template_hint, previous_error=str(exc))
-        if not gen.get("ok"):
-            raise TopicDataError(f"{exc}；重新生成 SQL 也失败：{gen.get('error')}") from exc
-        sql = gen["sql"]
-        qs["sql"] = sql
-        qs["schemaFingerprint"] = f"sha1:{fingerprint}"
-        raw_meta = ctx.execute_meta(sql, timeout=20)
+        interactive = qs.get("interactiveFilter")
+        if isinstance(interactive, dict):
+            interactive["current"] = value
+            qs["interactiveFilter"] = interactive
+        logger.info(
+            "交互式筛选切换触发重查: block=%s, field=%s, value=%s",
+            block.get("id"), field, value,
+        )
+    # 首次是否需要重新生成 SQL：结构变化，或交互式筛选切换（按新取值重查）
+    must_generate = bool(question) and (need_regen or bool(filter_param_context))
+    max_attempts = max(1, int(topic_config.TOPIC_SQL_MAX_ATTEMPTS))
+    pending_error = ""
+    pending_note = ""
+    raw_meta: dict[str, Any] | None = None
+    for attempt in range(1, max_attempts + 1):
+        if must_generate or pending_error or pending_note:
+            gen = generate_sql(
+                question, ctx, chart_hint=template_hint,
+                previous_error=pending_error,
+                previous_note=pending_note,
+                previous_sql=sql if (pending_error or pending_note) else "",
+                extra_context=(
+                    "请按当前数据源最新结构重新生成 SQL"
+                    if (need_regen and attempt == 1) else ""
+                ),
+                param_context=filter_param_context,
+                max_rows=row_limit,
+            )
+            if gen.get("ok"):
+                sql = gen["sql"]
+                qs["sql"] = sql
+                qs["schemaFingerprint"] = f"sha1:{fingerprint}"
+            elif filter_param_context:
+                raise TopicDataError(f"筛选重查生成 SQL 失败：{gen.get('error')}")
+            elif pending_error:
+                raise TopicDataError(f"{pending_error}；重新生成 SQL 也失败：{gen.get('error')}")
+            else:
+                raise TopicDataError(f"数据源结构变化且重新生成 SQL 失败：{gen.get('error')}")
+            must_generate = False
+            pending_error = ""
+            pending_note = ""
+        try:
+            raw_meta = ctx.execute_meta(sql, timeout=exec_timeout)
+        except TopicDataError as exc:
+            if not question:
+                raise
+            if attempt >= max_attempts:
+                raise TopicDataError(f"{exc}；重新生成 SQL 也失败") from exc
+            pending_error = str(exc)
+            pending_note = ""
+            continue
+        raw_rows = raw_meta.get("rows") or []
+        if raw_rows:
+            break
+        # 0 行结果：诊断 WHERE 条件列的真实取值并触发修复重试；重试用尽则报错（保留旧数据）
+        diagnosis = topic_sql_harness.zero_row_diagnosis(ctx, sql)
+        if not question or attempt >= max_attempts:
+            detail = f"诊断：{diagnosis}" if diagnosis else "未取得列取值诊断"
+            raise TopicDataError(f"重新查询返回 0 行数据（已保留原有数据）：{detail}")
+        logger.info(
+            "专题刷新查询返回 0 行，触发 SQL 修复重试: block=%s, attempt=%s, diagnosis=%s",
+            block.get("id"), attempt, diagnosis[:200],
+        )
+        pending_error = ""
+        pending_note = (
+            "上一次 SQL 执行成功但返回 0 行数据，很可能是 WHERE 条件中的常量取值与数据库实际存储值不一致。"
+            "请根据诊断信息重写 WHERE 条件：描述性中文取值必须改为列的实际存储值；"
+            "没有可靠依据的常量条件请直接去掉，禁止臆测。"
+            + (
+                f"诊断：{diagnosis}"
+                if diagnosis
+                else "（未能取得列取值诊断，请先简化过滤条件验证数据是否存在）"
+            )
+        )
+    if raw_meta is None:
+        raise TopicDataError("刷新查询未取得结果")
     raw_rows = raw_meta.get("rows") or []
     roles, meanings, types = _column_semantics(ctx, raw_rows)
     result = normalize_generated_result(
@@ -328,7 +436,7 @@ def _refresh_custom(block: dict[str, Any], ctx: TopicDataContext) -> dict[str, A
     sql = str(qs.get("sql") or "").strip()
     if not sql:
         raise TopicDataError("板块缺少可执行 SQL")
-    raw_meta = ctx.execute_meta(sql, timeout=20)
+    raw_meta = ctx.execute_meta(sql, timeout=max(1, int(topic_config.TOPIC_SQL_EXEC_TIMEOUT)))
     raw_rows = raw_meta.get("rows") or []
     mapping = qs.get("resultMapping") or {}
     roles, meanings, types = _column_semantics(ctx, raw_rows)
@@ -336,13 +444,18 @@ def _refresh_custom(block: dict[str, Any], ctx: TopicDataContext) -> dict[str, A
         raw_rows, mapping, qs.get("params") or {},
         column_roles=roles, column_meanings=meanings, column_types=types,
         source_truncated=bool(raw_meta.get("truncated")),
+        map_limit=int(topic_config.TOPIC_CUSTOM_SQL_MAP_MAX_POINTS),
+        normal_limit=int(topic_config.TOPIC_CUSTOM_SQL_MAX_ROWS),
     )
     result["title"] = block.get("title") or result.get("title") or ""
     return result
 
 
-def _refresh_single_block(block: dict[str, Any]) -> dict[str, Any]:
-    """刷新单个板块（单次查询定义，不含多图层编排）。"""
+def _refresh_single_block(
+    block: dict[str, Any],
+    filter_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """刷新单个板块（单次查询定义，不含多图层编排），filter_override 存在时按筛选新取值重查。"""
     qs = block.get("querySpec")
     if not isinstance(qs, dict) or not qs:
         return {
@@ -368,7 +481,7 @@ def _refresh_single_block(block: dict[str, Any]) -> dict[str, Any]:
         if source == "custom":
             result = _refresh_custom(block, ctx)
         else:
-            result, _ = _refresh_generated(block, ctx)
+            result, _ = _refresh_generated(block, ctx, filter_override)
         new_block = apply_query_result(block, result, qs.get("params") or {})
         # 地图板块刷新后同步图层结构与降级提示
         if str(block.get("type") or "") == "map":
@@ -470,8 +583,12 @@ def _refresh_map_layers(block: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "block": merged, "error": "", "refreshable": True}
 
 
-def refresh_block(block: dict[str, Any]) -> dict[str, Any]:
+def refresh_block(block: dict[str, Any], filter_override: dict[str, Any] | None = None) -> dict[str, Any]:
     """刷新单个板块：普通板块单查询刷新，多图层地图逐层刷新。
+
+    Args:
+        filter_override: 交互式筛选切换覆盖 {"field": 列名, "value": 取值}；
+            多图层地图不支持筛选切换，传入时忽略并记录日志。
 
     Returns:
         {"ok": bool, "block": dict|None, "error": str, "refreshable": bool}
@@ -480,6 +597,11 @@ def refresh_block(block: dict[str, Any]) -> dict[str, Any]:
         normalized = normalize_map_block(block)
         layers = normalized.get("layers") or []
         if isinstance(layers, list) and len(layers) >= 2:
+            if filter_override:
+                logger.info(
+                    "多图层地图暂不支持筛选切换，忽略 filter_override: block=%s, value=%s",
+                    block.get("id"), filter_override.get("value"),
+                )
             try:
                 return _refresh_map_layers(normalized)
             except TopicDataError as exc:
@@ -487,5 +609,5 @@ def refresh_block(block: dict[str, Any]) -> dict[str, Any]:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("多图层地图刷新失败 block=%s: %s", block.get("id"), exc)
                 return {"ok": False, "block": None, "refreshable": True, "error": f"刷新失败：{str(exc)[:200]}"}
-        return _refresh_single_block(normalized)
-    return _refresh_single_block(block)
+        return _refresh_single_block(normalized, filter_override)
+    return _refresh_single_block(block, filter_override)

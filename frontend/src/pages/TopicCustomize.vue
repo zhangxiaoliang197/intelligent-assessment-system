@@ -67,6 +67,16 @@
 
           <div v-for="(m, i) in messages" :key="i" :class="['msg', m.role]">
             <div class="msg-bubble">{{ m.content }}</div>
+            <!-- 澄清交互：可点选候选选项，点选后拼接原问题发送 -->
+            <div v-if="m.clarify?.options?.length" class="clarify-options">
+              <button
+                v-for="opt in m.clarify.options"
+                :key="opt.value"
+                class="clarify-chip"
+                :disabled="!!clarifyAnswered[i] || generating"
+                @click="answerClarify(i, opt)"
+              >{{ opt.label }}</button>
+            </div>
           </div>
 
           <div v-if="generating" class="msg assistant">
@@ -99,9 +109,11 @@
         </div>
         <TopicBoard
           :blocks="blocks"
+          :highlight-id="highlightBlockId"
           @remove="removeBlock"
           @layout-change="onLayoutChange"
           @open-detail="openBlockDetail"
+          @filter-change="onBlockFilterChange"
         />
       </main>
     </div>
@@ -149,11 +161,25 @@ const route = useRoute()
 
 const input = ref('')
 const generating = ref(false)
+// 首轮专题标题最大字符数（与后端 TOPIC_TITLE_MAX_CHARS 展示口径一致，避免过长标题）
+const TOPIC_TITLE_MAX_CHARS = 40
+// 专题长耗时接口（提问生成/刷新/筛选切换）单独放宽超时：意图路由走大模型可能超过 30 秒，
+// 全局 30 秒超时会前端报错但后端仍成功落库，造成"报错却有结果"的错位体验
+const TOPIC_API_TIMEOUT_MS = 120000
 const blocks = ref<any[]>([])
-const messages = ref<Array<{ role: 'user' | 'assistant'; content: string }>>([])
+const messages = ref<Array<{
+  role: 'user' | 'assistant'
+  content: string
+  // 澄清交互：assistant 消息可携带结构化问题与候选选项，前端渲染可点选 chips
+  clarify?: { question: string; options: Array<{ label: string; value: string }> }
+}>>([])
+// 已点选的澄清选项（消息下标 -> true），防止重复提交
+const clarifyAnswered = ref<Record<number, boolean>>({})
 const topicTitle = ref('')
 const chatArea = ref<HTMLElement | null>(null)
 const currentTopicId = ref('')
+// 是否处于历史专题查看模式：决定自动刷新请求打向专题接口还是会话接口
+const viewingTopic = ref(false)
 const historyVisible = ref(false)
 const topics = ref<any[]>([])
 const conversations = ref<any[]>([])
@@ -161,9 +187,33 @@ const currentConvId = ref('')
 const dataSources = ref<Array<any>>([])
 const selectedDataSourceId = ref('')
 const selectedDataSourceName = ref('')
+// 本轮被原地更新的卡片 id：用于触发高亮与滚动定位反馈
+const highlightBlockId = ref('')
+let highlightTimer: ReturnType<typeof setTimeout> | null = null
+
+/** 高亮并定位被原地更新的卡片，短时间后自动取消高亮。 */
+function flashUpdatedBlock(blockId: string, scroll = true) {
+  highlightBlockId.value = blockId
+  if (highlightTimer) clearTimeout(highlightTimer)
+  highlightTimer = setTimeout(() => { highlightBlockId.value = '' }, 1900)
+  if (!scroll) return
+  nextTick(() => {
+    const el = document.querySelector(`.topic-block[data-block-id="${blockId}"]`) as HTMLElement | null
+    el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  })
+}
+
+/** 当前查看范围：历史专题模式或会话模式；用于给刷新请求打标并丢弃过期响应。 */
+function currentScope() {
+    if (viewingTopic.value && currentTopicId.value) return `topic:${currentTopicId.value}`
+    if (currentConvId.value) return `conv:${currentConvId.value}`
+    return ''
+}
 
 /** 应用刷新接口返回结果：更新变化板块、保留失败板块旧数据并标记状态。 */
 function applyRefreshResult(res: any) {
+    // 响应返回时查看范围已切换（如会话切到专题），丢弃旧请求结果避免覆盖新数据
+    if (!res?.__scope || res.__scope !== currentScope()) return
     const entries = Array.isArray(res?.blocks) ? res.blocks : []
     const errors = Array.isArray(res?.errors) ? res.errors : []
     const entryMap = new Map<string, any>()
@@ -188,8 +238,18 @@ function applyRefreshResult(res: any) {
 }
 
 const { refreshNow, lastUpdated, refreshing } = useTopicAutoRefresh({
-    fetcher: (blockIds, knownHashes) =>
-        api.post(`/topic/conversations/${currentConvId.value}/refresh`, { blockIds, knownHashes }),
+    fetcher: (blockIds, knownHashes) => {
+        // 历史专题模式调用专题刷新接口，会话模式调用会话刷新接口，避免请求落到无关会话
+        if (viewingTopic.value && currentTopicId.value) {
+            const scope = `topic:${currentTopicId.value}`
+            return api.post(`/topic/${currentTopicId.value}/refresh`, { blockIds, knownHashes }, { timeout: TOPIC_API_TIMEOUT_MS })
+                .then((res: any) => ({ ...(res || {}), __scope: scope }))
+        }
+        if (!currentConvId.value) return Promise.resolve({ blocks: [], errors: [], __scope: '' })
+        const scope = `conv:${currentConvId.value}`
+        return api.post(`/topic/conversations/${currentConvId.value}/refresh`, { blockIds, knownHashes }, { timeout: TOPIC_API_TIMEOUT_MS })
+            .then((res: any) => ({ ...(res || {}), __scope: scope }))
+    },
     getBlocks: () => blocks.value,
     applyResult: applyRefreshResult,
 })
@@ -250,6 +310,7 @@ function onLayoutChange(layout: Array<{ i: string; x: number; y: number; w: numb
 
 onBeforeUnmount(() => {
     if (layoutSaveTimer) clearTimeout(layoutSaveTimer)
+    if (highlightTimer) clearTimeout(highlightTimer)
 })
 
 async function loadDataSources() {
@@ -292,6 +353,25 @@ const scrollChat = () => {
 async function submit() {
   const q = input.value.trim()
   if (!q || generating.value) return
+  await sendQuestion(q)
+}
+
+/** 点选澄清选项：把原问题与所选值拼接成新问题发送 */
+async function answerClarify(msgIndex: number, opt: { label: string; value: string }) {
+  if (clarifyAnswered.value[msgIndex] || generating.value) return
+  // 原问题取该条澄清消息之前最近的一条用户消息
+  let origin = ''
+  for (let i = msgIndex - 1; i >= 0; i--) {
+    if (messages.value[i]?.role === 'user') { origin = messages.value[i].content; break }
+  }
+  clarifyAnswered.value[msgIndex] = true
+  const value = String(opt.value || opt.label || '').trim()
+  const question = origin ? `${origin}，${value}` : value
+  await sendQuestion(question)
+}
+
+async function sendQuestion(q: string) {
+  if (!q || generating.value) return
   if (!selectedDataSourceId.value) {
     ElMessage.warning('请先选择可用数据源')
     return
@@ -308,7 +388,7 @@ async function submit() {
       query: q,
       databaseId: selectedDataSourceId.value,
       databaseName: selectedDataSourceName.value
-    })
+    }, { timeout: TOPIC_API_TIMEOUT_MS })
     const block = res?.block
     if (block) {
       // 右侧仅展示动态看板板块；文本类回复（寒暄/澄清/失败提示）只进入左侧对话
@@ -319,21 +399,71 @@ async function submit() {
         if (existIdx >= 0) {
           const oldBlock = blocks.value[existIdx]
           blocks.value.splice(existIdx, 1, { ...block, layout: block.layout || oldBlock.layout })
+          // 原地更新已有卡片后高亮提示，地图卡片固定在右半屏无需滚动
+          flashUpdatedBlock(String(block.id), oldBlock.type !== 'map' && block.type !== 'map')
         } else {
           blocks.value.push(block)
         }
-        if (!topicTitle.value) topicTitle.value = q.slice(0, 20)
+        if (!topicTitle.value) {
+          // 优先使用后端路由纠正后的标题或卡片标题，其次原始问题，按配置长度截断
+          const titleSource = String(res?.intent?.displayTitle || block.title || q || '').trim()
+          topicTitle.value = titleSource.length > TOPIC_TITLE_MAX_CHARS
+            ? `${titleSource.slice(0, TOPIC_TITLE_MAX_CHARS)}…`
+            : titleSource
+        }
       }
-      messages.value.push({ role: 'assistant', content: res?.reply || block.text || `已生成板块：${block.title}` })
+      // 澄清意图：气泡下渲染可点选的候选选项 chips
+      const clarify = res?.clarify && res.clarify.question
+        ? {
+            question: String(res.clarify.question),
+            options: Array.isArray(res.clarify.options) ? res.clarify.options : [],
+          }
+        : undefined
+      messages.value.push({ role: 'assistant', content: res?.reply || block.text || `已生成板块：${block.title}`, clarify })
     } else {
       messages.value.push({ role: 'assistant', content: '未识别到可生成的内容，换个说法试试' })
     }
     await loadConversations()
   } catch (e: any) {
-    messages.value.push({ role: 'assistant', content: e?.serverMessage || '生成失败' })
+    // 前端超时但后端可能仍在处理并落库：提示用户稍候查看卡片而非笼统报错
+    const isTimeout = e?.code === 'ECONNABORTED' || /timeout/i.test(String(e?.message || ''))
+    messages.value.push({
+      role: 'assistant',
+      content: isTimeout
+        ? '本轮生成耗时较长（大模型响应慢），请求已转为后台继续处理：稍后右侧出现新卡片即为生成成功，可刷新页面查看，也可以重试。'
+        : (e?.serverMessage || '生成失败')
+    })
   } finally {
     generating.value = false
     scrollChat()
+  }
+}
+
+/** 交互式筛选切换（行不含筛选列时）：按新取值调后端重查并原地更新卡片 */
+async function onBlockFilterChange(payload: { blockId: string; field: string; value: string }) {
+  if (!currentConvId.value || viewingTopic.value) return
+  try {
+    const res: any = await api.post(`/topic/conversations/${currentConvId.value}/refresh`, {
+      blockIds: [payload.blockId],
+      knownHashes: {},
+      filterField: payload.field,
+      filterValue: payload.value
+    }, { timeout: TOPIC_API_TIMEOUT_MS })
+    const errors = res?.errors || []
+    if (errors.length) {
+      ElMessage.warning(errors[0]?.message || '筛选切换失败，已保留当前数据')
+      return
+    }
+    const entry = (res?.blocks || []).find((x: any) => x && !x.unchanged && x.block)
+    if (entry?.block) {
+      const existIdx = blocks.value.findIndex((b: any) => String(b.id) === String(payload.blockId))
+      if (existIdx >= 0) {
+        const oldBlock = blocks.value[existIdx]
+        blocks.value.splice(existIdx, 1, { ...entry.block, layout: entry.block.layout || oldBlock.layout })
+      }
+    }
+  } catch (e: any) {
+    ElMessage.warning(e?.serverMessage || '筛选切换失败，已保留当前数据')
   }
 }
 
@@ -369,6 +499,8 @@ async function newConversation() {
     })
     const conv = res?.data
     if (conv?.id) {
+      currentTopicId.value = ''
+      viewingTopic.value = false
       currentConvId.value = conv.id
       messages.value = []
       blocks.value = []
@@ -386,6 +518,9 @@ async function switchConversation(id: string) {
     const res: any = await api.get(`/topic/conversations/${id}`)
     const data = res?.data
     if (!data) return
+    // 切回会话模式时清空历史专题绑定，避免刷新请求继续打到专题接口
+    currentTopicId.value = ''
+    viewingTopic.value = false
     currentConvId.value = id
     topicTitle.value = data.title || ''
     // 兼容旧会话/旧专题：过滤掉历史遗留的文本类 block，右侧只保留动态看板板块
@@ -484,6 +619,7 @@ async function removeTopic(t: any) {
     ElMessage.success('专题已删除')
     if (currentTopicId.value === t.id) {
       currentTopicId.value = ''
+      viewingTopic.value = false
       blocks.value = []
       messages.value = []
       topicTitle.value = ''
@@ -509,13 +645,18 @@ async function loadTopic(id: string) {
     const data = res?.data
     if (data) {
       currentTopicId.value = id
+      // 进入历史专题查看模式：清空会话绑定与对话记录，刷新改为调用专题接口
+      viewingTopic.value = true
+      currentConvId.value = ''
+      messages.value = []
       topicTitle.value = data.title || ''
       // 兼容旧会话/旧专题：过滤掉历史遗留的文本类 block，右侧只保留动态看板板块
-    blocks.value = (data.blocks || []).filter((b: any) => b && b.type !== 'text')
+      blocks.value = (data.blocks || []).filter((b: any) => b && b.type !== 'text')
       if (data.databaseId) {
         selectedDataSourceId.value = data.databaseId
         selectedDataSourceName.value = data.databaseName || ''
       }
+      nextTick(() => refreshNow())
     }
   } catch {
     ElMessage.warning('专题不存在或加载失败')
@@ -560,6 +701,11 @@ onMounted(async () => {
 .msg.user .msg-bubble { background: #8b5cf6; color: #fff; border-top-right-radius: 2px; }
 .msg.assistant .msg-bubble { background: #f1f5f9; color: #111827; border-top-left-radius: 2px; }
 .msg-bubble.loading { color: #94a3b8; }
+/* 澄清交互：候选选项 chips */
+.clarify-options { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; max-width: 85%; }
+.clarify-chip { padding: 5px 12px; border: 1px solid #c7d2fe; border-radius: 999px; background: #eef2ff; color: #4338ca; font-size: 12px; cursor: pointer; transition: background 0.15s; }
+.clarify-chip:hover:not(:disabled) { background: #e0e7ff; border-color: #818cf8; }
+.clarify-chip:disabled { opacity: 0.55; cursor: default; }
 .composer { display: flex; gap: 8px; padding: 12px; border-top: 1px solid #eef2f6; }
 .composer .el-input { flex: 1; }
 .topic-main { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 16px; }

@@ -194,27 +194,169 @@ def load_previous_topic_block(session_id: str) -> tuple[Optional[dict[str, Any]]
     return None, ""
 
 
-def project_topic_block(block: dict[str, Any] | None, max_rows: int = 5) -> dict[str, Any] | None:
-    """把上一专题板块投影成给大模型参考的轻量结构。"""
+# 投影时优先保留的关键列名特征（经纬度、序号、阵营、时间、度量等）
+_PROJECTION_KEY_TOKENS = (
+    "lng", "lon", "long", "lat", "latitude", "seq", "faction", "time",
+    "date", "radius", "status", "measure", "path", "group", "name",
+)
+
+
+def _select_projection_columns(
+    columns: list[Any],
+    max_columns: int,
+    geo_fields: dict[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """按关键角色列优先、原始顺序输出，选出投影要保留的列并返回被省略列。"""
+    raw = [str(c) for c in columns]
+    if max_columns <= 0 or len(raw) <= max_columns:
+        return raw, []
+    prioritized: list[str] = []
+    for key in ("lng", "lat", "name", "group", "seq", "time", "type"):
+        col = str((geo_fields or {}).get(key) or "")
+        if col and col in raw and col not in prioritized:
+            prioritized.append(col)
+    for col in raw:
+        low = col.lower()
+        if col in prioritized:
+            continue
+        if any(token in low for token in _PROJECTION_KEY_TOKENS):
+            prioritized.append(col)
+    for col in raw:
+        if col not in prioritized:
+            prioritized.append(col)
+    kept_set = set(prioritized[:max_columns])
+    kept = [col for col in raw if col in kept_set]
+    omitted = [col for col in raw if col not in kept_set]
+    return kept, omitted
+
+
+def project_topic_block(
+    block: dict[str, Any] | None,
+    max_rows: int = 5,
+    *,
+    sql_max_chars: int | None = None,
+    max_columns: int | None = None,
+) -> dict[str, Any] | None:
+    """把上一专题板块投影成给大模型参考的受控轻量结构（按字段预算裁剪并带截断标记）。"""
     if not isinstance(block, dict):
         return None
+    try:
+        import topic_config as _cfg
+        if sql_max_chars is None:
+            sql_max_chars = int(_cfg.TOPIC_ROUTER_PREVIOUS_SQL_MAX_CHARS)
+        if max_columns is None:
+            max_columns = int(_cfg.TOPIC_ROUTER_PREVIOUS_MAX_COLUMNS)
+        marker = _cfg.TRUNCATION_MARKER
+    except Exception:  # noqa: BLE001
+        sql_max_chars = 1500 if sql_max_chars is None else sql_max_chars
+        max_columns = 20 if max_columns is None else max_columns
+        marker = "…（已截断）"
     query_spec = block.get("querySpec") or {}
+    if not isinstance(query_spec, dict):
+        query_spec = {}
     rows = block.get("rows") if isinstance(block.get("rows"), list) else []
     geo_points = block.get("geoPoints") if isinstance(block.get("geoPoints"), list) else []
-    return {
+    mapping = query_spec.get("resultMapping") if isinstance(query_spec.get("resultMapping"), dict) else {}
+    geo_fields = mapping.get("geoFields") if isinstance(mapping.get("geoFields"), dict) else {}
+    columns, omitted_columns = _select_projection_columns(
+        block.get("columns") or [], max(1, int(max_columns)), geo_fields,
+    )
+    raw_sql = str(query_spec.get("sql") or "")
+    sql_truncated = len(raw_sql) > max(0, int(sql_max_chars))
+    sql_text = raw_sql[:max(0, int(sql_max_chars))].rstrip() + marker if sql_truncated else raw_sql
+    params = query_spec.get("params") if isinstance(query_spec.get("params"), dict) else {}
+    truncated_fields: list[str] = []
+    if sql_truncated:
+        truncated_fields.append("sql")
+        logger.info(
+            "上一板块投影 SQL 已截断: block=%s, original=%s, limit=%s",
+            block.get("id"), len(raw_sql), sql_max_chars,
+        )
+    if omitted_columns:
+        truncated_fields.append("columns")
+        logger.info(
+            "上一板块投影列已裁剪: block=%s, omitted=%s, names=%s",
+            block.get("id"), len(omitted_columns), omitted_columns[:20],
+        )
+    projection: dict[str, Any] = {
         "blockId": block.get("id", ""),
         "title": block.get("title", ""),
         "type": block.get("type", ""),
         "template": block.get("template", ""),
+        "dimension": params.get("dimension", ""),
         "metric": query_spec.get("metric", ""),
         "question": query_spec.get("question", ""),
         "sqlSource": query_spec.get("sqlSource", ""),
-        "sql": str(query_spec.get("sql") or "")[:600],
-        "params": query_spec.get("params") or {},
-        "columns": [str(c) for c in (block.get("columns") or [])][:12],
+        "sql": sql_text,
+        "params": params,
+        "columns": columns,
+        "columnsOmitted": len(omitted_columns),
         "rowSample": [
             {k: str(v)[:30] for k, v in list(r.items())[:8]}
             for r in rows[:max_rows] if isinstance(r, dict)
         ],
         "rowCount": len(rows) if rows else len(geo_points),
     }
+    if truncated_fields:
+        projection["truncatedFields"] = truncated_fields
+    return projection
+
+
+def fit_projection_json(projection: dict[str, Any] | None, max_chars: int) -> str:
+    """在字符预算内序列化投影对象，逐级裁剪字段值但始终保持 JSON 合法。"""
+    if not projection:
+        return ""
+    try:
+        import topic_config as _cfg
+        marker = _cfg.TRUNCATION_MARKER
+    except Exception:  # noqa: BLE001
+        marker = "…（已截断）"
+    data = dict(projection)
+    text = json.dumps(data, ensure_ascii=False)
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    trimmed: list[str] = list(data.get("truncatedFields") or [])
+
+    def _mark(field: str) -> None:
+        if field not in trimmed:
+            trimmed.append(field)
+
+    # 1. 去掉样例行
+    if data.get("rowSample"):
+        data["rowSample"] = []
+        _mark("rowSample")
+        text = json.dumps(data, ensure_ascii=False)
+    # 2. 逐级缩短 SQL
+    if len(text) > max_chars and isinstance(data.get("sql"), str) and data["sql"]:
+        current = str(data["sql"])
+        while len(text) > max_chars and current:
+            overflow = len(text) - max_chars
+            keep = max(0, len(current) - max(40, overflow + len(marker) + 2))
+            if keep >= len(current):
+                break
+            current = current[:keep].rstrip() + marker if keep > 0 else marker
+            data["sql"] = current
+            _mark("sql")
+            text = json.dumps(data, ensure_ascii=False)
+    # 3. 逐级减少列信息
+    if len(text) > max_chars and data.get("columns"):
+        columns = list(data.get("columns") or [])
+        while len(text) > max_chars and columns:
+            remove_count = max(1, len(columns) // 3)
+            columns = columns[:-remove_count]
+            data["columns"] = columns
+            data["columnsOmitted"] = int(data.get("columnsOmitted") or 0) + remove_count
+            _mark("columns")
+            text = json.dumps(data, ensure_ascii=False)
+    if len(text) > max_chars:
+        data["projectionTruncated"] = True
+        data["truncatedFields"] = trimmed
+        text = json.dumps(data, ensure_ascii=False)
+        logger.info(
+            "上一板块投影超过字符预算仍保留完整 JSON: length=%s, limit=%s",
+            len(text), max_chars,
+        )
+    elif trimmed:
+        data["truncatedFields"] = trimmed
+        text = json.dumps(data, ensure_ascii=False)
+    return text

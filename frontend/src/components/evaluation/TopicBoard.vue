@@ -35,12 +35,17 @@
         drag-ignore-from=".topic-head-actions, .el-select, button, input"
         @resized="onItemResized(item.i)"
       >
-        <div v-if="blockById(item.i)" class="topic-block" :class="`block-${blockById(item.i).type}`">
+        <div
+          v-if="blockById(item.i)"
+          class="topic-block"
+          :class="[`block-${blockById(item.i).type}`, { 'is-updated': highlightId && String(highlightId) === String(item.i) }]"
+          :data-block-id="blockById(item.i).id"
+        >
           <div class="topic-block-head topic-drag-handle" :title="readonly ? '' : '按住标题栏可拖拽调整位置'">
             <div class="topic-head-left">
               <span v-if="!readonly" class="drag-dots" aria-hidden="true">⋮⋮</span>
               <span class="block-index-badge">{{ index + 1 }}</span>
-              <span class="topic-block-title">{{ blockById(item.i).title }}</span>
+              <span class="topic-block-title" :title="blockById(item.i).title">{{ blockById(item.i).title }}</span>
               <el-tag
                 v-if="blockById(item.i).source"
                 size="small"
@@ -62,6 +67,23 @@
               </el-tag>
             </div>
             <div class="topic-head-actions">
+              <!-- 交互式筛选：用户要求“按 X 筛选”时出现，切换展示某个取值 -->
+              <el-select
+                v-if="interactiveFilterOf(blockById(item.i))"
+                :model-value="filterSelections[String(item.i)] ?? ''"
+                size="small"
+                class="block-filter-select"
+                :loading="!!filterLoading[String(item.i)]"
+                @change="(val: string) => onFilterChange(blockById(item.i), val)"
+              >
+                <el-option label="全部" value="" />
+                <el-option
+                  v-for="opt in interactiveFilterOf(blockById(item.i)).options"
+                  :key="opt.value"
+                  :label="opt.label"
+                  :value="opt.value"
+                />
+              </el-select>
               <!-- 数据表与 SQL 下钻：编辑页与只读分享页均显示，风格与删除按钮一致 -->
               <el-button
                 link
@@ -116,6 +138,9 @@
 
           <div v-if="blockById(item.i).summary && blockById(item.i).type !== 'summary'" class="block-subtitle">
             {{ blockById(item.i).summary }}
+          </div>
+          <div v-if="blockById(item.i).hint && blockById(item.i).type !== 'map'" class="block-hint-tip">
+            {{ blockById(item.i).hint }}
           </div>
 
           <div class="topic-block-body">
@@ -173,6 +198,13 @@
             </div>
             <div v-else class="block-text">{{ blockById(item.i).text }}</div>
           </div>
+          <div
+            v-if="blockById(item.i).type !== 'map' && blockById(item.i).truncated"
+            class="map-truncate-tip"
+          >
+            已展示前 {{ blockById(item.i).rowCount ?? (blockById(item.i).rows || []).length }} 条，
+            数据已截断{{ blockById(item.i).truncatedReason ? `（${blockById(item.i).truncatedReason}）` : '' }}
+          </div>
         </div>
       </GridItem>
         </GridLayout>
@@ -180,11 +212,15 @@
 
       <!-- 右侧固定半屏地图卡片：不参与拖拽布局，后续地图提问只叠加图层 -->
       <div v-if="mapBlock" class="board-right">
-        <div class="topic-block block-map topic-map-fixed">
+        <div
+          class="topic-block block-map topic-map-fixed"
+          :class="{ 'is-updated': highlightId && String(highlightId) === String(mapBlock.id) }"
+          :data-block-id="mapBlock.id"
+        >
           <div class="topic-block-head">
             <div class="topic-head-left">
               <span class="block-index-badge">{{ mapBlockIndex + 1 }}</span>
-              <span class="topic-block-title">{{ mapBlock.title }}</span>
+              <span class="topic-block-title" :title="mapBlock.title">{{ mapBlock.title }}</span>
               <el-tag
                 v-if="(mapBlock.layers || []).length > 1"
                 size="small"
@@ -215,6 +251,23 @@
               </el-tag>
             </div>
             <div class="topic-head-actions">
+              <!-- 地图卡片交互式筛选 -->
+              <el-select
+                v-if="interactiveFilterOf(mapBlock)"
+                :model-value="filterSelections[String(mapBlock.id)] ?? ''"
+                size="small"
+                class="block-filter-select"
+                :loading="!!filterLoading[String(mapBlock.id)]"
+                @change="(val: string) => onFilterChange(mapBlock, val)"
+              >
+                <el-option label="全部" value="" />
+                <el-option
+                  v-for="opt in interactiveFilterOf(mapBlock).options"
+                  :key="opt.value"
+                  :label="opt.label"
+                  :value="opt.value"
+                />
+              </el-select>
               <el-button
                 link
                 size="small"
@@ -266,7 +319,8 @@
               <div v-else class="map-hint">{{ mapBlock.hint || '暂无地理数据' }}</div>
             </div>
             <div v-if="mapBlock.truncated" class="map-truncate-tip">
-              已展示前 {{ mapBlock.rowCount || (mapBlock.geoPoints || []).length }} 条点位，数据已截断
+              已展示前 {{ mapBlock.rowCount || (mapBlock.geoPoints || []).length }} 条点位，
+              数据已截断{{ mapBlock.truncatedReason ? `（${mapBlock.truncatedReason}）` : '' }}
             </div>
           </div>
         </div>
@@ -310,9 +364,12 @@ const props = withDefaults(defineProps<{
   blocks: any[]
   readonly?: boolean
   theme?: 'light' | 'command' | 'slate'
+  /** 本轮被原地更新的卡片 id，用于短暂高亮提示 */
+  highlightId?: string
 }>(), {
   readonly: false,
-  theme: 'light'
+  theme: 'light',
+  highlightId: ''
 })
 
 const emit = defineEmits<{
@@ -321,6 +378,8 @@ const emit = defineEmits<{
   (e: 'inspect', block: any): void
   (e: 'open-detail', block: any): void
   (e: 'layout-change', layout: Array<{ i: string; x: number; y: number; w: number; h: number }>): void
+  /** 交互式筛选切换（行不含筛选列时）：由父组件调后端按新取值重查 */
+  (e: 'filter-change', payload: { blockId: string; field: string; value: string }): void
 }>()
 const boardListeners = getCurrentInstance()?.vnode.props
 const canUpdateBlock = !!boardListeners?.onUpdate
@@ -338,9 +397,62 @@ const PALETTE = computed(() =>
     : ['#2563eb', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4']
 )
 
+// ── 交互式筛选：卡片右上角切换展示某个取值 ──
+// blockId -> 当前筛选值（'' = 全部）；localFilter 时前端本地过滤，否则通知父组件重查
+const filterSelections = ref<Record<string, string>>({})
+const filterLoading = ref<Record<string, boolean>>({})
+
+function interactiveFilterOf(block: any): any | null {
+  const filter = block?.querySpec?.interactiveFilter
+  if (!filter || !Array.isArray(filter.options) || filter.options.length < 2) return null
+  return filter
+}
+
+/** 按卡片当前筛选值本地过滤行/点位/轨迹/圈层（仅行数据含筛选列时） */
+function applyInteractiveFilter(block: any): any {
+  const filter = interactiveFilterOf(block)
+  if (!filter) return block
+  const selected = filterSelections.value[String(block.id)] ?? ''
+  if (!filter.localFilter || !selected) return block
+  const field = String(filter.field || '')
+  if (!field) return block
+  const match = (item: any) => item && String(item[field] ?? '').trim() === selected
+  const filterList = (list: any) => (Array.isArray(list) ? list.filter(match) : list)
+  const filtered: any = { ...block, rows: filterList(block.rows) }
+  filtered.geoPoints = filterList(block.geoPoints)
+  filtered.circles = filterList(block.circles)
+  filtered.areas = filterList(block.areas)
+  if (Array.isArray(block.routes)) {
+    filtered.routes = block.routes.filter((r: any) => {
+      if (match(r)) return true
+      // 轨迹项未携带筛选列时按点位匹配；结构与点位都无该字段时保留，避免误隐藏
+      const pts = Array.isArray(r?.points) ? r.points : (Array.isArray(r) ? r : [])
+      if (!pts.length) return true
+      return pts.some((p: any) => p && typeof p === 'object' && field in p && match(p))
+    })
+  }
+  return filtered
+}
+
+const displayBlocks = computed(() => (props.blocks || []).map(b => applyInteractiveFilter(b)))
+
+function onFilterChange(block: any, value: string) {
+  if (!block) return
+  const filter = interactiveFilterOf(block)
+  if (!filter) return
+  filterSelections.value[String(block.id)] = value
+  if (filter.localFilter || !value) {
+    // 本地过滤或恢复“全部”：视图随 displayBlocks 重算
+    return
+  }
+  // 行不含筛选列：通知父组件按新取值调后端重查
+  filterLoading.value[String(block.id)] = true
+  emit('filter-change', { blockId: String(block.id), field: String(filter.field || ''), value })
+}
+
 const blockMap = computed(() => {
   const m = new Map<string, any>()
-  for (const b of props.blocks || []) m.set(b.id, b)
+  for (const b of displayBlocks.value) m.set(b.id, b)
   return m
 })
 
@@ -349,7 +461,7 @@ function blockById(id: string | number) {
 }
 
 // ── 地图卡片：固定在右侧半屏，不参与拖拽布局 ──
-const mapBlock = computed(() => (props.blocks || []).find((b: any) => b && b.type === 'map') || null)
+const mapBlock = computed(() => displayBlocks.value.find((b: any) => b && b.type === 'map') || null)
 const mapBlockIndex = computed(() => (props.blocks || []).findIndex((b: any) => b && b.type === 'map'))
 const gridCols = computed(() => (mapBlock.value ? 6 : 12))
 
@@ -555,7 +667,8 @@ function buildChartOption(block: any): any {
         progress: { show: true, width: 12 },
         axisLine: { lineStyle: { width: 12 } },
         detail: { valueAnimation: true, formatter: `{value}${unit}`, fontSize: 20, color: isDark.value ? '#38bdf8' : '#1d4ed8' },
-        data: [{ value: val, name: block.title.slice(0, 12) }]
+        // 完整标题交给图表渲染与卡片标题 tooltip 展示，不再硬截断为 12 个字符
+        data: [{ value: val, name: block.title || '' }]
       }]
     }
   }
@@ -601,7 +714,8 @@ function buildChartOption(block: any): any {
         type: 'pie',
         radius: ['40%', '68%'],
         center: ['50%', '43%'],
-        label: { color: textColor },
+        // 标签放不下时由 ECharts 自身省略，完整名称通过 tooltip 展示
+        label: { color: textColor, overflow: 'truncate', width: 96 },
         itemStyle: { borderRadius: 6, borderColor: isDark.value ? '#0f172a' : '#fff', borderWidth: 2 },
         data: rows.map((r: any) => ({ name: String(r[xField] ?? ''), value: Number(r[yField] ?? 0) }))
       }]
@@ -677,7 +791,13 @@ onBeforeUnmount(() => {
   chartInstances.clear()
 })
 
-watch([() => props.blocks, () => props.theme], renderAll, { deep: true })
+watch([() => props.blocks, () => props.theme], () => {
+  // 板块被父组件更新（含筛选重查返回）后清除筛选 loading 态并重绘
+  filterLoading.value = {}
+  renderAll()
+}, { deep: true })
+// 筛选切换后本地过滤数据变化，重绘受影响图表
+watch(filterSelections, () => nextTick(renderAll), { deep: true })
 </script>
 
 <style scoped>
@@ -772,6 +892,16 @@ watch([() => props.blocks, () => props.theme], renderAll, { deep: true })
 .topic-empty p { margin: 0; font-size: 15px; font-weight: 600; color: #475569; }
 .theme-command .topic-empty p { color: #e2e8f0; }
 .topic-empty span { font-size: 12.5px; color: #94a3b8; max-width: 480px; line-height: 1.6; }
+
+/* 原地更新卡片的高亮反馈：短暂描边并淡出，不影响卡片尺寸与布局 */
+.topic-block.is-updated {
+  animation: topic-updated-flash 1.8s ease-out;
+}
+@keyframes topic-updated-flash {
+  0% { box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.7); }
+  60% { box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.35); }
+  100% { box-shadow: 0 0 0 0 rgba(139, 92, 246, 0); }
+}
 
 .topic-block {
   height: 100%;
@@ -899,6 +1029,24 @@ watch([() => props.blocks, () => props.theme], renderAll, { deep: true })
 .theme-command .metric-value { color: #38bdf8; }
 .metric-value small { font-size: 13px; font-weight: 500; color: #6b7280; }
 .metric-extra { font-size: 12px; color: #6b7280; }
+.block-filter-select {
+  width: 96px;
+}
+.block-hint-tip {
+  margin: 4px 0 2px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #b45309;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+}
+.theme-command .block-hint-tip {
+  color: #fcd34d;
+  background: rgba(120, 53, 15, 0.25);
+  border-color: rgba(251, 191, 36, 0.35);
+}
 .block-table-wrap { flex: 1; min-height: 0; width: 100%; }
 .block-chart { flex: 1; min-height: 140px; width: 100%; }
 .block-map { flex: 1; min-height: 180px; width: 100%; border-radius: 8px; overflow: hidden; border: 1px solid #e2e8f0; }

@@ -211,9 +211,16 @@ class TopicApiTest(unittest.TestCase):
         result = {"rows": [{"a": 1}, {"a": 2}], "result_kind": "numeric",
                   "forced_template": "bar", "geo_points": [], "geo_routes": []}
         self.assertEqual(topic_api._choose_template(result, "pie", "type"), "pie")
-        result["rows"] = result["rows"] + [{"a": 3}] * 70
-        # 用户显式要求饼图时不被擅自降级
+        result["rows"] = result["rows"] + [{"a": 3}] * 38
+        # 显式饼图分类数未超过配置上限时保持饼图
         self.assertEqual(topic_api._choose_template(result, "pie", "type"), "pie")
+        result["rows"] = result["rows"] + [{"a": 4}] * 20
+        # 显式饼图分类数超过配置上限时降级为柱状图并带提示
+        self.assertEqual(topic_api._choose_template(result, "pie", "type"), "bar")
+        from topic_result_infer import choose_template_with_hint
+        degraded_tpl, degraded_hint = choose_template_with_hint(result, "pie", "type")
+        self.assertEqual(degraded_tpl, "bar")
+        self.assertIn("分类过多", degraded_hint)
         # 自动推断的饼图分类过多时仍降级为柱状图
         auto_pie = {"rows": result["rows"], "result_kind": "numeric",
                     "forced_template": "pie", "geo_points": [], "geo_routes": []}
@@ -360,14 +367,28 @@ class TopicApiTest(unittest.TestCase):
         self.assertNotIn("阵营筛选", text)
         self.assertNotIn("分组维度", text)
         self.assertIn("前 5 条", text)
+        # 阵营字段语义包含红蓝词时才使用红蓝描述
         role_ctx = RoleCtx([
-            FieldSchema(name="faction", role="faction"),
+            FieldSchema(name="faction", role="faction", comment="阵营（红方/蓝方）"),
             FieldSchema(name="stat_date", role="time"),
         ])
         text2 = topic_api._build_param_context(role_ctx, {"side": "blue", "dimension": "date"})
         self.assertIn("阵营筛选", text2)
         self.assertIn("只保留蓝方", text2)
         self.assertIn("分组维度", text2)
+        # 非红蓝字段不硬套红蓝词，改为通用筛选条件描述
+        generic_ctx = RoleCtx([
+            FieldSchema(name="channel", role="faction", comment="销售渠道"),
+            FieldSchema(name="stat_date", role="time"),
+        ])
+        text3 = topic_api._build_param_context(
+            generic_ctx, {"side": "blue", "filter": "线上渠道", "dimension": "区域"},
+        )
+        self.assertNotIn("红方", text3)
+        self.assertNotIn("蓝方", text3)
+        self.assertIn("按字段 channel", text3)
+        self.assertIn("线上渠道", text3)
+        self.assertIn("按用户维度分组：区域", text3)
 
     def test_load_conversation_folds_map_layers_and_snapshots(self):
         map_block = {
@@ -538,7 +559,8 @@ class TopicApiTest(unittest.TestCase):
                 previous_question="",
             )
         self.assertIsNotNone(block, err)
-        self.assertEqual(mock_gen.call_count, 2)
+        import topic_config
+        self.assertEqual(mock_gen.call_count, int(topic_config.TOPIC_SQL_MAX_ATTEMPTS))
         self.assertEqual(block["type"], "table")
         self.assertEqual(block["template"], "table")
         self.assertIn("未识别到可用的经纬度列", block.get("hint", ""))
@@ -559,6 +581,239 @@ class TopicApiTest(unittest.TestCase):
             )
         self.assertEqual(mock_gen.call_args.kwargs.get("chart_hint"), "bar")
         self.assertEqual(block["type"], "bar")
+
+    def test_revise_reuses_previous_block_id(self):
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: [{"基地": "东湾", "数值": 80}, {"基地": "西湾", "数值": 60}]
+        previous_block = {
+            "id": "blk_prev",
+            "type": "bar",
+            "template": "bar",
+            "title": "红方各基地战备完好率",
+            "querySpec": {
+                "question": "红方各基地战备完好率",
+                "params": {"side": "red", "dimension": "base"},
+                "sql": "SELECT base_name, AVG(ready_rate) FROM t GROUP BY base_name",
+            },
+        }
+        # 路由模型即使编造了其他 blockId，也只能原地修订上一张卡片
+        router_intent = make_intent(
+            tool="topic_block_revise",
+            intent_type="followup_block",
+            template_hint="pie",
+            block_id="blk_fake",
+            normalized_question="红方各基地战备完好率饼图",
+            display_title="红方各基地战备完好率",
+        )
+        with patch.object(topic_api, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_api, "route_topic_intent", return_value=router_intent), \
+                patch.object(topic_api, "generate_sql",
+                             return_value={"ok": True, "sql": "SELECT 基地, 数值 FROM t", "error": ""}):
+            block, intent = topic_api._generate(
+                "换成饼图",
+                database_id="db_test",
+                database_name="测试库",
+                previous_block=previous_block,
+                previous_question="红方各基地战备完好率",
+                session_id="s1",
+            )
+        self.assertEqual(block["id"], "blk_prev")
+        self.assertEqual(block["type"], "pie")
+        self.assertEqual(intent["intentType"], "followup_block")
+        self.assertEqual(intent["targetBlockId"], "blk_prev")
+        self.assertEqual(intent["inheritedFromBlockId"], "blk_prev")
+        self.assertEqual(block["querySpec"]["sql"], "SELECT 基地, 数值 FROM t")
+
+    def test_revise_failure_keeps_card_without_new_block(self):
+        fake_ctx = FakeCtx()
+        previous_block = {
+            "id": "blk_prev",
+            "type": "bar",
+            "template": "bar",
+            "title": "红方各基地战备完好率",
+            "querySpec": {
+                "question": "红方各基地战备完好率",
+                "params": {"side": "red", "dimension": "base"},
+                "sql": "SELECT 1",
+            },
+        }
+        router_intent = make_intent(
+            tool="topic_block_revise", intent_type="followup_block",
+            normalized_question="红方各基地任务完成率",
+        )
+        with patch.object(topic_api, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_api, "route_topic_intent", return_value=router_intent), \
+                patch.object(topic_api, "generate_sql", return_value={"ok": False, "error": "模型不可用", "sql": ""}):
+            block, intent = topic_api._generate(
+                "改成任务完成率",
+                database_id="db_test",
+                database_name="测试库",
+                previous_block=previous_block,
+                previous_question="红方各基地战备完好率",
+                session_id="s1",
+            )
+        self.assertEqual(block["type"], "text")
+        self.assertEqual(intent["intentType"], "followup_failed")
+        self.assertEqual(intent["targetBlockId"], "blk_prev")
+        self.assertIn("原卡片保持不变", block["text"])
+
+    def test_load_conversation_state_tracks_last_touched_card(self):
+        block_a = {"id": "blk_a", "type": "bar", "title": "A"}
+        block_b = {"id": "blk_b", "type": "bar", "title": "B"}
+        revised_a = {"id": "blk_a", "type": "pie", "title": "A2"}
+        messages = [
+            {"role": "assistant", "content": "a", "sequenceNum": 1,
+             "metadata": json.dumps({"block": block_a}, ensure_ascii=False)},
+            {"role": "assistant", "content": "b", "sequenceNum": 2,
+             "metadata": json.dumps({"block": block_b}, ensure_ascii=False)},
+            {"role": "user", "content": "把A换成饼图", "sequenceNum": 3},
+            {"role": "assistant", "content": "已更新", "sequenceNum": 4,
+             "metadata": json.dumps({"block": revised_a}, ensure_ascii=False)},
+        ]
+        session = {"id": "c1", "title": "t", "extraData": ""}
+        with patch.object(topic_api.chat_client, "get_session",
+                          return_value={"success": True, "data": session}), \
+                patch.object(topic_api.chat_client, "get_messages",
+                             return_value={"success": True, "data": messages}):
+            conv, last_touched = topic_api._load_conversation_state("c1")
+        self.assertEqual(len(conv["blocks"]), 2)
+        self.assertEqual(next(b for b in conv["blocks"] if b["id"] == "blk_a")["type"], "pie")
+        self.assertEqual(last_touched, "blk_a")
+
+    def test_load_conversation_folds_map_layer_update_without_adding_layer(self):
+        map_block = {
+            "id": "blk_map", "type": "map", "template": "map", "title": "地图",
+            "geoPoints": [{"name": "A", "lng": 1, "lat": 2}],
+            "querySpec": {"sql": "SELECT 1"},
+        }
+        update_delta = topic_api.make_map_layer_update_delta(
+            "blk_map", "lyr_1",
+            {
+                "id": "lyr_new", "name": "更新层",
+                "geoPoints": [{"name": "B", "lng": 3, "lat": 4}],
+                "querySpec": {"sql": "SELECT 2"}, "rowCount": 1,
+            },
+            "更新层",
+        )
+        messages = [
+            {"role": "assistant", "content": "a1", "sequenceNum": 1,
+             "metadata": json.dumps({"block": map_block}, ensure_ascii=False)},
+            {"role": "assistant", "content": "a2", "sequenceNum": 2,
+             "metadata": json.dumps({"block": update_delta}, ensure_ascii=False)},
+        ]
+        session = {"id": "c1", "title": "t", "extraData": ""}
+        with patch.object(topic_api.chat_client, "get_session",
+                          return_value={"success": True, "data": session}), \
+                patch.object(topic_api.chat_client, "get_messages",
+                             return_value={"success": True, "data": messages}):
+            conv, last_touched = topic_api._load_conversation_state("c1")
+        self.assertEqual(last_touched, "blk_map")
+        self.assertEqual(len(conv["blocks"]), 1)
+        self.assertEqual(len(conv["blocks"][0]["layers"]), 1)
+        self.assertEqual(conv["blocks"][0]["layers"][0]["geoPoints"][0]["name"], "B")
+
+    def test_prepare_previous_block_uses_last_touched_not_tail(self):
+        conv = {
+            "blocks": [
+                {"id": "blk_a", "type": "bar", "title": "A"},
+                {"id": "blk_b", "type": "bar", "title": "B"},
+            ],
+            "messages": [{"role": "user", "content": "那饼图呢"}],
+        }
+        with patch.object(topic_api, "_load_conversation_state", return_value=(conv, "blk_a")):
+            block, question = topic_api._prepare_previous_block("c1")
+        self.assertEqual(block["id"], "blk_a")
+        self.assertEqual(question, "那饼图呢")
+
+    def test_clear_conv_block_overrides_removes_stale_snapshot_and_spec(self):
+        extra = {
+            "blockSnapshots": {"blk_1": {"id": "blk_1", "type": "bar"}, "blk_2": {"id": "blk_2"}},
+            "blockQuerySpecs": {"blk_1": {"querySpec": {"sql": "SELECT old"}}, "blk_2": {"querySpec": {"sql": "SELECT 2"}}},
+            "blockLayout": {"blk_1": {"x": 0, "y": 0, "w": 6, "h": 8}},
+        }
+        session = {"id": "c1", "title": "t", "extraData": json.dumps(extra, ensure_ascii=False)}
+        updated = {}
+
+        def fake_update_session(conv_id, extraData="", **kwargs):
+            updated["extraData"] = extraData
+            return {"success": True}
+
+        with patch.object(topic_api.chat_client, "get_session",
+                          return_value={"success": True, "data": session}), \
+                patch.object(topic_api.chat_client, "update_session", side_effect=fake_update_session):
+            topic_api._clear_conv_block_overrides("c1", "blk_1")
+        parsed = json.loads(updated["extraData"])
+        self.assertNotIn("blk_1", parsed["blockSnapshots"])
+        self.assertIn("blk_2", parsed["blockSnapshots"])
+        self.assertNotIn("blk_1", parsed["blockQuerySpecs"])
+        self.assertIn("blk_2", parsed["blockQuerySpecs"])
+        # 布局保留，修订后卡片位置不变
+        self.assertIn("blk_1", parsed["blockLayout"])
+
+    def test_ask_revision_replaces_card_and_clears_old_overrides(self):
+        session = {"id": "c1", "title": "t", "extraData": ""}
+        prev_block = {
+            "id": "blk_prev", "type": "bar", "template": "bar", "title": "旧标题",
+            "querySpec": {"question": "红方各基地战备完好率", "params": {"side": "red"}},
+        }
+        new_block = {
+            "id": "blk_prev", "type": "pie", "template": "pie", "title": "新标题",
+            "querySpec": {"question": "红方各基地战备完好率", "params": {"side": "red"}},
+        }
+        intent = {"intentType": "followup_block", "targetBlockId": "blk_prev", "inheritedFromBlockId": "blk_prev"}
+        with patch.object(topic_api.chat_client, "get_session", return_value={"success": True, "data": session}), \
+                patch.object(topic_api.chat_client, "get_last_seq", return_value=1), \
+                patch.object(topic_api, "_load_memory_for_session"), \
+                patch.object(topic_api, "_prepare_previous_block", return_value=(prev_block, "红方各基地战备完好率")), \
+                patch.object(topic_api, "_generate", return_value=(new_block, intent)), \
+                patch.object(topic_api, "_load_conversation", return_value={"blocks": [prev_block]}), \
+                patch.object(topic_api, "_clear_conv_block_overrides") as mock_clear, \
+                patch.object(topic_api, "_save_conv_snapshots") as mock_snap, \
+                patch.object(topic_api.chat_client, "add_message_batch",
+                             return_value={"success": True, "data": {"messages": [{"sequenceNum": 3}]}}):
+            topic_api._load_memory_for_session.return_value = topic_api.shared_memory.MemoryBundle()
+            res = asyncio.run(topic_api.ask_in_conversation("c1", topic_api.AskRequest(query="换成饼图")))
+        self.assertEqual(res["block"]["id"], "blk_prev")
+        self.assertEqual(res["block"]["type"], "pie")
+        self.assertEqual(res["reply"], "已更新卡片：新标题")
+        mock_clear.assert_called_once_with("c1", "blk_prev")
+        mock_snap.assert_not_called()
+
+    def test_ask_map_revision_updates_target_layer(self):
+        session = {"id": "c1", "title": "t", "extraData": ""}
+        prev_map = {
+            "id": "blk_map", "type": "map", "template": "map", "title": "地图",
+            "layers": [{
+                "id": "lyr_a", "name": "首层", "query": "红方船只分布",
+                "geoPoints": [{"name": "A", "lng": 1, "lat": 2}],
+                "querySpec": {"question": "红方船只分布"},
+            }],
+        }
+        new_map = {
+            "id": "blk_map", "type": "map", "template": "map", "title": "红方船只分布",
+            "geoPoints": [{"name": "B", "lng": 3, "lat": 4}],
+            "querySpec": {"question": "红方船只分布"},
+        }
+        intent = {"intentType": "followup_block", "targetBlockId": "blk_map", "inheritedFromBlockId": "blk_map"}
+        with patch.object(topic_api.chat_client, "get_session", return_value={"success": True, "data": session}), \
+                patch.object(topic_api.chat_client, "get_last_seq", return_value=1), \
+                patch.object(topic_api, "_load_memory_for_session"), \
+                patch.object(topic_api, "_prepare_previous_block", return_value=(prev_map, "红方船只分布")), \
+                patch.object(topic_api, "_generate", return_value=(new_map, intent)), \
+                patch.object(topic_api, "_load_conversation", return_value={"blocks": [prev_map]}), \
+                patch.object(topic_api, "_clear_conv_block_overrides") as mock_clear, \
+                patch.object(topic_api, "_save_conv_snapshots") as mock_snap, \
+                patch.object(topic_api.chat_client, "add_message_batch",
+                             return_value={"success": True, "data": {"messages": [{"sequenceNum": 3}]}}):
+            topic_api._load_memory_for_session.return_value = topic_api.shared_memory.MemoryBundle()
+            res = asyncio.run(topic_api.ask_in_conversation("c1", topic_api.AskRequest(query="只看红方")))
+        self.assertEqual(res["block"]["id"], "blk_map")
+        self.assertEqual(len(res["block"]["layers"]), 1)
+        self.assertEqual(res["block"]["layers"][0]["geoPoints"][0]["name"], "B")
+        self.assertEqual(res["block"]["layers"][0]["id"], "lyr_a")
+        self.assertIn("已更新地图卡片图层", res["reply"])
+        mock_clear.assert_called_once_with("c1", "blk_map")
+        mock_snap.assert_called_once()
 
 
 if __name__ == "__main__":

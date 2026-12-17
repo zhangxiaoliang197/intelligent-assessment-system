@@ -52,7 +52,28 @@ class TopicIntentRouterTest(unittest.TestCase):
         self.assertEqual(intent.side, "blue")
         self.assertEqual(intent.normalized_question, "蓝方各基地战备完好率")
         self.assertEqual(intent.display_title, "蓝方各基地战备完好率")
+        self.assertEqual(intent.block_id, "blk_1")
         self.assertEqual(intent.to_dict()["displayTitle"], "蓝方各基地战备完好率")
+
+    def test_revise_block_id_normalized_to_previous_block(self):
+        payload = {
+            "intent": "followup_block", "tool": "topic_block_revise",
+            "blockId": "blk_fake",
+            "normalizedQuestion": "红方各基地任务完成率",
+            "displayTitle": "红方各基地任务完成率",
+            "reason": "修改指标", "confidence": 0.9,
+        }
+        fake_llm = lambda system, user: json.dumps(payload, ensure_ascii=False)
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=fake_llm):
+            intent = router_mod.route_topic_intent(
+                "改成任务完成率", database_id="db_1", database_name="库",
+                previous_block={"id": "blk_real", "title": "红方各基地战备完好率"},
+                previous_question="红方各基地战备完好率",
+            )
+        self.assertEqual(intent.intent_type, "followup_block")
+        self.assertEqual(intent.tool, "topic_block_revise")
+        self.assertEqual(intent.block_id, "blk_real")
 
     def test_revise_without_previous_block_repaired_or_raises(self):
         bad = json.dumps({"tool": "topic_block_revise", "intent": "followup_block"})

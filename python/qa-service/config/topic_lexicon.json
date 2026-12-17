@@ -1,0 +1,55 @@
+{
+  "_readme": "文件定位：qa-service 专题定制模块的可选外部词表配置。作用：扩展或覆盖同义词组、轨迹关键词、分组维度词、起终点词与名称列词；内置默认词表在 topic_config.py 中定义，本文件可缺省或只保留需要覆盖的字段，列表类配置会与内置默认合并去重。",
+  "synonymGroups": [
+    ["轨迹", "航迹", "航线", "路线", "路径", "行程", "航程"],
+    ["订单", "运单", "单号"],
+    ["飞机", "航空器", "战机", "机型", "飞机编号"],
+    ["舰船", "船只", "船舶", "舰艇"],
+    ["侦察", "侦查", "探测"]
+  ],
+  "routeQueryKeywords": [
+    "轨迹", "航迹", "路线", "路径", "航线", "运送", "运输",
+    "行程", "运单", "起点", "终点", "发货", "收货"
+  ],
+  "dimensionKeywords": {
+    "date": ["日期", "每天", "每日", "逐日", "趋势", "走势", "变化", "时间"],
+    "type": ["类型", "类别", "种类", "型号", "机型", "机种", "品类", "品种"],
+    "base": ["基地", "机场", "区域", "地区", "城市", "站点", "门店"]
+  },
+  "geo": {
+    "lngTokens": ["lng", "lon", "long", "longitude"],
+    "latTokens": ["lat", "latitude"],
+    "lngWords": ["经度"],
+    "latWords": ["纬度"],
+    "destHints": ["终点", "目的", "收货", "配送", "dest", "receiver", "customer"],
+    "originHints": ["起点", "出发", "发货", "origin", "start", "seller"]
+  },
+  "nameColumns": ["name", "名称", "title", "标题", "label", "标签"],
+  "nameWords": ["city", "城市", "名称", "站点", "name", "地点", "地址", "标签", "title", "label"],
+  "route": {
+    "groupRoles": [
+      "trackgroup", "track_group", "group", "pathgroup", "path_group",
+      "routegroup", "route_group", "track", "path", "route"
+    ],
+    "groupSubjectTokens": [
+      "track", "order", "route", "path", "trip", "shipment", "waybill", "express",
+      "delivery", "flight", "aircraft", "vehicle", "vessel", "ship", "train",
+      "task", "mission", "patrol", "plan", "batch"
+    ],
+    "groupSubjectWords": [
+      "轨迹", "航迹", "订单", "路线", "路径", "行程", "运单", "航班",
+      "车次", "架次", "任务", "批次", "运输"
+    ],
+    "groupSuffixTokens": ["id", "no", "code", "num", "number", "key", "sn"],
+    "groupSuffixWords": ["编号", "编码", "单号", "序号"],
+    "seqFirstTokens": [
+      "seq", "sequence", "seqno", "seq_no", "pointindex", "point_index",
+      "idx", "index", "step", "sort", "sortno", "sort_no"
+    ],
+    "seqWords": ["序号", "顺序", "次序"],
+    "timeTokens": ["time", "date", "timestamp", "ts", "datetime"],
+    "timeWords": ["时间", "日期"],
+    "pointStartWords": ["起点", "起始", "出发", "发货", "起运", "origin", "start", "begin", "source"],
+    "pointEndWords": ["终点", "到达", "目的", "收货", "送达", "dest", "end", "target", "finish"]
+  }
+}

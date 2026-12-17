@@ -28,13 +28,19 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import chat_client
 from agents import conversation_memory as shared_memory
-from agents.session_context import project_topic_block, _parse_metadata
+from agents.session_context import fit_projection_json, project_topic_block, _parse_metadata
+import topic_config
+import topic_sql_harness
 from topic_datasource import (
     TopicDataContext,
     TopicDataError,
     column_semantics,
+    enum_values_for,
+    find_table_schema,
     resolve_context,
+    role_field_details,
     role_fields_map,
+    wrap_query_with_limit,
 )
 from topic_block_detail import build_block_detail, extract_sql_tables, save_custom_sql
 from topic_intent_router import TopicIntent, route_topic_intent
@@ -42,19 +48,25 @@ from topic_map_layers import (
     append_layer_to_map,
     make_layer_from_block,
     make_map_layer_delta,
+    make_map_layer_update_delta,
     map_block_from_layer,
     normalize_map_block,
+    replace_layer_in_map,
     slim_map_block,
 )
 from topic_refresh import apply_query_result, compute_block_hash, refresh_block
 from topic_result_infer import MAP_DEGRADE_HINT
 from topic_result_infer import (
+    TRUNCATED_REASON_ROW_LIMIT,
+    TRUNCATED_REASON_SOURCE,
     choose_template as _choose_template,
+    choose_template_with_hint as _choose_template_with_hint,
     infer_generated_result as _infer_generated_result,
     make_result_title as _make_result_title,
+    resolve_row_limit,
 )
 from topic_sql_generator import _load_llm_config as _load_sql_llm_config
-from topic_sql_generator import _post_llm, generate_sql
+from topic_sql_generator import _post_llm, _query_tokens, generate_sql
 
 logger = logging.getLogger("topic.api")
 
@@ -74,22 +86,26 @@ CHART_KEYWORDS: list[tuple[str, list[str]]] = [
 ]
 RANKING_WORDS = ("最多", "最少", "最高", "最低", "最差", "最好", "最强", "最弱",
                  "排名", "排序", "前几", "谁最", "哪个基地最", "最紧张", "最短",
-                 "最不足", "最严重", "排行", "哪个最")
+                 "最不足", "最严重", "排行", "哪个最", "最长", "最远")
 ASC_WORDS = ("最紧张", "最少", "最低", "最差", "最弱", "最短", "最不足")
+_CN_DIGITS = {
+    "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
 CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
           "六": 6, "七": 7, "八": 8, "九": 9, "十": 10, "两": 2}
-TOP_N_RE = re.compile(r"前\s*([0-9]+|[一二三四五六七八九十两])\s*(?:个|名|项|位|类|种|条)?")
+TOP_N_RE = re.compile(r"前\s*([0-9]+|[零一二三四五六七八九十百千两]+)\s*(?:个|名|项|位|类|种|条)?")
+# 排名类问法中没有"前N"时的数量词兜底（如"距离最长的十个订单"）
+TOP_N_RANK_RE = re.compile(r"([0-9]+|[零一二三四五六七八九十百千两]+)\s*(?:个|条|笔|名|项|位)")
+# “按 X 筛选/过滤/切换”类问法：交互式筛选线索（如“按红蓝筛选”“按南北地区筛选”）
+_FILTER_SWITCH_RE = re.compile(r"按.{1,12}(?:筛选|过滤|切换)|筛选(?:查看|切换)|切换(?:查看|筛选)")
+# 仅保留真正无法由只读查询完成的能力提示；均值/同比等可由 SQL 表达的能力不再阻断
 UNSUPPORTED_RULES: list[tuple[str, list[str]]] = [
-    ("时间范围过滤", ["之后", "之前", "以后", "以前", "以来", "截至", "截止", "最近", "过去"]),
-    ("按具体机型筛选", ["j-20", "j-16", "j-10", "f-35", "f-16", "h-6k", "kj-500", "歼-20", "歼-16", "歼-10"]),
-    ("统计聚合（标准差/同比/环比等）", ["标准差", "方差", "中位数", "同比", "环比", "增长率", "均值", "平均值", "求和", "总计", "累计"]),
+    ("导出数据文件", ["导出数据", "导出文件", "下载数据", "下载文件", "另存", "保存为", "生成csv", "生成 excel", "生成excel", "生成csv文件"]),
+    ("修改或写入数据", ["插入数据", "更新数据", "删除数据", "写入数据", "建表", "改表", "删表"]),
 ]
 CHAT_WORDS = ("你好", "您好", "谢谢", "在吗", "再见", "你是谁", "你能做什么", "怎么用", "帮助")
-DIM_KEYWORDS: list[tuple[str, list[str]]] = [
-    ("type", ["机型", "机种", "型号", "j-20", "j-16", "j-10", "f-35", "f-16", "按飞机"]),
-    ("date", ["日期", "每天", "每日", "逐日", "趋势", "走势", "变化", "时间"]),
-    ("base", ["基地", "机场", "各场站"]),
-]
 SIDE_LABELS = {"red": "红方", "blue": "蓝方", "both": "红蓝双方"}
 
 
@@ -108,8 +124,6 @@ def _detect_side_explicit(query: str) -> str | None:
         return "blue"
     if red_hit:
         return "red"
-    if "对比" in query:
-        return "both"
     return None
 
 
@@ -118,16 +132,29 @@ def _detect_side(query: str) -> str:
     return _detect_side_explicit(query) or ""
 
 
+def _dimension_keywords() -> dict[str, list[str]]:
+    """分组维度提示词表来自可配置词表，避免把特定业务词写死在规则层。"""
+    raw = topic_config.get_lexicon().get("dimensionKeywords")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(key): [str(w) for w in words if str(w).strip()]
+        for key, words in raw.items()
+        if isinstance(words, list)
+    }
+
+
 def _detect_dimension_explicit(query: str) -> str | None:
-    q = query.lower()
-    for key, words in DIM_KEYWORDS:
-        if any(w in q for w in words):
+    q = str(query or "").lower()
+    for key, words in _dimension_keywords().items():
+        if any(w.lower() in q for w in words):
             return key
     return None
 
 
 def _detect_dimension(query: str) -> str:
-    return _detect_dimension_explicit(query) or "base"
+    """规则层仅做可能的维度线索提示，未命中返回空串，不再默认 base。"""
+    return _detect_dimension_explicit(query) or ""
 
 
 def _detect_template_hint(query: str) -> str | None:
@@ -142,13 +169,50 @@ def _asks_ranking(query: str) -> bool:
     return any(word in query for word in RANKING_WORDS)
 
 
-def _top_n(query: str) -> int | None:
-    match = TOP_N_RE.search(query or "")
+def _parse_count_token(token: str) -> int:
+    """解析数量词：支持阿拉伯数字与多字中文数字（如 20、二十、一百五十）。"""
+    text = str(token or "").strip()
+    if not text:
+        return 0
+    if text.isdigit():
+        return int(text)
+    total = 0
+    pending = 0
+    for char in text:
+        if char in _CN_DIGITS:
+            pending = _CN_DIGITS[char]
+        elif char in _CN_UNITS:
+            unit = _CN_UNITS[char]
+            if pending == 0:
+                pending = 1
+            total += pending * unit
+            pending = 0
+        else:
+            return 0
+    return total + pending
+
+
+def _top_n_detail(query: str) -> tuple[int | None, bool]:
+    """解析规则兜底 topN，返回 (数量, 是否被上限截断)；超过上限按上限截断而非丢弃。"""
+    text = query or ""
+    match = TOP_N_RE.search(text)
+    if not match and any(word in text for word in RANKING_WORDS):
+        # 排名类问法没有"前N"时，用数量词兜底（如"距离最长的十个订单"）
+        match = TOP_N_RANK_RE.search(text)
     if not match:
-        return None
-    token = match.group(1)
-    value = int(token) if token.isdigit() else CN_NUM.get(token, 0)
-    return value if 1 <= value <= 20 else None
+        return None, False
+    value = _parse_count_token(match.group(1))
+    if value < 1:
+        return None, False
+    top_max = max(1, int(topic_config.TOPIC_TOP_N_MAX))
+    if value > top_max:
+        logger.info("规则解析 topN=%s 超过上限 %s，已按上限截断", value, top_max)
+        return top_max, True
+    return value, False
+
+
+def _top_n(query: str) -> int | None:
+    return _top_n_detail(query)[0]
 
 
 def _unsupported_notes(query: str, intent: dict[str, Any]) -> list[str]:
@@ -239,9 +303,13 @@ def _assemble_block(
     intent: dict[str, Any],
     query_spec: dict[str, Any],
     source_suffix: str = "",
+    block_id: str = "",
 ) -> dict[str, Any]:
-    """把查询结果组装为板块并写入 querySpec、dataHash、意图信息。"""
-    block_id = f"blk_{uuid.uuid4().hex[:8]}"
+    """把查询结果组装为板块并写入 querySpec、dataHash、意图信息。
+
+    传入 block_id 时沿用该 id（追问修订原地更新原卡片），否则生成新的卡片 id。
+    """
+    block_id = str(block_id or "").strip() or f"blk_{uuid.uuid4().hex[:8]}"
     title = result.get("title") or _make_result_title(query)
     source = f"业务库 · {ctx.database_name}" + (f" · {source_suffix}" if source_suffix else "")
     base: dict[str, Any] = {
@@ -330,16 +398,34 @@ def _assemble_block(
 
 def _memory_prompt_text(memory_bundle: Any, previous_block: dict[str, Any] | None,
                         previous_question: str) -> str:
+    """组装 SQL 生成使用的会话上下文：按字段预算裁剪并带截断标记，避免整串硬切。"""
     parts: list[str] = []
     if memory_bundle is not None:
         prompt_text = memory_bundle.to_prompt_text() if hasattr(memory_bundle, "to_prompt_text") else ""
         if prompt_text:
-            parts.append(prompt_text)
-    projection = project_topic_block(previous_block)
+            parts.append(topic_config.clip_text(
+                prompt_text, topic_config.TOPIC_ROUTER_MEMORY_MAX_CHARS, label="SQL会话记忆",
+            ))
+    projection = project_topic_block(
+        previous_block,
+        max_rows=3,
+        sql_max_chars=int(topic_config.TOPIC_ROUTER_PREVIOUS_SQL_MAX_CHARS),
+        max_columns=int(topic_config.TOPIC_ROUTER_PREVIOUS_MAX_COLUMNS),
+    )
     if projection:
-        parts.append("【上一轮板块】\n" + json.dumps(projection, ensure_ascii=False)[:1500])
+        projection_text = fit_projection_json(
+            projection, int(topic_config.TOPIC_ROUTER_PREVIOUS_MAX_CHARS),
+        )
+        parts.append("【上一轮板块】\n" + projection_text)
     if previous_question:
-        parts.append("【上一轮问题】" + previous_question[:200])
+        parts.append(
+            "【上一轮问题】"
+            + topic_config.clip_text(
+                previous_question,
+                topic_config.TOPIC_PREVIOUS_QUESTION_MAX_CHARS,
+                label="上一轮问题",
+            )
+        )
     return "\n\n".join(parts)
 
 
@@ -374,8 +460,297 @@ def _execute_meta(
     return {"rows": rows, "columns": [], "truncated": False}
 
 
+def _faction_uses_red_blue(details: list[dict[str, Any]]) -> bool:
+    """判断阵营字段的注释/含义/值映射是否包含红方/蓝方，只有包含时才使用红蓝描述。"""
+    for detail in details:
+        texts = [
+            str(detail.get("comment") or ""),
+            str(detail.get("annotation") or ""),
+            str(detail.get("businessMeaning") or ""),
+        ]
+        for semantic_key in ("semantic", "tableSemantic"):
+            semantic = detail.get(semantic_key)
+            if isinstance(semantic, dict) and semantic.get("valueStyles"):
+                try:
+                    texts.append(json.dumps(semantic.get("valueStyles"), ensure_ascii=False))
+                except (TypeError, ValueError):
+                    texts.append(str(semantic.get("valueStyles")))
+        joined = " ".join(texts)
+        if "红方" in joined or "蓝方" in joined:
+            return True
+    return False
+
+
+def _join_field_names(details: list[dict[str, Any]]) -> str:
+    """拼接角色字段提示，按配置上限截取，预算内尽量展示全部字段。"""
+    limit = max(1, int(topic_config.TOPIC_PARAM_FIELD_LIMIT))
+    texts = []
+    for detail in details[:limit]:
+        name = str(detail.get("name") or "").strip()
+        table = str(detail.get("table") or "").strip()
+        if not name:
+            continue
+        texts.append(f"{name}({table})" if table else name)
+    return "、".join(texts)
+
+
+# ─────────────────────────── 交互式筛选 ───────────────────────────
+
+# 阵营类筛选描述词：命中时优先匹配 faction 角色字段（faction 是系统级语义角色，非业务硬编码）
+_FACTION_FILTER_WORDS = ("阵营", "红蓝", "红方", "蓝方", "敌我", "敌方", "我方", "双方")
+
+
+def _match_filter_field(
+    ctx: TopicDataContext,
+    filter_text: str,
+    tables: list[str] | None = None,
+) -> tuple[Any, str] | None:
+    """按筛选描述文案在语义索引中匹配最合适的筛选字段。
+
+    Args:
+        tables: 限定的候选表名列表（通常是本次 SQL 实际涉及的表）；
+            传入时只在这些表内匹配，避免跨表串字段；为 None 时在全部已登记表中匹配。
+
+    匹配依据：问题切词与字段名/注释/注解/业务含义的命中长度加权；
+    筛选描述命中阵营类词汇时对 faction 角色字段加权。找不到时返回 None。
+    """
+    try:
+        index = ctx.index()
+    except Exception:  # noqa: BLE001
+        return None
+    tokens = _query_tokens(filter_text)
+    want_faction = any(w in str(filter_text or "") for w in _FACTION_FILTER_WORDS)
+    if not tokens and not want_faction:
+        return None
+    if tables is not None:
+        scoped: list[Any] = []
+        for name in tables:
+            schema = find_table_schema(index, name)
+            if schema is not None:
+                scoped.append(schema)
+        candidate_tables = scoped
+    else:
+        candidate_tables = list(getattr(index, "tables", None) or [])
+    if not candidate_tables:
+        return None
+    best: Any = None
+    best_table = ""
+    best_score = 0.0
+    for table in candidate_tables:
+        for f in getattr(table, "fields", None) or []:
+            text = " ".join([
+                str(getattr(f, "name", "") or ""),
+                str(getattr(f, "comment", "") or ""),
+                str(getattr(f, "annotation", "") or ""),
+                str(getattr(f, "business_meaning", "") or ""),
+            ]).lower()
+            score = sum(float(len(t)) for t in tokens if t and t in text)
+            if str(getattr(f, "role", "") or "") == "faction" and (score > 0 or want_faction):
+                # 阵营角色加成：仅在问题词命中该字段或筛选描述指向阵营时生效
+                score += 2.0 + (2.0 if want_faction else 0.0)
+            if score > best_score:
+                best, best_table, best_score = f, str(getattr(table, "table_name", "") or ""), score
+    if best is None or best_score < 2.0:
+        return None
+    return best, best_table
+
+
+def _distinct_from_rows(rows: list[dict[str, Any]], column: str) -> list[str]:
+    """提取结果行中某列的去重取值（保持出现顺序，剔除空值）。"""
+    values: list[str] = []
+    seen: set[str] = set()
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        raw = row.get(column)
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        values.append(text)
+    return values
+
+
+def _db_distinct_values(ctx: TopicDataContext, table_name: str, column: str, limit: int = 7) -> list[str]:
+    """对筛选字段执行数据库 distinct 兜底查询，取前 limit 个非空取值。"""
+    if not table_name or not column:
+        return []
+    sql = wrap_query_with_limit(ctx.dialect, f"SELECT DISTINCT {column} FROM {table_name}", limit)
+    try:
+        rows = ctx.execute(sql, timeout=max(1, int(topic_config.TOPIC_SQL_EXEC_TIMEOUT)))
+    except TopicDataError as exc:
+        logger.warning("交互式筛选 distinct 兜底查询失败: table=%s, column=%s, err=%s", table_name, column, exc)
+        return []
+    return _distinct_from_rows(rows or [], column)[:limit]
+
+
+def _zero_row_diagnosis(ctx: TopicDataContext, sql: str) -> str:
+    """0 行结果诊断：委托 Harness 检查 WHERE 比较列的真实取值并生成修复反馈。"""
+    return topic_sql_harness.zero_row_diagnosis(ctx, sql)
+
+
+def _field_label(field: Any, fallback: str = "") -> str:
+    """取筛选控件展示名：优先字段注释/含义的第一段文字，退回筛选描述或列名。"""
+    for text in (str(getattr(field, "comment", "") or ""),
+                 str(getattr(field, "business_meaning", "") or ""),
+                 str(getattr(field, "annotation", "") or "")):
+        text = text.strip()
+        if not text:
+            continue
+        seg = re.split(r"[（(：:，,。；;（）\s]", text)[0].strip()
+        if seg:
+            return seg[:12]
+    return (fallback or str(getattr(field, "name", "") or ""))[:12]
+
+
+def _row_columns_of(raw_rows: list[dict[str, Any]]) -> list[str]:
+    """取结果行的列名列表（保持首行字段顺序）。"""
+    if raw_rows and isinstance(raw_rows[0], dict):
+        return [str(k) for k in raw_rows[0].keys()]
+    return []
+
+
+def _find_result_column_by_name(row_columns: list[str], name: str) -> str:
+    """按字段名在结果列中查找同名/同大小写列。"""
+    target = str(name or "").strip().lower()
+    if not target:
+        return ""
+    for col in row_columns:
+        if col.strip().lower() == target:
+            return col
+    return ""
+
+
+def _find_result_column_by_values(
+    row_columns: list[str],
+    row_value_map: dict[str, list[str]],
+    field_values: list[str],
+) -> str:
+    """按真实取值集合匹配结果列：列的去重值能对上字段枚举值时认为该列是对应筛选列。
+
+    用于 SQL 对字段起别名（如 side AS 阵营）后仍能定位结果列。
+    """
+    allowed = {str(v).strip().lower() for v in (field_values or []) if str(v).strip()}
+    if not allowed:
+        return ""
+    for col in row_columns:
+        values = row_value_map.get(col) or []
+        if not values or len(values) > 30:
+            continue
+        low_values = {str(v).strip().lower() for v in values}
+        if low_values & allowed:
+            return col
+    return ""
+
+
+def _infer_interactive_filter(
+    ctx: TopicDataContext,
+    params: dict[str, Any],
+    raw_rows: list[dict[str, Any]],
+    sql_tables: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """构建卡片交互式筛选配置；无法确定筛选字段或候选值时返回 None。
+
+    字段识别以本次 SQL 涉及的表 + 结果列为准：
+      1. 先在 SQL 涉及的表内匹配筛选语义字段；
+      2. 字段名与结果列同名 → 直接命中；不同名（别名/中文别名）→ 用字段真实取值集合匹配结果列；
+      3. 结果列命中 → field 使用结果列名、localFilter=True、options 直接取结果行去重值（零 LLM 调用）；
+      4. 结果行不含筛选列 → 走重查路径，options 取真实枚举值/值映射/数据库 distinct。
+    """
+    if not params.get("filterInteractive"):
+        return None
+    filter_text = str(params.get("filter") or "").strip()
+    router_options = [str(x).strip() for x in (params.get("filterOptions") or []) if str(x).strip()]
+    row_columns = _row_columns_of(raw_rows)
+    row_value_map = {col: _distinct_from_rows(raw_rows, col) for col in row_columns}
+    matched = _match_filter_field(ctx, filter_text, tables=sql_tables) if filter_text else None
+    matched_field, matched_table = (matched if matched else (None, ""))
+    actual_column = ""
+    if matched_field is not None:
+        col_name = str(getattr(matched_field, "name", "") or "").strip()
+        actual_column = _find_result_column_by_name(row_columns, col_name)
+        if not actual_column and col_name:
+            try:
+                field_values = enum_values_for(ctx, matched_table, col_name)
+            except Exception:  # noqa: BLE001
+                field_values = []
+            if field_values:
+                actual_column = _find_result_column_by_values(row_columns, row_value_map, field_values)
+    if not matched_field and filter_text:
+        # 自定义 SQL 等场景语义未命中时：按筛选描述直接匹配结果列名
+        tokens = _query_tokens(filter_text)
+        best_col, best_score = "", 0.0
+        for col in row_columns:
+            text = col.lower()
+            score = sum(float(len(t)) for t in tokens if t and t in text)
+            if score > best_score:
+                best_col, best_score = col, score
+        if best_col and best_score >= 2.0:
+            values = row_value_map.get(best_col) or []
+            if 1 <= len(values) <= 6:
+                actual_column = best_col
+    if actual_column:
+        row_values = row_value_map.get(actual_column) or []
+        if not row_values:
+            return None
+        options = list(row_values)
+        if router_options and set(router_options) <= set(row_values):
+            # 路由候选顺序与真实数据一致时保持其顺序，其余取值补在后面
+            options = router_options + [v for v in row_values if v not in router_options]
+        options = options[:6]
+        label = (
+            _field_label(matched_field, filter_text or actual_column)
+            if matched_field is not None
+            else (filter_text or actual_column)[:12]
+        )
+        return {
+            "field": actual_column,
+            "label": label,
+            "options": [{"label": v, "value": v} for v in options],
+            "current": "",
+            "localFilter": True,
+            "moreValues": len(row_values) > len(options),
+        }
+    # 结果行不含筛选列：走重查路径，候选值来自数据库真实枚举取值
+    if matched_field is None:
+        logger.info("交互式筛选未匹配到筛选字段，退化为普通卡片: filter=%s", filter_text)
+        return None
+    column = str(getattr(matched_field, "name", "") or "").strip()
+    if not column:
+        return None
+    options: list[str] = []
+    try:
+        options = enum_values_for(ctx, matched_table, column)[:6]
+    except Exception:  # noqa: BLE001
+        options = []
+    if not options:
+        semantic = getattr(matched_field, "semantic", None)
+        styles = semantic.get("valueStyles") if isinstance(semantic, dict) else None
+        if isinstance(styles, dict) and styles:
+            options = [str(k).strip() for k in styles.keys() if str(k).strip()][:6]
+    if not options and router_options:
+        options = router_options[:6]
+    if not options and matched_table:
+        options = _db_distinct_values(ctx, matched_table, column)[:6]
+    if not options:
+        logger.info(
+            "交互式筛选候选值为空，退化为普通卡片: column=%s, table=%s", column, matched_table,
+        )
+        return None
+    return {
+        "field": column,
+        "label": _field_label(matched_field, filter_text),
+        "options": [{"label": v, "value": v} for v in options],
+        "current": "",
+        "localFilter": False,
+        "moreValues": False,
+    }
+
+
 def _build_param_context(ctx: TopicDataContext, params: dict[str, Any]) -> str:
-    """根据路由参数与数据源字段角色生成过滤/分组/排序提示，避免对无阵营字段的业务库强塞条件。"""
+    """根据路由参数与数据源字段角色生成过滤/分组/排序提示，不硬套红蓝等业务词。"""
     parts: list[str] = []
     try:
         index = ctx.index()
@@ -384,24 +759,48 @@ def _build_param_context(ctx: TopicDataContext, params: dict[str, Any]) -> str:
     if index is None:
         return ""
     side = str(params.get("side") or "").strip().lower()
-    if side in ("red", "blue", "both"):
-        faction_fields = role_fields_map(index, "faction")
-        if faction_fields:
-            field_text = "、".join(
-                f"{name}({table})" if table else name
-                for name, table in list(faction_fields.items())[:3]
-            )
-            side_text = {"red": "只保留红方（我方/红军）", "blue": "只保留蓝方（敌方/蓝军）", "both": "红蓝双方都要"}.get(side, "")
-            parts.append(f"阵营筛选：{side_text}，使用阵营字段：{field_text}。")
-    dimension = str(params.get("dimension") or "base").strip().lower()
+    filter_text = str(params.get("filter") or "").strip()
+    if params.get("filterInteractive"):
+        # 交互式筛选约束：SQL 不能把筛选值写死为单值，否则切换时无数据可切
+        # 具体筛选列名与取值由表结构事实清单（FactSheet）和结构校验保证，不在此处猜测
+        parts.append(
+            "交互式筛选：SQL 必须包含用户要求的筛选维度列（聚合统计时按该列一起分组），"
+            "不要把筛选值写死为单一取值，保留各取值的完整数据供前端切换筛选；"
+            "筛选列取值必须使用表结构中标注的真实取值。"
+        )
+    faction_details = role_field_details(index, "faction")
+    faction_text = _join_field_names(faction_details)
+    if side in ("red", "blue", "both") and faction_details:
+        if _faction_uses_red_blue(faction_details):
+            side_text = {
+                "red": "只保留红方（我方/红军）",
+                "blue": "只保留蓝方（敌方/蓝军）",
+                "both": "红蓝双方都要",
+            }.get(side, "")
+            parts.append(f"阵营筛选：{side_text}，使用阵营字段：{faction_text}。")
+        else:
+            # 字段语义不包含红蓝词时，不硬套红蓝描述，只转述为通用取值筛选
+            parts.append(f"筛选条件：按字段 {faction_text} 筛选符合问题要求的记录。")
+    if filter_text:
+        if faction_details:
+            parts.append(f"筛选条件：按字段 {faction_text} 筛选符合“{filter_text}”的记录。")
+        else:
+            parts.append(f"筛选条件：{filter_text}，请使用数据集中含义匹配的字段进行过滤。")
+    dimension = str(params.get("dimension") or "").strip().lower()
     if dimension == "date":
         time_fields = role_fields_map(index, "time")
         if time_fields:
             field_text = "、".join(
                 f"{name}({table})" if table else name
-                for name, table in list(time_fields.items())[:3]
+                for name, table in list(time_fields.items())[: max(1, int(topic_config.TOPIC_PARAM_FIELD_LIMIT))]
             )
             parts.append(f"分组维度：按时间分组统计，使用时间字段：{field_text}。")
+    elif dimension:
+        dimension_label = {
+            "base": "实体地点/区域/站点等同类维度",
+            "type": "类型/类别/品类等同类维度",
+        }.get(dimension, dimension)
+        parts.append(f"分组维度：按用户维度分组：{dimension_label}，优先使用同名字段或含义匹配的字段。")
     top_n_raw = params.get("topN") if params.get("topN") is not None else params.get("top_n")
     top_n: int | None = None
     if isinstance(top_n_raw, int):
@@ -432,13 +831,26 @@ def _generate_via_sql(
     title_question: str = "",
     session_id: str = "",
     log: bool = True,
+    target_block_id: str = "",
 ) -> tuple[dict[str, Any] | None, str]:
     memory_text = _memory_prompt_text(memory_bundle, previous_block, previous_question)
-    extra = json.dumps(project_topic_block(previous_block), ensure_ascii=False) if previous_block else ""
+    previous_projection = project_topic_block(
+        previous_block,
+        max_rows=3,
+        sql_max_chars=int(topic_config.TOPIC_ROUTER_PREVIOUS_SQL_MAX_CHARS),
+        max_columns=int(topic_config.TOPIC_ROUTER_PREVIOUS_MAX_COLUMNS),
+    )
+    extra = fit_projection_json(
+        previous_projection, int(topic_config.TOPIC_SQL_EXTRA_MAX_CHARS),
+    ) if previous_block else ""
     param_context = _build_param_context(ctx, params)
-    max_attempts = 2
+    max_attempts = max(1, int(topic_config.TOPIC_SQL_MAX_ATTEMPTS))
+    exec_timeout = max(1, int(topic_config.TOPIC_SQL_EXEC_TIMEOUT))
+    chart_hint = explicit_template or params.get("template")
+    row_limit = resolve_row_limit(chart_hint, params)
     last_error = ""
     last_note = ""
+    last_sql = ""
     sql = ""
     raw_rows: list[dict[str, Any]] | None = None
     result: dict[str, Any] | None = None
@@ -448,26 +860,41 @@ def _generate_via_sql(
             question,
             ctx,
             memory_text=memory_text,
-            chart_hint=explicit_template or params.get("template"),
+            chart_hint=chart_hint,
             previous_error=last_error,
+            previous_sql=last_sql,
             previous_note=last_note,
             extra_context=extra,
             param_context=param_context,
+            max_rows=row_limit,
         )
         if not gen.get("ok"):
             last_error = str(gen.get("error") or "生成 SQL 失败")
+            prev_sql = str(gen.get("sql") or "").strip()
+            if prev_sql:
+                last_sql = prev_sql
             last_note = ""
             if log:
                 logger.info(
                     "专题 SQL 生成失败: session=%s, attempt=%s, error=%s",
                     session_id, attempt, last_error[:300],
                 )
+            if gen.get("fatal"):
+                # 结构校验两轮修复仍不通过：直接报错，不再继续外层重试
+                if log:
+                    logger.warning(
+                        "专题 SQL 结构校验修复失败，终止生成: session=%s, error=%s",
+                        session_id, last_error[:500],
+                    )
+                return None, last_error
             continue
         sql = str(gen.get("sql") or "")
         try:
-            exec_meta = _execute_meta(ctx, sql, timeout=30)
+            exec_meta = _execute_meta(ctx, sql, timeout=exec_timeout)
         except TopicDataError as exc:
+            # 执行失败时同样回传上一轮 SQL，帮助模型定位失败语句
             last_error = str(exc)
+            last_sql = sql
             raw_rows = None
             last_note = ""
             if log:
@@ -483,12 +910,46 @@ def _generate_via_sql(
             raw_rows,
             explicit_template,
             question,
+            max_rows=row_limit,
             column_roles=roles,
             column_meanings=meanings,
             column_types=types,
         )
+        result["maxRows"] = row_limit
         if source_truncated:
             result["truncated"] = True
+            result["truncatedLimit"] = row_limit
+            if not result.get("truncatedReason"):
+                result["truncatedReason"] = TRUNCATED_REASON_SOURCE
+        # 普通 0 行结果：多为 WHERE 常量取值与实际数据不匹配（如 red/blue vs 红方/蓝方）或臆测编号常量，
+        # 带诊断反馈修复重试；重试后仍为 0 行则按“暂无数据”展示
+        if (
+            not result.get("rows")
+            and not result.get("geo_points")
+            and result.get("result_kind") != "geo"
+            and attempt < max_attempts
+        ):
+            diagnosis = _zero_row_diagnosis(ctx, sql)
+            base_note = (
+                "上一次 SQL 执行成功但返回 0 行数据，很可能是 WHERE 条件中的常量取值与数据库实际存储值不一致。"
+                "请根据诊断信息重写 WHERE 条件：描述性中文取值（如红方/蓝方）必须改为列的实际存储值；"
+                "没有可靠依据的常量条件（如编号、ID、案例号）请直接去掉，禁止臆测。"
+            )
+            last_error = ""
+            last_sql = sql
+            last_note = (
+                f"{base_note}诊断：{diagnosis}"
+                if diagnosis
+                else f"{base_note}（未能取得列取值诊断，请先简化过滤条件验证数据是否存在）"
+            )
+            raw_rows = None
+            result = None
+            if log:
+                logger.info(
+                    "专题查询返回 0 行，触发 SQL 修复重试: session=%s, attempt=%s, diagnosis=%s",
+                    session_id, attempt, diagnosis[:200],
+                )
+            continue
         # 目标是地图却未识别到经纬度列（多为对坐标做了聚合），带反馈再修复一次 SQL
         if (
             explicit_template == "map"
@@ -509,6 +970,7 @@ def _generate_via_sql(
                 )
             raw_rows = None
             result = None
+            last_sql = sql
             sql = ""
             continue
         break
@@ -521,7 +983,9 @@ def _generate_via_sql(
         return None, last_error or "SQL 生成或执行失败"
     # 卡片标题取用户原始提问并按自然断句裁剪，不直接使用大模型补全/改写后的长问题
     result["title"] = _make_result_title(title_question or query or question)
-    template = _choose_template(result, explicit_template, str(params.get("dimension") or "base"))
+    template, template_hint_note = _choose_template_with_hint(
+        result, explicit_template, str(params.get("dimension") or ""),
+    )
     degrade_hint = ""
     if explicit_template == "map" and result.get("result_kind") != "geo":
         # 修复重试后仍拿不到坐标：按表格展示明细并提示原因，不再静默退化成条形图
@@ -529,6 +993,8 @@ def _generate_via_sql(
         degrade_hint = MAP_DEGRADE_HINT
     elif result.get("result_kind") == "list" and template not in ("table", "bar", "line", "pie"):
         template = "table"
+    elif template_hint_note:
+        degrade_hint = template_hint_note
     # 以最终选定模板为准，避免 apply_query_result 使用推断阶段旧模板导致卡片类型与 resultMapping 不一致
     result["forced_template"] = template
     intent = dict(intent)
@@ -542,6 +1008,24 @@ def _generate_via_sql(
         template=template,
         title=str(result.get("title") or ""),
     )
+    # 交互式筛选：候选值推断成功时写入 querySpec，失败则退化为普通卡片
+    try:
+        sql_tables = extract_sql_tables(sql, ctx.index())
+    except Exception:  # noqa: BLE001
+        sql_tables = []
+    interactive_filter = _infer_interactive_filter(ctx, params, raw_rows, sql_tables=sql_tables)
+    if interactive_filter:
+        query_spec["interactiveFilter"] = interactive_filter
+        intent["filterInteractive"] = True
+        intent["filterOptions"] = [o["value"] for o in interactive_filter["options"]]
+        logger.info(
+            "交互式筛选配置完成: session=%s, field=%s, options=%s, localFilter=%s",
+            session_id, interactive_filter["field"],
+            [o["value"] for o in interactive_filter["options"]],
+            interactive_filter["localFilter"],
+        )
+    else:
+        query_spec.pop("interactiveFilter", None)
     block = _assemble_block(
         ctx=ctx,
         result=result,
@@ -550,7 +1034,10 @@ def _generate_via_sql(
         intent=intent,
         query_spec=query_spec,
         source_suffix="生成 SQL",
+        block_id=target_block_id,
     )
+    if target_block_id and block.get("id") != target_block_id:
+        block["id"] = target_block_id
     if degrade_hint:
         block["hint"] = degrade_hint
     if log:
@@ -560,7 +1047,7 @@ def _generate_via_sql(
             result.get("result_kind"), sql[:1000],
         )
         if degrade_hint:
-            logger.info("专题地图缺少坐标已降级为表格: session=%s", session_id)
+            logger.info("专题模板已降级: session=%s, hint=%s", session_id, degrade_hint)
     return block, ""
 
 
@@ -582,7 +1069,8 @@ def _revise_previous_block(
     explicit_side = _detect_side_explicit(query)
     side = explicit_side or prev_params.get("side") or ""
     explicit_dim = _detect_dimension_explicit(query)
-    dimension = explicit_dim or prev_params.get("dimension") or "base"
+    dimension = explicit_dim or prev_params.get("dimension") or ""
+    filter_text = str((router_intent.filter if router_intent else "") or "").strip()
     explicit_tpl = _detect_template_hint(query)
     prev_tpl = previous_block.get("template") or previous_block.get("type")
     # 路由模板优先，规则关键词与上一板块类型依次兜底
@@ -591,14 +1079,22 @@ def _revise_previous_block(
         or explicit_tpl
         or prev_tpl
     )
-    top_n = _top_n(query) or (router_intent.top_n if router_intent else None)
+    rule_top_n, rule_clamped = _top_n_detail(query)
+    # 最终以路由给出的 topN 优先，规则解析只做兜底
+    if router_intent and router_intent.top_n:
+        top_n = router_intent.top_n
+        top_n_clamped = bool(router_intent.top_n_clamped)
+    else:
+        top_n = rule_top_n
+        top_n_clamped = rule_clamped
     order = "asc" if any(w in query for w in ASC_WORDS) else (
         router_intent.order if router_intent else prev_params.get("order")
     )
-    inherited = previous_block.get("id", "")
+    inherited = str(previous_block.get("id") or "").strip()
     intent = {
         "intentType": "followup_block",
         "inheritedFromBlockId": inherited,
+        "targetBlockId": inherited,
         "side": side,
         "dimension": dimension,
         "method": "rule+router" if router_intent else "rule",
@@ -607,13 +1103,20 @@ def _revise_previous_block(
             {"source": "rule", "reason": "基于上一板块修订"}
         ),
     }
+    if filter_text:
+        intent["filter"] = filter_text
+    if top_n_clamped:
+        intent["topNClamped"] = True
 
     # 修订统一通过 SQL 重新生成业务查询（不在 Python 中聚合或截断结果）
     modifications: list[str] = []
     if side != (prev_params.get("side") or ""):
         modifications.append(f"只看{SIDE_LABELS.get(side, side)}")
-    if dimension != (prev_params.get("dimension") or "base"):
-        modifications.append({"base": "按基地分组", "type": "按机型分组", "date": "按日期分组"}.get(dimension, ""))
+    if dimension != (prev_params.get("dimension") or ""):
+        dim_label = {"date": "日期", "type": "类型", "base": "地点/区域"}.get(dimension, dimension)
+        modifications.append(f"按{dim_label}分组")
+    if filter_text and filter_text != str(prev_params.get("filter") or ""):
+        modifications.append(f"筛选条件：{filter_text}")
     if template_hint and template_hint != prev_tpl:
         modifications.append(f"用{template_hint}图表展示")
     if top_n:
@@ -628,6 +1131,14 @@ def _revise_previous_block(
         f"{base_q}；修改要求：{'，'.join([m for m in modifications if m]) or query}"
     )
     params = {**prev_params, "side": side, "dimension": dimension}
+    if filter_text:
+        params["filter"] = filter_text
+    if router_intent and router_intent.filter_interactive:
+        # 修订要求在上一卡片上增加可切换筛选（如“加个红蓝切换”）
+        params["filterInteractive"] = True
+        intent["filterInteractive"] = True
+        if router_intent.filter_options:
+            params["filterOptions"] = router_intent.filter_options
     if top_n:
         params["topN"] = top_n
     if order:
@@ -648,7 +1159,10 @@ def _revise_previous_block(
         previous_block=previous_block,
         previous_question=previous_question,
         title_question=title_source,
+        target_block_id=inherited,
     )
+    if block and inherited and block.get("type") != "text":
+        block["id"] = inherited
     return block, err
 
 
@@ -658,22 +1172,29 @@ def _extract_rule_evidence(
     query: str,
     previous_block: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """提取规则特征作为意图路由的辅助线索，不再直接决定执行链路。"""
+    """提取规则特征作为意图路由的辅助线索（可能的筛选/维度/排序线索），不再直接决定执行链路。"""
     side = _detect_side(query)
     dimension = _detect_dimension(query)
     template_hint = _detect_template_hint(query)
     rank_order = None
     if _asks_ranking(query) or any(w in query for w in ASC_WORDS):
         rank_order = "asc" if any(w in query for w in ASC_WORDS) else "desc"
-    return {
+    top_n, top_n_clamped = _top_n_detail(query)
+    evidence: dict[str, Any] = {
         "side": side,
         "dimension": dimension,
         "templateHint": template_hint,
-        "topN": _top_n(query),
+        "topN": top_n,
         "order": rank_order,
         "isChat": any(w in query for w in CHAT_WORDS) and len(query) <= 20,
         "hasPreviousBlock": bool(previous_block),
     }
+    # “按 X 筛选/切换”类问法线索，供路由判断交互式筛选（不直接决定）
+    if _FILTER_SWITCH_RE.search(query):
+        evidence["filterInteractive"] = True
+    if top_n_clamped:
+        evidence["topNClamped"] = True
+    return evidence
 
 
 def _generate(
@@ -745,10 +1266,17 @@ def _generate(
         "confidence": router_intent.confidence, "reason": router_intent.reason,
     }
     side = router_intent.side or rule_evidence.get("side") or ""
-    dimension = router_intent.dimension or rule_evidence.get("dimension") or "base"
+    dimension = router_intent.dimension or rule_evidence.get("dimension") or ""
     # 模板提示以大模型路由为准，规则关键词只在路由未给出时兜底
     explicit_tpl = router_intent.template_hint or rule_evidence.get("templateHint") or None
     query_for_sql = router_intent.normalized_question or query
+    # 修订只能指向上一张卡片，忽略路由模型可能编造的 blockId
+    prev_id = str((previous_block or {}).get("id") or "").strip()
+    if router_intent.tool == "topic_block_revise" and router_intent.block_id and router_intent.block_id != prev_id:
+        logger.warning(
+            "专题意图路由返回的 blockId 与上一卡片不一致，已纠正: session=%s, modelBlockId=%s, previousBlockId=%s",
+            session_id, router_intent.block_id, prev_id,
+        )
     logger.info(
         "专题意图路由完成: session=%s, intent=%s, tool=%s, templateHint=%s, side=%s, dimension=%s, confidence=%s, displayTitle=%s, normalizedQuestion=%s, reason=%s",
         session_id, router_intent.intent_type, router_intent.tool,
@@ -761,14 +1289,22 @@ def _generate(
     if router_intent.tool == "topic_direct_answer" or router_intent.intent_type == "direct_answer":
         intent = {**base_intent, "intentType": "direct_answer", "routePlan": rt_plan}
         reply_text = router_intent.reply or (
-            "我是专题定制助手：可以逐个提问生成可视化板块，例如「红方各基地战备完好率」「红方舰船分布」。"
-            "也可以追问已有板块，如「那蓝方呢」「换成饼图」「按机型看」。"
+            "我是专题定制助手：可以逐个提问生成可视化板块，例如「各区域销售额」「各品类订单数量」。"
+            "也可以追问已有板块，如「只看线上渠道」「换成饼图」「按品类看」。"
         )
         block = _make_text_block("专题定制助手", reply_text, query, intent)
         return block, intent
     if router_intent.tool == "topic_clarify" or router_intent.intent_type == "clarify":
         intent = {**base_intent, "intentType": "clarify", "routePlan": rt_plan}
-        reply_text = router_intent.reply or "问题信息不足，请补充要查询的指标、范围或分组方式。"
+        clarify_question = (router_intent.clarify_question or "").strip()
+        clarify_options = list(router_intent.clarify_options or [])
+        if clarify_question:
+            reply_text = router_intent.reply or clarify_question
+            intent["clarifyQuestion"] = clarify_question
+            if clarify_options:
+                intent["clarifyOptions"] = clarify_options
+        else:
+            reply_text = router_intent.reply or "问题信息不足，请补充要查询的指标、范围或分组方式。"
         block = _make_text_block("需要补充信息", reply_text, query, intent)
         return block, intent
 
@@ -791,6 +1327,8 @@ def _generate(
         revise_intent = {
             **base_intent,
             "intentType": "followup_block",
+            "targetBlockId": prev_id,
+            "inheritedFromBlockId": prev_id,
             "routePlan": rt_plan,
         }
         block, err = _revise_previous_block(
@@ -802,10 +1340,28 @@ def _generate(
             previous_question=previous_question,
         )
         if block:
-            logger.info("专题追问修订成功: session=%s, blockId=%s", session_id, block.get("id"))
-        if block:
+            logger.info(
+                "专题追问修订成功: session=%s, blockId=%s, type=%s",
+                session_id, block.get("id"), block.get("type"),
+            )
             return block, block.get("intent", revise_intent)
-        logger.info("路由选择的板块修订未成功，按补全问题走 SQL 生成器: %s", err)
+        # 修订失败不回落生成新板块，保持原卡片不变并返回明确提示
+        logger.info(
+            "路由选择的板块修订未成功，保持原卡片不变: session=%s, blockId=%s, err=%s",
+            session_id, prev_id, err,
+        )
+        fail_intent = {
+            **revise_intent,
+            "intentType": "followup_failed",
+            "error": err or "",
+        }
+        fail_block = _make_text_block(
+            "修改失败",
+            f"修改卡片失败：{err or '未能根据当前提问重新生成查询'}。原卡片保持不变，可换种说法再试。",
+            query,
+            fail_intent,
+        )
+        return fail_block, fail_intent
 
     # 新板块一律通过 SQL 生成器查询数据库（Python 不做聚合计算）
     gen_intent = {**base_intent, "intentType": "new_block", "routePlan": rt_plan,
@@ -815,8 +1371,25 @@ def _generate(
         "dimension": dimension,
         "template": explicit_tpl,
     }
+    if router_intent.filter:
+        gen_params["filter"] = router_intent.filter
+        gen_intent["filter"] = router_intent.filter
+    if router_intent.filter_interactive:
+        gen_params["filterInteractive"] = True
+        gen_intent["filterInteractive"] = True
+        if router_intent.filter_options:
+            gen_params["filterOptions"] = router_intent.filter_options
     if router_intent.top_n:
         gen_params["topN"] = router_intent.top_n
+        if router_intent.top_n_clamped:
+            gen_params["topNClamped"] = True
+            gen_intent["topNClamped"] = True
+    elif rule_evidence.get("topN"):
+        # 路由未给出数量时用规则解析兜底，超过上限同样按上限截断并标记
+        gen_params["topN"] = rule_evidence["topN"]
+        if rule_evidence.get("topNClamped"):
+            gen_params["topNClamped"] = True
+            gen_intent["topNClamped"] = True
     if router_intent.order:
         gen_params["order"] = router_intent.order
     block, err = _generate_via_sql(
@@ -904,7 +1477,7 @@ def _normalize_layout_map(layouts: Any) -> dict[str, dict[str, int]]:
         x = max(0, min(12 - w, x))
         y = max(0, y)
         out[str(key)[:80]] = {"x": x, "y": y, "w": w, "h": h}
-        if len(out) >= 200:
+        if len(out) >= max(1, int(topic_config.TOPIC_METADATA_MAX_BLOCKS)):
             break
     return out
 
@@ -928,7 +1501,8 @@ def _parse_extra_block_specs(session: dict[str, Any]) -> dict[str, dict[str, Any
     raw = extra.get("blockQuerySpecs") if isinstance(extra, dict) else None
     out: dict[str, dict[str, Any]] = {}
     if isinstance(raw, dict):
-        for key, value in list(raw.items())[:200]:
+        max_blocks = max(1, int(topic_config.TOPIC_METADATA_MAX_BLOCKS))
+        for key, value in list(raw.items())[:max_blocks]:
             if isinstance(value, dict) and isinstance(value.get("querySpec"), dict):
                 out[str(key)[:80]] = value
     return out
@@ -962,13 +1536,49 @@ def _parse_extra_snapshots(session: dict[str, Any]) -> dict[str, dict[str, Any]]
     raw = extra.get("blockSnapshots") if isinstance(extra, dict) else None
     out: dict[str, dict[str, Any]] = {}
     if isinstance(raw, dict):
-        for key, value in list(raw.items())[:200]:
+        max_blocks = max(1, int(topic_config.TOPIC_METADATA_MAX_BLOCKS))
+        for key, value in list(raw.items())[:max_blocks]:
             if isinstance(value, dict):
                 out[str(key)[:80]] = value
     return out
 
 
-def _save_conv_snapshots(conv_id: str, blocks: dict[str, dict[str, Any]]) -> None:
+def _evict_metadata_lru(
+    mapping: dict[str, Any],
+    limit: int,
+    *,
+    active_ids: list[str] | None = None,
+    label: str = "",
+) -> list[str]:
+    """按最近使用顺序淘汰超出上限的元数据项，优先淘汰已不在当前卡片集合中的旧 id。"""
+    if limit <= 0 or len(mapping) <= limit:
+        return []
+    active = [str(x) for x in (active_ids or []) if str(x).strip()]
+    active_set = set(active)
+    evicted: list[str] = []
+    # 先淘汰已不存在于当前卡片集合中的最旧条目
+    for key in list(mapping.keys()):
+        if len(mapping) <= limit:
+            break
+        if key not in active_set:
+            mapping.pop(key, None)
+            evicted.append(key)
+    # 仍超限时按最旧顺序淘汰
+    for key in list(mapping.keys()):
+        if len(mapping) <= limit:
+            break
+        mapping.pop(key, None)
+        evicted.append(key)
+    if evicted:
+        logger.info("会话元数据超限按 LRU 淘汰: %s, evicted=%s", label or "metadata", evicted[:20])
+    return evicted
+
+
+def _save_conv_snapshots(
+    conv_id: str,
+    blocks: dict[str, dict[str, Any]],
+    active_ids: list[str] | None = None,
+) -> None:
     """把刷新后的板块快照批量写入会话 extraData.blockSnapshots，保证重新打开页面仍是最新数据。"""
     if not conv_id or not blocks:
         return
@@ -979,17 +1589,22 @@ def _save_conv_snapshots(conv_id: str, blocks: dict[str, dict[str, Any]]) -> Non
         extra = _parse_metadata(resp["data"].get("extraData"))
         snaps = extra.get("blockSnapshots")
         snaps = dict(snaps) if isinstance(snaps, dict) else {}
+        limit = max(1, int(topic_config.TOPIC_METADATA_MAX_BLOCKS))
+        active = list(active_ids or [])
         for block_id, block in blocks.items():
             if not block_id or not isinstance(block, dict):
                 continue
+            key = str(block_id)[:80]
             snap = dict(block)
             # 布局由 blockLayout 单独管理，快照中不必重复保存
             snap.pop("layout", None)
             snap = slim_map_block(snap)
-            snaps[str(block_id)[:80]] = snap
-            if len(snaps) > 200:
-                for old_key in list(snaps.keys())[: len(snaps) - 200]:
-                    snaps.pop(old_key, None)
+            # 重新写入时先移除再追加，保证字典顺序即最近使用顺序（LRU）
+            snaps.pop(key, None)
+            snaps[key] = snap
+            if key not in active:
+                active.append(key)
+        _evict_metadata_lru(snaps, limit, active_ids=active, label="blockSnapshots")
         extra["blockSnapshots"] = snaps
         chat_client.update_session(conv_id, extraData=json.dumps(extra, ensure_ascii=False))
     except Exception as exc:  # noqa: BLE001
@@ -1005,7 +1620,11 @@ def _save_conv_block_spec(conv_id: str, block_id: str, query_spec: dict[str, Any
         extra = _parse_metadata(resp["data"].get("extraData"))
         specs = extra.get("blockQuerySpecs")
         specs = dict(specs) if isinstance(specs, dict) else {}
-        specs[str(block_id)] = {"querySpec": query_spec, "refreshedAt": refreshed_at}
+        key = str(block_id)
+        specs.pop(key, None)
+        specs[key] = {"querySpec": query_spec, "refreshedAt": refreshed_at}
+        limit = max(1, int(topic_config.TOPIC_METADATA_MAX_BLOCKS))
+        _evict_metadata_lru(specs, limit, label="blockQuerySpecs")
         extra["blockQuerySpecs"] = specs
         chat_client.update_session(conv_id, extraData=json.dumps(extra, ensure_ascii=False))
     except Exception as exc:  # noqa: BLE001
@@ -1041,29 +1660,38 @@ def _assistant_reply(block: dict[str, Any]) -> str:
     return str(block.get("title") or "已生成板块")
 
 
-def _fold_map_layer_delta(blocks: list[dict[str, Any]], delta: dict[str, Any]) -> None:
-    """把地图图层增量块折叠到目标地图卡片；目标不存在时退化为新建地图卡片。"""
+def _fold_map_layer_delta(blocks: list[dict[str, Any]], delta: dict[str, Any]) -> str:
+    """把地图图层增量块折叠到目标地图卡片；返回本次实际作用的地图卡片 id。"""
     layer = delta.get("layer") if isinstance(delta.get("layer"), dict) else {}
     if not layer:
-        return
+        return ""
     target_id = str(delta.get("targetBlockId") or "")
+    is_update = str(delta.get("type") or "") == "map_layer_update"
     target_idx = next(
         (idx for idx, b in enumerate(blocks) if str(b.get("id") or "") == target_id and b.get("type") == "map"),
         None,
     )
-    if target_idx is None:
+    if target_idx is None and not is_update:
         target_idx = next((idx for idx, b in enumerate(blocks) if b.get("type") == "map"), None)
     if target_idx is not None:
-        blocks[target_idx] = append_layer_to_map(blocks[target_idx], layer)
-        return
-    blocks.append(map_block_from_layer(
+        if is_update:
+            blocks[target_idx] = replace_layer_in_map(
+                blocks[target_idx], str(delta.get("layerId") or ""), layer,
+            )
+        else:
+            blocks[target_idx] = append_layer_to_map(blocks[target_idx], layer)
+        return str(blocks[target_idx].get("id") or target_id)
+    new_block = map_block_from_layer(
         layer,
         block_id=target_id or str(delta.get("id") or ""),
         title=str(delta.get("title") or ""),
-    ))
+    )
+    blocks.append(new_block)
+    return str(new_block.get("id") or "")
 
 
-def _load_conversation(conv_id: str) -> dict[str, Any]:
+def _load_conversation_state(conv_id: str) -> tuple[dict[str, Any], str]:
+    """加载会话并返回 (会话信息, 最近一次生成或修订触达的卡片 id)。"""
     resp = chat_client.get_session(conv_id)
     if not resp.get("success") or not resp.get("data"):
         raise HTTPException(status_code=404, detail="会话不存在")
@@ -1074,6 +1702,7 @@ def _load_conversation(conv_id: str) -> dict[str, Any]:
     messages = (chat_client.get_messages(conv_id).get("data") or [])
     blocks: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
+    last_touched = ""
     for msg in messages:
         role = msg.get("role") or "assistant"
         history.append({"role": role, "content": msg.get("content") or "", "sequence": msg.get("sequenceNum")})
@@ -1087,13 +1716,15 @@ def _load_conversation(conv_id: str) -> dict[str, Any]:
             raw_block = meta.get("block")
             if not _is_dashboard_block(raw_block):
                 continue
-            if str(raw_block.get("type") or "") == "map_layer":
-                _fold_map_layer_delta(blocks, raw_block)
+            if str(raw_block.get("type") or "") in ("map_layer", "map_layer_update"):
+                touched = _fold_map_layer_delta(blocks, raw_block)
+                if touched:
+                    last_touched = touched
                 continue
             merged_block = _apply_layout(raw_block, layouts)
             merged_block = _apply_query_override(merged_block, block_specs)
             merged_block = normalize_map_block(merged_block)
-            # 相同 id 的块后出现的覆盖先出现的（兼容历史合并快照）
+            # 相同 id 的块后出现的覆盖先出现的（兼容历史合并快照与原地修订）
             same_idx = next(
                 (idx for idx, b in enumerate(blocks) if str(b.get("id") or "") == str(merged_block.get("id") or "")),
                 None,
@@ -1102,6 +1733,7 @@ def _load_conversation(conv_id: str) -> dict[str, Any]:
                 blocks[same_idx] = merged_block
             else:
                 blocks.append(merged_block)
+            last_touched = str(merged_block.get("id") or last_touched)
         except (json.JSONDecodeError, TypeError):
             continue
     # 应用最近一次刷新/自定义 SQL 保存后的完整板块快照
@@ -1117,7 +1749,35 @@ def _load_conversation(conv_id: str) -> dict[str, Any]:
     info = _conversation_from_session(session)
     info["messages"] = history
     info["blocks"] = blocks
+    return info, last_touched
+
+
+def _load_conversation(conv_id: str) -> dict[str, Any]:
+    info, _ = _load_conversation_state(conv_id)
     return info
+
+
+def _clear_conv_block_overrides(conv_id: str, block_id: str) -> None:
+    """清理指定卡片残留的刷新快照与查询覆盖，避免旧数据/旧 SQL 覆盖原地修订结果。"""
+    if not conv_id or not block_id:
+        return
+    try:
+        resp = chat_client.get_session(conv_id)
+        if not resp.get("success") or not isinstance(resp.get("data"), dict):
+            return
+        extra = _parse_metadata(resp["data"].get("extraData"))
+        changed = False
+        for key in ("blockSnapshots", "blockQuerySpecs"):
+            mapping = extra.get(key)
+            if isinstance(mapping, dict) and str(block_id) in mapping:
+                cleaned = dict(mapping)
+                cleaned.pop(str(block_id), None)
+                extra[key] = cleaned
+                changed = True
+        if changed:
+            chat_client.update_session(conv_id, extraData=json.dumps(extra, ensure_ascii=False))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("清理专题卡片旧覆盖失败: conv=%s, block=%s, err=%s", conv_id, block_id, exc)
 
 
 def _load_memory_for_session(conv_id: str, query: str) -> shared_memory.MemoryBundle:
@@ -1129,11 +1789,20 @@ def _load_memory_for_session(conv_id: str, query: str) -> shared_memory.MemoryBu
 
 
 def _prepare_previous_block(conv_id: str) -> tuple[dict[str, Any] | None, str]:
-    """读取会话当前最后一块看板板块（已折叠地图图层并应用快照覆盖）。"""
+    """读取最近一次生成或修订触达的看板卡片（已折叠地图图层并应用快照覆盖）。"""
     try:
-        conv = _load_conversation(conv_id)
+        conv, last_touched = _load_conversation_state(conv_id)
         blocks = [b for b in (conv.get("blocks") or []) if isinstance(b, dict)]
-        block = dict(blocks[-1]) if blocks else None
+        block: dict[str, Any] | None = None
+        if last_touched:
+            found = next(
+                (b for b in blocks if str(b.get("id") or "") == str(last_touched)),
+                None,
+            )
+            if isinstance(found, dict):
+                block = dict(found)
+        if block is None and blocks:
+            block = dict(blocks[-1])
         previous_question = ""
         for msg in reversed(conv.get("messages") or []):
             if str(msg.get("role") or "") == "user":
@@ -1278,23 +1947,110 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
         previous_question=previous_question,
         session_id=conv_id,
     )
+    is_revision_intent = str(intent.get("intentType") or "") == "followup_block"
+    revision_target_id = str(intent.get("targetBlockId") or "").strip() if is_revision_intent else ""
+    revision_applied = False
     reply = _assistant_reply(block)
     stored_block: dict[str, Any] = block
     response_block: dict[str, Any] = block
     merged_snapshot: dict[str, Any] | None = None
     merged_snapshot_id = ""
 
-    # 地图类板块合并：已有地图卡片则只追加图层，不再新增地图卡片
-    if isinstance(block, dict) and block.get("type") == "map":
-        existing_map: dict[str, Any] | None = None
+    # 读取当前会话已有卡片，供地图合并/修订定位目标卡片使用
+    conv_blocks: list[dict[str, Any]] = []
+    need_conv_blocks = (
+        isinstance(block, dict) and block.get("type") == "map"
+    ) or (is_revision_intent and revision_target_id and _is_dashboard_block(block))
+    if need_conv_blocks:
         try:
             conv = await asyncio.to_thread(_load_conversation, conv_id)
-            existing_map = next(
-                (b for b in (conv.get("blocks") or []) if isinstance(b, dict) and b.get("type") == "map"),
-                None,
-            )
+            conv_blocks = [b for b in (conv.get("blocks") or []) if isinstance(b, dict)]
         except Exception as exc:  # noqa: BLE001
-            logger.warning("读取已有地图卡片失败，按新地图卡片处理: session=%s, err=%s", conv_id, exc)
+            logger.warning("读取已有卡片失败: session=%s, err=%s", conv_id, exc)
+
+    if is_revision_intent and revision_target_id and _is_dashboard_block(block):
+        target_card = next(
+            (b for b in conv_blocks if str(b.get("id") or "") == revision_target_id),
+            None,
+        )
+        if block.get("type") == "map":
+            if target_card is not None and target_card.get("type") == "map":
+                # 地图卡片修订：替换上一轮对应图层（按 query 匹配，否则最后一层），不新增图层
+                layers = [item for item in (target_card.get("layers") or []) if isinstance(item, dict)]
+                target_layer_id = ""
+                if layers:
+                    matched = next(
+                        (item for item in layers
+                         if previous_question
+                         and str(item.get("query") or "").strip() == str(previous_question).strip()),
+                        None,
+                    ) or layers[-1]
+                    target_layer_id = str(matched.get("id") or "")
+                layer = make_layer_from_block(block, name=str(block.get("title") or ""))
+                merged_map = replace_layer_in_map(target_card, target_layer_id, layer)
+                stored_block = make_map_layer_update_delta(
+                    revision_target_id, target_layer_id, layer, title=str(block.get("title") or ""),
+                )
+                response_block = merged_map
+                merged_snapshot = merged_map
+                merged_snapshot_id = revision_target_id
+                revision_applied = True
+                reply = f"已更新地图卡片图层：{layer.get('name') or '地图图层'}"
+                logger.info(
+                    "专题地图图层修订: session=%s, target=%s, layerId=%s, totalLayers=%s",
+                    conv_id, revision_target_id, target_layer_id, len(merged_map.get("layers") or []),
+                )
+            elif target_card is not None:
+                # 非地图卡片修订为地图：会话已有其他地图卡片时不允许出现第二张地图卡片
+                other_map = next(
+                    (b for b in conv_blocks
+                     if b.get("type") == "map" and str(b.get("id") or "") != revision_target_id),
+                    None,
+                )
+                if other_map is not None:
+                    fail_intent = {**intent, "intentType": "clarify"}
+                    block = _make_text_block(
+                        "无法切换为地图",
+                        "当前会话已存在地图卡片，请改用新提问在该地图卡片上叠加图层。",
+                        payload.query,
+                        fail_intent,
+                    )
+                    intent = fail_intent
+                    stored_block = block
+                    response_block = block
+                    reply = str(block.get("text") or "")
+                    revision_applied = False
+                    is_revision_intent = False
+                else:
+                    block["id"] = revision_target_id
+                    stored_block = block
+                    response_block = block
+                    revision_applied = True
+                    reply = f"已更新卡片：{block.get('title') or '分析卡片'}"
+            else:
+                # 目标卡片已被删除：按新建地图处理，有地图则叠层，否则保留当前地图卡片
+                existing_map = next((b for b in conv_blocks if b.get("type") == "map"), None)
+                if existing_map:
+                    layer = make_layer_from_block(block, name=str(block.get("title") or ""))
+                    merged_map = append_layer_to_map(existing_map, layer)
+                    stored_block = make_map_layer_delta(
+                        str(existing_map.get("id") or ""), layer, title=str(block.get("title") or ""),
+                    )
+                    response_block = merged_map
+                    merged_snapshot = merged_map
+                    merged_snapshot_id = str(existing_map.get("id") or "")
+                    reply = f"已在地图卡片上叠加图层：{layer.get('name') or '地图图层'}"
+        else:
+            # 普通看板卡片修订：沿用目标卡片 id 原地替换
+            if block.get("id") != revision_target_id:
+                block["id"] = revision_target_id
+            stored_block = block
+            response_block = block
+            revision_applied = True
+            reply = f"已更新卡片：{block.get('title') or '分析卡片'}"
+    elif isinstance(block, dict) and block.get("type") == "map":
+        # 新地图提问：已有地图卡片则只追加图层，不再新增地图卡片
+        existing_map = next((b for b in conv_blocks if b.get("type") == "map"), None)
         if existing_map:
             layer = make_layer_from_block(block, name=str(block.get("title") or ""))
             merged_map = append_layer_to_map(existing_map, layer)
@@ -1330,16 +2086,29 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
         chat_client.add_message_batch,
         conv_id,
         batch_messages,
-        payload.query[:30] if is_first else "",
+        _make_result_title(payload.query, max_len=int(topic_config.TOPIC_FIRST_TITLE_MAX_CHARS)) if is_first else "",
     )
     if not batch_resp.get("success"):
         raise HTTPException(
             status_code=503,
             detail=f"写入对话消息失败：{batch_resp.get('error') or batch_resp.get('message') or ''}",
         )
-    # 图层合并成功落库后同步保存合并快照，保证后续刷新与新图层叠加基于最新完整图层集合
+    # 原地修订落库后先清理旧快照/旧查询覆盖，避免重载时被旧数据覆盖
+    if revision_applied and revision_target_id:
+        await asyncio.to_thread(_clear_conv_block_overrides, conv_id, revision_target_id)
+    # 图层合并/修订成功落库后同步保存合并快照，保证后续刷新与重载基于最新完整图层集合
     if merged_snapshot is not None and merged_snapshot_id:
-        await asyncio.to_thread(_save_conv_snapshots, conv_id, {merged_snapshot_id: merged_snapshot})
+        active_ids = [
+            str(b.get("id") or "") for b in conv_blocks if isinstance(b, dict) and b.get("id")
+        ]
+        for extra_block in (block, response_block):
+            if isinstance(extra_block, dict) and extra_block.get("id"):
+                extra_id = str(extra_block.get("id"))
+                if extra_id not in active_ids:
+                    active_ids.append(extra_id)
+        await asyncio.to_thread(
+            _save_conv_snapshots, conv_id, {merged_snapshot_id: merged_snapshot}, active_ids,
+        )
     asst_seq = last_seq + 2
     batch_data = batch_resp.get("data")
     if isinstance(batch_data, dict):
@@ -1364,6 +2133,7 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
                     asst_seq,
                     llm_call_fn=_topic_async_llm_call,
                     summary_label="专题定制系统",
+                    replaces_block_id=revision_target_id if revision_applied else "",
                 )
     except Exception as exc:  # noqa: BLE001
         logger.warning("专题记忆回写失败（不影响本轮结果）: %s", exc)
@@ -1374,6 +2144,15 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
         "intent": intent,
         "reply": reply,
         "conversationId": conv_id,
+        # 澄清意图时附带结构化问题与候选选项，供前端渲染可点选 chips
+        "clarify": (
+            {
+                "question": intent.get("clarifyQuestion", ""),
+                "options": intent.get("clarifyOptions", []),
+            }
+            if isinstance(intent, dict) and intent.get("clarifyQuestion")
+            else None
+        ),
     }
 
 
@@ -1462,6 +2241,60 @@ class RefreshRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
     blockIds: list[str] = Field(default_factory=list)
     knownHashes: dict[str, str] = Field(default_factory=dict)
+    # 交互式筛选切换（单板块）：行不含筛选列时由后端按新取值重查
+    filterField: str = Field(default="", max_length=120)
+    filterValue: str = Field(default="", max_length=200)
+
+
+def _filter_switch_refresh(
+    conv_id: str,
+    blocks: list[dict[str, Any]],
+    block_id: str,
+    filter_field: str,
+    filter_value: str,
+) -> dict[str, Any]:
+    """按交互式筛选新取值刷新单个板块并持久化快照，返回与批量刷新一致的响应结构。"""
+    target = next(
+        (b for b in blocks if isinstance(b, dict) and str(b.get("id") or "") == str(block_id)),
+        None,
+    )
+    if not isinstance(target, dict):
+        return {
+            "success": True, "serverTime": _now_iso(), "blocks": [],
+            "errors": [{"id": block_id, "message": "板块不存在", "stale": True}],
+        }
+    result = refresh_block(target, {"field": filter_field, "value": filter_value})
+    if not result.get("ok") or not isinstance(result.get("block"), dict):
+        logger.warning(
+            "交互式筛选切换失败: session=%s, block=%s, value=%s, err=%s",
+            conv_id, block_id, filter_value, result.get("error"),
+        )
+        return {
+            "success": True, "serverTime": _now_iso(), "blocks": [],
+            "errors": [{"id": block_id, "message": result.get("error") or "筛选切换失败", "stale": True}],
+        }
+    new_block = result["block"]
+    new_hash = compute_block_hash(new_block)
+    new_block["dataHash"] = new_hash
+    new_block["refreshedAt"] = _now_iso()
+    active_ids = [str(b.get("id") or "") for b in blocks if isinstance(b, dict) and b.get("id")]
+    _save_conv_snapshots(conv_id, {block_id: new_block}, active_ids)
+    logger.info(
+        "交互式筛选切换完成: session=%s, block=%s, field=%s, value=%s",
+        conv_id, block_id, filter_field, filter_value,
+    )
+    return {
+        "success": True,
+        "serverTime": _now_iso(),
+        "blocks": [{
+            "id": block_id,
+            "unchanged": False,
+            "block": new_block,
+            "refreshedAt": new_block["refreshedAt"],
+            "stale": False,
+        }],
+        "errors": [],
+    }
 
 
 @router.post("/conversations/{conv_id}/refresh")
@@ -1472,9 +2305,18 @@ def refresh_conversation_blocks(conv_id: str, payload: RefreshRequest | None = N
         raise
     blocks = conv.get("blocks") or []
     body = payload or RefreshRequest()
+    filter_value = str(body.filterValue or "").strip()
+    if filter_value and len(body.blockIds or []) == 1:
+        # 交互式筛选切换：仅针对单个板块按新取值重查
+        return _filter_switch_refresh(
+            conv_id, blocks, body.blockIds[0], str(body.filterField or "").strip(), filter_value,
+        )
     result, updated_blocks = _refresh_collect(blocks, body.blockIds, body.knownHashes)
     if updated_blocks:
-        _save_conv_snapshots(conv_id, updated_blocks)
+        active_ids = [
+            str(b.get("id") or "") for b in blocks if isinstance(b, dict) and b.get("id")
+        ]
+        _save_conv_snapshots(conv_id, updated_blocks, active_ids)
     logger.info(
         "专题板块刷新完成: session=%s, requested=%s, updated=%s, errors=%s",
         conv_id, len(body.blockIds or []), len(updated_blocks), len(result.get("errors") or []),
@@ -1593,6 +2435,8 @@ class BlockLocatorRequest(BaseModel):
 
 class BlockSqlSaveRequest(BlockLocatorRequest):
     sql: str = Field(min_length=1, max_length=20000)
+    # 试跑返回 0 行时默认阻止覆盖原卡片；用户确认后传 true 仍保存空结果
+    allowEmpty: bool = False
 
 
 def _find_topic_block_entry(topic_id: str, block_id: str) -> tuple[dict[str, Any] | None, int]:
@@ -1651,7 +2495,9 @@ def save_block_sql(payload: BlockSqlSaveRequest):
     if not isinstance(source_block, dict):
         raise HTTPException(status_code=404, detail="板块不存在或已删除")
 
-    updated, err = save_custom_sql(source_block, payload.sql, layer_id=payload.layerId.strip())
+    updated, err = save_custom_sql(
+        source_block, payload.sql, layer_id=payload.layerId.strip(), allow_empty=bool(payload.allowEmpty),
+    )
     if updated is None:
         raise HTTPException(status_code=400, detail=err or "SQL 执行失败")
 

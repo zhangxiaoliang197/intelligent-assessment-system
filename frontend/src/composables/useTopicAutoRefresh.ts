@@ -34,6 +34,7 @@ export function useTopicAutoRefresh(options: {
 
     let timer: ReturnType<typeof setInterval> | null = null
     let inFlight = false
+    let pending = false
     let requestSeq = 0
     let disposed = false
 
@@ -54,7 +55,12 @@ export function useTopicAutoRefresh(options: {
     }
 
     async function refreshNow() {
-        if (disposed || inFlight) return
+        if (disposed) return
+        if (inFlight) {
+            // 切换会话/专题时正在进行的请求可能已过期，标记待补一次刷新，避免新视图漏刷
+            pending = true
+            return
+        }
         const blocks = (options.getBlocks() || []).filter(
             b => b && b.id && b.querySpec
         )
@@ -80,6 +86,10 @@ export function useTopicAutoRefresh(options: {
             if (seq === requestSeq) {
                 inFlight = false
                 refreshing.value = false
+            }
+            if (pending && !disposed) {
+                pending = false
+                refreshNow()
             }
         }
     }
