@@ -24,20 +24,16 @@ from agents.intent_router import (  # noqa: E402
     RoutePlan,
     RouteStep,
     RouterPlanningError,
-    _apply_mcp_strong_match,
     _check_mcp_arguments,
     _parse_plan,
     _resume_plan_from_clarification,
     _validate_plan,
-    _enrich_data_query_plan,
-    _expand_compound_data_plan,
     build_candidates,
     contains_numeric,
     plan_route,
     router_enabled,
 )
 import agents.intent_router as intent_router  # noqa: E402
-from types import SimpleNamespace  # noqa: E402
 
 
 def _candidates(*names: str) -> list[Candidate]:
@@ -214,53 +210,8 @@ class BuildCandidatesTest(unittest.TestCase):
         self.assertIn("data_query", names)
 
 
-class CompoundDataPlanTest(unittest.TestCase):
-    """复合数据问题拆分测试。"""
-
-    def test_count_and_first_detail_are_split(self):
-        plan = RoutePlan(
-            needs_tools=True,
-            steps=[
-                RouteStep(
-                    id="s1",
-                    tool="data_query",
-                    input={"question": "统计红蓝双方对抗总次数，并分析第一次对抗"},
-                )
-            ],
-        )
-        expanded = _expand_compound_data_plan(
-            plan,
-            _candidates("data_query"),
-            RouteContext(question="统计红蓝双方对抗总次数，并分析第一次对抗"),
-        )
-        self.assertEqual(2, len(expanded.steps))
-        self.assertEqual("s1", expanded.steps[0].id)
-        self.assertEqual("s2", expanded.steps[1].id)
-        self.assertEqual(["s1"], expanded.steps[1].depends_on)
-        self.assertIn("只统计总次数", expanded.steps[0].input["question"])
-        self.assertIn("只查询第一次", expanded.steps[1].input["question"])
-
-    def test_plain_count_is_not_split(self):
-        plan = RoutePlan(
-            needs_tools=True,
-            steps=[
-                RouteStep(
-                    id="s1",
-                    tool="data_query",
-                    input={"question": "统计案例总数"},
-                )
-            ],
-        )
-        expanded = _expand_compound_data_plan(
-            plan,
-            _candidates("data_query"),
-            RouteContext(question="统计案例总数"),
-        )
-        self.assertEqual(1, len(expanded.steps))
-
-
 class McpRoutingTest(unittest.TestCase):
-    """MCP 强匹配、参数缺失与参数恢复测试。"""
+    """MCP 候选、参数缺失与参数恢复测试。"""
 
     def _tool(self):
         return {
@@ -281,28 +232,13 @@ class McpRoutingTest(unittest.TestCase):
             ),
         }
 
-    def test_candidate_mcp_strong_match(self):
+    def test_candidate_mcp_lists_available_tools(self):
         ctx = RouteContext(question="分析装备杀伤链")
         with patch("mcp_client.list_mcp_tools", return_value=[self._tool()]):
             candidates = asyncio.run(intent_router._candidate_mcp(ctx))
         self.assertEqual("mcp_call", candidates[0].name)
-        self.assertEqual("killchain_events", candidates[0].hint["recommendedToolId"])
-        self.assertEqual(
-            "killchain_events",
-            ctx.cache["mcp_strong_match"]["toolId"],
-        )
-
-    def test_strong_match_overrides_data_query(self):
-        ctx = RouteContext(question="分析装备杀伤链")
-        ctx.cache["mcp_strong_match"] = {"toolId": "killchain_events"}
-        plan = RoutePlan(
-            needs_tools=True,
-            steps=[RouteStep(id="s1", tool="data_query")],
-        )
-        result = _apply_mcp_strong_match(plan, ctx)
-        self.assertEqual(1, len(result.steps))
-        self.assertEqual("mcp_call", result.steps[0].tool)
-        self.assertEqual("killchain_events", result.steps[0].input["toolId"])
+        self.assertIn("availableTools", candidates[0].hint)
+        self.assertNotIn("mcp_strong_match", ctx.cache)
 
     def test_missing_arguments_raise_clarification(self):
         ctx = RouteContext(question="分析装备杀伤链")
@@ -382,37 +318,6 @@ class McpRoutingTest(unittest.TestCase):
         arguments = resumed.steps[0].input["arguments"]
         self.assertEqual(["J-20"], arguments["equipmentNames"])
         self.assertEqual(1, len(arguments["timeRanges"]))
-
-
-class AnalysisHintTest(unittest.TestCase):
-    """注解分析提示注入测试。"""
-
-    def test_hint_is_added_to_analysis_step_only(self):
-        ctx = RouteContext(question="统计对抗次数并分析第一次对抗")
-        ctx.cache["schema_brief"] = SimpleNamespace(
-            analysis_hint="优先使用 airpower_case_daily；按 side 分组；汇总 sorties、losses"
-        )
-        plan = RoutePlan(
-            needs_tools=True,
-            steps=[
-                RouteStep(
-                    id="s1",
-                    tool="data_query",
-                    input={"question": "统计对抗总次数"},
-                    purpose="统计总次数",
-                ),
-                RouteStep(
-                    id="s2",
-                    tool="data_query",
-                    input={"question": "分析第一次红蓝对抗"},
-                    purpose="分析第一次对抗",
-                ),
-            ],
-        )
-        enriched = _enrich_data_query_plan(plan, ctx)
-        self.assertNotIn("数据源语义提示", enriched.steps[0].input["question"])
-        self.assertIn("数据源语义提示", enriched.steps[1].input["question"])
-        self.assertIn("airpower_case_daily", enriched.steps[1].input["question"])
 
 
 class PlanRouteTest(unittest.TestCase):

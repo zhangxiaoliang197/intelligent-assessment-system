@@ -95,7 +95,7 @@ UNLOCK TABLES;
 
 LOCK TABLES `airpower_system_dim` WRITE;
 /*!40000 ALTER TABLE `airpower_system_dim` DISABLE KEYS */;
-INSERT INTO `airpower_system_dim` (`system_id`, `system_name`, `system_category`, `parent_id`, `root_id`, `system_level`, `sort_no`, `description`) VALUES ('SYS_MIL','军事体','军事体',NULL,'SYS_MIL',1,1,'军事体系大类'),('SYS_MIL_AD','防空反导系统','军事体','SYS_MIL','SYS_MIL',2,3,'防空阵地、反导单元等'),('SYS_MIL_AIRBASE','机场跑道系统','军事体','SYS_MIL','SYS_MIL',2,4,'机场、跑道、机堡等'),('SYS_MIL_C2','指挥控制系统','军事体','SYS_MIL','SYS_MIL',2,2,'蓝方指挥所、通信枢纽等'),('SYS_MIL_MISSILE','导弹阵地系统','军事体','SYS_MIL','SYS_MIL',2,6,'弹道/巡航导弹阵地等'),('SYS_MIL_RADAR','雷达预警系统','军事体','SYS_MIL','SYS_MIL',2,5,'预警雷达站、电子侦察站等'),('SYS_SOC','社会体','社会体',NULL,'SYS_SOC',1,7,'电力、交通、通信等社会基础设施');
+INSERT INTO `airpower_system_dim` (`system_id`, `system_name`, `system_category`, `parent_id`, `root_id`, `system_level`, `sort_no`, `description`) VALUES ('SYS_MIL','军事体','军事体',NULL,'SYS_MIL',1,1,'军事体系大类'),('SYS_MIL_AD','军事类型2','军事体','SYS_MIL','SYS_MIL',2,3,'蓝方体系子类2'),('SYS_MIL_AIRBASE','军事类型3','军事体','SYS_MIL','SYS_MIL',2,4,'蓝方体系子类3'),('SYS_MIL_C2','军事类型1','军事体','SYS_MIL','SYS_MIL',2,2,'蓝方体系子类1'),('SYS_MIL_MISSILE','军事类型5','军事体','SYS_MIL','SYS_MIL',2,6,'蓝方体系子类5'),('SYS_MIL_RADAR','军事类型4','军事体','SYS_MIL','SYS_MIL',2,5,'蓝方体系子类4'),('SYS_SOC','社会体','社会体',NULL,'SYS_SOC',1,7,'电力、交通、通信等社会基础设施');
 /*!40000 ALTER TABLE `airpower_system_dim` ENABLE KEYS */;
 UNLOCK TABLES;
 

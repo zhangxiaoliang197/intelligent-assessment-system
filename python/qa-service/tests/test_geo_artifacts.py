@@ -16,6 +16,7 @@ from agents.geo_artifacts import (  # noqa: E402
     choose_geo_table,
     collect_geo_artifact,
     inspect_dataset,
+    question_has_geo_intent,
     result_has_geo_rows,
 )
 
@@ -307,7 +308,7 @@ class CollectGeoArtifactTests(unittest.TestCase):
                 ],
             },
         ) as execute:
-            artifact = collect_geo_artifact("db1", "对比红蓝双方制空能力", result)
+            artifact = collect_geo_artifact("db1", "对比红蓝双方部署位置", result)
         self.assertIsNotNone(artifact)
         self.assertEqual(artifact["artifactId"], "geo1")
         self.assertEqual(artifact["mode"], "detail")
@@ -329,7 +330,7 @@ class CollectGeoArtifactTests(unittest.TestCase):
             "agents.geo_artifacts.execute_sql_on_database",
             side_effect=RuntimeError("数据库不可用"),
         ):
-            self.assertIsNone(collect_geo_artifact("db1", "制空能力", result))
+            self.assertIsNone(collect_geo_artifact("db1", "查看制空能力部署位置", result))
 
     def test_degrades_when_no_coordinate_table(self):
         result = {"type": "skill", "queryResults": []}
@@ -342,7 +343,32 @@ class CollectGeoArtifactTests(unittest.TestCase):
             "agents.geo_artifacts.fetch_skill_datasets_for_database",
             return_value=[only_text],
         ):
-            self.assertIsNone(collect_geo_artifact("db1", "制空能力", result))
+            self.assertIsNone(collect_geo_artifact("db1", "查看制空能力地理分布", result))
+
+    def test_skips_statistical_question_without_geo_intent(self):
+        """纯统计聚合类问题（无空间意图）不应生成空间分布产物。"""
+        result = {
+            "type": "data_query",
+            "generatedSql": "SELECT system_id, AVG(score) FROM t_air_capability GROUP BY system_id",
+            "rawResults": [{"system_id": "S-01", "completion_rate": 85.5}],
+        }
+        with patch(
+            "agents.geo_artifacts.fetch_skill_datasets_for_database",
+            return_value=[self._dataset()],
+        ) as fetch, patch("agents.geo_artifacts.execute_sql_on_database") as execute:
+            self.assertIsNone(
+                collect_geo_artifact("db1", "分析各体系毁伤任务完成度", result)
+            )
+            fetch.assert_not_called()
+            execute.assert_not_called()
+
+    def test_geo_intent_detection(self):
+        """空间意图判定：空间词命中，统计词不命中。"""
+        self.assertTrue(question_has_geo_intent("展示各目标的坐标位置"))
+        self.assertTrue(question_has_geo_intent("查看敌方舰船地理分布"))
+        self.assertFalse(question_has_geo_intent("分析各体系毁伤任务完成度"))
+        self.assertFalse(question_has_geo_intent("统计各基地战备完好率"))
+        self.assertFalse(question_has_geo_intent("展示各任务类型的状态分布"))
 
     def test_skips_unsupported_result_type(self):
         with patch("agents.geo_artifacts.fetch_skill_datasets_for_database") as fetch:

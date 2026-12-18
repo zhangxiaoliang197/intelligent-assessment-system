@@ -81,10 +81,6 @@ _CANDIDATE_ORDER = {
 
 _ALLOWED_ASSEMBLY_MODES = {"auto", "primary_with_summary", "merge", "text_only", "conflict"}
 
-# 复合数据问题的确定性拆分词：统计总数 + 查看第一条/最早一条明细
-_COMPOUND_COUNT_WORDS = ("几次", "多少次", "总次数", "数量", "多少个", "统计")
-_COMPOUND_DETAIL_WORDS = ("第一次", "首次", "最早", "第一条", "首条", "明细", "详情", "具体分析")
-
 # 本体加载结果短时缓存：避免每个问题都跨服务拉取一次本体，导致路由启动延迟或超时
 _ONTOLOGY_CACHE_TTL = 300.0
 _ONTOLOGY_CACHE: dict[str, tuple[float, tuple[str, Any, list[dict[str, Any]]]]] = {}
@@ -227,9 +223,6 @@ async def build_candidates(ctx: RouteContext) -> list[Candidate]:
             candidates.append(item)
 
     order = dict(_CANDIDATE_ORDER)
-    if ctx.cache.get("mcp_strong_match"):
-        # 强匹配时把 mcp_call 排到最前，减少模型被 data_query 抢占
-        order["mcp_call"] = -1
     candidates.sort(key=lambda candidate: order.get(candidate.name, 99))
     return candidates
 
@@ -647,16 +640,6 @@ async def _candidate_mcp(ctx: RouteContext) -> list[Candidate]:
         for tool in tools[:8]
     ]
 
-    matched = _match_mcp_tools(ctx.question, tools)
-    matched_names = [item[2].get("name", "") for item in matched[:3]]
-    recommended = matched[0][2].get("name", "") if matched else ""
-    if matched:
-        ctx.cache["mcp_strong_match"] = {
-            "toolId": recommended,
-            "keywords": matched[0][3][:5],
-            "matchedTools": matched_names,
-        }
-
     summaries = "；".join(
         f"{tool.get('name', '')}：{str(tool.get('description') or '')[:80]}"
         for tool in tools[:5]
@@ -682,67 +665,9 @@ async def _candidate_mcp(ctx: RouteContext) -> list[Candidate]:
                 },
                 "required": ["query"],
             },
-            hint={
-                "availableTools": brief,
-                "matchedTools": matched_names,
-                "recommendedToolId": recommended,
-            },
+            hint={"availableTools": brief},
         )
     ]
-
-
-_MCP_STOPWORDS = {
-    "分析", "查询", "统计", "数据", "需要", "使用", "进行",
-    "问题", "时间", "查看", "一下", "帮我", "关于",
-}
-_MCP_WEAK_KEYWORDS = {
-    "装备", "任务", "事件", "目标", "时间", "数据",
-    # 阵营/统计类泛词：几乎每个工具描述里都有，单凭它们不能算强匹配
-    "红蓝", "双方", "我方", "敌方", "数量", "统计", "分析", "对比", "结果",
-    "情况", "信息", "能力", "类型", "指标", "评估", "查询", "查看",
-}
-# 强匹配最低分：非弱词命中长度合计（"红蓝"=2 不足以绑定工具，"打击"+"平台"=4 可以）
-_MCP_MIN_MATCH_SCORE = 4
-
-
-def _question_tokens(text: str) -> set[str]:
-    """中英文混合分词：英文单词 + 中文 2-gram。"""
-    lowered = str(text or "").lower()
-    english = set(re.findall(r"[a-z0-9_]{2,}", lowered))
-    chinese = re.findall(r"[\u4e00-\u9fff]", lowered)
-    bigrams = {"".join(pair) for pair in zip(chinese, chinese[1:])}
-    return english | bigrams
-
-
-def _match_mcp_tools(
-    question: str,
-    tools: list[dict[str, Any]],
-) -> list[tuple[int, int, dict[str, Any], list[str]]]:
-    """按问题关键词匹配 MCP 工具，返回按相关度排序的候选。"""
-    tokens = {
-        token for token in _question_tokens(question)
-        if token and token not in _MCP_STOPWORDS
-    }
-    matched: list[tuple[int, int, dict[str, Any], list[str]]] = []
-    for tool in tools:
-        text = " ".join(
-            str(tool.get(key) or "")
-            for key in ("name", "description", "scenario", "category")
-        ).lower()
-        hits = sorted(
-            {token for token in tokens if token in text and len(token) >= 2},
-            key=len,
-            reverse=True,
-        )
-        # 只命中“装备/任务/事件/红蓝”等泛词时不算强匹配
-        specific = [hit for hit in hits if hit not in _MCP_WEAK_KEYWORDS]
-        score = sum(len(hit) for hit in specific)
-        if specific and score >= _MCP_MIN_MATCH_SCORE:
-            matched.append(
-                (len(specific), len(str(tool.get("description") or "")), tool, specific)
-            )
-    matched.sort(key=lambda item: (-item[0], -item[1]))
-    return matched
 
 
 def _schema_brief(value: Any) -> Any:
@@ -789,7 +714,6 @@ async def plan_route(
                 raise RouterPlanningError(
                     "补充参数后的计划校验失败：" + "；".join(errors[:3])
                 )
-            resumed = _enrich_data_query_plan(resumed, ctx)
             _check_mcp_arguments(resumed, ctx)
             return resumed
 
@@ -810,10 +734,6 @@ async def plan_route(
             detail="；".join(errors),
             attempts=2,
         )
-    plan = _apply_mcp_strong_match(plan, ctx)
-    plan = _apply_transform_strong_match(plan, candidates, ctx)
-    plan = _expand_compound_data_plan(plan, candidates, ctx)
-    plan = _enrich_data_query_plan(plan, ctx)
     _check_mcp_arguments(plan, ctx)
     return plan
 
@@ -939,83 +859,6 @@ def _plan_from_public_dict(payload: dict[str, Any]) -> RoutePlan:
     )
 
 
-def _apply_mcp_strong_match(plan: RoutePlan, ctx: RouteContext) -> RoutePlan:
-    """问题与 MCP 工具强匹配且模型未选 MCP 时，强制切换为 MCP 计划。"""
-    match = ctx.cache.get("mcp_strong_match")
-    if not match:
-        return plan
-    if any(step.tool == "mcp_call" for step in plan.steps):
-        return plan
-    # 有非 data_query 步骤时尊重原计划，避免把知识问答等误改成 MCP
-    if plan.steps and any(step.tool != "data_query" for step in plan.steps):
-        return plan
-    tool_id = str(match.get("toolId") or "").strip()
-    if not tool_id:
-        return plan
-
-    plan.intent = plan.intent or "外部工具查询"
-    plan.needs_tools = True
-    plan.final_answer = ""
-    plan.steps = [
-        RouteStep(
-            id="s1",
-            tool="mcp_call",
-            input={"query": ctx.question, "toolId": tool_id},
-            purpose=f"调用匹配的 MCP 工具：{tool_id}",
-        )
-    ]
-    plan.parallel_groups = []
-    plan.assembly = {
-        "mode": "primary_with_summary",
-        "primaryStep": "s1",
-        "instruction": "基于 MCP 工具返回结果分析，不得编造缺失数据。",
-    }
-    logger.info("MCP 强匹配，路由计划切换为 mcp_call：%s", tool_id)
-    return plan
-
-
-def _apply_transform_strong_match(
-    plan: RoutePlan,
-    candidates: list[Candidate],
-    ctx: RouteContext,
-) -> RoutePlan:
-    """指导性指令强匹配时强制使用 result_transform，避免误走取数。
-
-    说明：只操作上一轮已有结果，不存在重复取数风险；模型把“换成柱状图”
-    误判为数据查询时，这里做确定性纠偏。
-    """
-    if not ctx.has_previous_result:
-        return plan
-    if "result_transform" not in {candidate.name for candidate in candidates}:
-        return plan
-    try:
-        from agents.result_transform import is_transform_instruction
-    except Exception:
-        return plan
-    if not is_transform_instruction(ctx.question):
-        return plan
-
-    plan.intent = plan.intent or "result_transform"
-    plan.needs_tools = True
-    plan.final_answer = ""
-    plan.steps = [
-        RouteStep(
-            id="s1",
-            tool="result_transform",
-            input={"question": ctx.question},
-            purpose="基于上一轮结果做展示或筛选变换",
-        )
-    ]
-    plan.parallel_groups = []
-    plan.assembly = {
-        "mode": "primary_with_summary",
-        "primaryStep": "s1",
-        "instruction": "只操作上一轮结果，不得重新查库。",
-    }
-    logger.info("指导性指令强匹配，路由计划切换为 result_transform")
-    return plan
-
-
 def _check_mcp_arguments(plan: RoutePlan, ctx: RouteContext) -> None:
     """检查 MCP 必填参数；缺失时抛出 RouteClarificationRequired。"""
     tools = ctx.cache.get("mcp_tools") or []
@@ -1059,17 +902,11 @@ def _resolve_mcp_tool(
     ctx: RouteContext,
     tools: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """按 toolId 或强匹配推荐解析 MCP 工具。"""
+    """按计划中的 toolId 解析 MCP 工具；未填时回退第一个可用工具。"""
     tool_id = str(step.input.get("toolId") or "").strip()
     if tool_id:
         for tool in tools:
             if str(tool.get("name") or "").strip() == tool_id:
-                return tool
-    match = ctx.cache.get("mcp_strong_match") or {}
-    recommended = str(match.get("toolId") or "").strip()
-    if recommended:
-        for tool in tools:
-            if str(tool.get("name") or "").strip() == recommended:
                 return tool
     return tools[0] if tools else None
 
@@ -1344,81 +1181,6 @@ def _validate_plan(
         errors.append(f"assembly.mode 非法：{mode}")
 
     return errors
-
-
-def _expand_compound_data_plan(
-    plan: RoutePlan,
-    candidates: list[Candidate],
-    ctx: RouteContext,
-) -> RoutePlan:
-    """把“统计总数 + 查看第一条明细”拆成两个数据查询步骤。
-
-    背景：单条 SQL 同时做聚合统计和明细查询容易触发严格聚合校验
-    （缺少 GROUP BY），导致 SQL 生成失败。确定性拆分为两步可避免
-    把两个不同数据需求压进一条 SQL。
-    """
-    if not plan.needs_tools or len(plan.steps) != 1:
-        return plan
-    step = plan.steps[0]
-    if step.tool != "data_query" or step.depends_on or step.bind:
-        return plan
-    if "data_query" not in {candidate.name for candidate in candidates}:
-        return plan
-
-    question = str(step.input.get("question") or ctx.question).strip()
-    if not question:
-        return plan
-    has_count = any(word in question for word in _COMPOUND_COUNT_WORDS)
-    has_detail = any(word in question for word in _COMPOUND_DETAIL_WORDS)
-    if not (has_count and has_detail):
-        return plan
-
-    count_question = question + "\n\n本次只统计总次数，不要查询或输出明细记录。"
-    detail_question = question + "\n\n本次只查询第一次/最早一条的详细信息并分析，不要统计总次数。"
-    plan.steps = [
-        RouteStep(
-            id="s1",
-            tool="data_query",
-            input={"question": count_question},
-            purpose="统计总次数",
-        ),
-        RouteStep(
-            id="s2",
-            tool="data_query",
-            input={"question": detail_question},
-            depends_on=["s1"],
-            purpose="查询第一次/最早一条的详细信息",
-        ),
-    ]
-    plan.parallel_groups = []
-    plan.assembly = {
-        "mode": "merge",
-        "primaryStep": "s2",
-        "instruction": "先明确回答总次数，再基于第一次/最早一条记录做结构化分析；数据不足需明确说明。",
-    }
-    logger.info("复合数据问题已拆分为两个 data_query 步骤")
-    return plan
-
-
-def _enrich_data_query_plan(plan: RoutePlan, ctx: RouteContext) -> RoutePlan:
-    """把注解推导出的分析提示追加到数据查询步骤，指导后续取数选表。"""
-    brief = ctx.cache.get("schema_brief")
-    hint = str(getattr(brief, "analysis_hint", "") or "").strip()
-    if not hint:
-        return plan
-
-    for step in plan.steps:
-        if step.tool != "data_query":
-            continue
-        text = f"{step.input.get('question') or ''} {step.purpose}"
-        if any(word in text for word in ("统计总次数", "只统计", "总次数")):
-            continue
-        if not any(word in text for word in ("分析", "对比", "评估", "红蓝", "对抗", "复盘")):
-            continue
-        question = str(step.input.get("question") or ctx.question).strip()
-        if hint not in question:
-            step.input["question"] = question + "\n\n数据源语义提示：" + hint
-    return plan
 
 
 def _has_dependency_cycle(steps: list[RouteStep]) -> bool:

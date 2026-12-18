@@ -18,14 +18,14 @@ OUT = Path.home() / "AppData" / "Local" / "Temp" / "damage_demo_data.sql"
 T_START = datetime(2026, 6, 17, 0, 0, 0)
 T_END = datetime(2026, 7, 16, 23, 0, 0)  # 小时粒度上界
 
-# ── 体系维度：军事体 5 子类 + 社会体（社会体不分子类）──
+# ── 体系维度：军事体 5 子类（已脱敏，统一命名为军事类型1~5）+ 社会体（社会体不分子类）──
 SYSTEMS = [
     ("SYS_MIL",          "军事体",       "军事体", None,       "SYS_MIL", 1, 1, "军事体系大类"),
-    ("SYS_MIL_C2",       "指挥控制系统", "军事体", "SYS_MIL",  "SYS_MIL", 2, 2, "蓝方指挥所、通信枢纽等"),
-    ("SYS_MIL_AD",       "防空反导系统", "军事体", "SYS_MIL",  "SYS_MIL", 2, 3, "防空阵地、反导单元等"),
-    ("SYS_MIL_AIRBASE",  "机场跑道系统", "军事体", "SYS_MIL",  "SYS_MIL", 2, 4, "机场、跑道、机堡等"),
-    ("SYS_MIL_RADAR",    "雷达预警系统", "军事体", "SYS_MIL",  "SYS_MIL", 2, 5, "预警雷达站、电子侦察站等"),
-    ("SYS_MIL_MISSILE",  "导弹阵地系统", "军事体", "SYS_MIL",  "SYS_MIL", 2, 6, "弹道/巡航导弹阵地等"),
+    ("SYS_MIL_C2",       "军事类型1",    "军事体", "SYS_MIL",  "SYS_MIL", 2, 2, "蓝方体系子类1"),
+    ("SYS_MIL_AD",       "军事类型2",    "军事体", "SYS_MIL",  "SYS_MIL", 2, 3, "蓝方体系子类2"),
+    ("SYS_MIL_AIRBASE",  "军事类型3",    "军事体", "SYS_MIL",  "SYS_MIL", 2, 4, "蓝方体系子类3"),
+    ("SYS_MIL_RADAR",    "军事类型4",    "军事体", "SYS_MIL",  "SYS_MIL", 2, 5, "蓝方体系子类4"),
+    ("SYS_MIL_MISSILE",  "军事类型5",    "军事体", "SYS_MIL",  "SYS_MIL", 2, 6, "蓝方体系子类5"),
     ("SYS_SOC",          "社会体",       "社会体", None,       "SYS_SOC", 1, 7, "电力、交通、通信等社会基础设施"),
 ]
 

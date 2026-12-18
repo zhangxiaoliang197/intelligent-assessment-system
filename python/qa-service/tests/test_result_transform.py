@@ -19,7 +19,6 @@ if SERVICE_ROOT not in sys.path:
 
 from agents.errors import EvaluationError  # noqa: E402
 from agents.result_transform import (  # noqa: E402
-    is_transform_instruction,
     parse_transform_rules,
     run_result_transform,
     validate_transform_spec,
@@ -49,22 +48,6 @@ def _previous() -> PreviousResult:
         question="统计红蓝双方各机型出动架次",
         message_id="msg-1",
     )
-
-
-class TransformIntentTest(unittest.TestCase):
-    """指导性问题识别测试。"""
-
-    def test_chart_instruction_is_transform(self):
-        self.assertTrue(is_transform_instruction("用柱状图展示以上数据"))
-        self.assertTrue(is_transform_instruction("换成折线图"))
-
-    def test_filter_instruction_is_transform(self):
-        self.assertTrue(is_transform_instruction("只看红方"))
-        self.assertTrue(is_transform_instruction("前 10 条"))
-
-    def test_normal_query_is_not_transform(self):
-        self.assertFalse(is_transform_instruction("统计红方各机型的出动架次"))
-        self.assertFalse(is_transform_instruction("什么是制空权"))
 
 
 class TransformRuleTest(unittest.TestCase):

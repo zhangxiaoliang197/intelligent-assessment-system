@@ -9,11 +9,13 @@
 
 设计要点
 --------
-1. 只读、可降级：任何异常都返回 ``None``，不影响评估主流程；
-2. 选表可解释：优先使用评估实际涉及的表；没有坐标时按表名/描述/字段注释
+1. 意图门槛：只有问题明确涉及空间信息（位置/分布/航迹等）才生成，
+   纯统计聚合类问题（完成度、比例、排名等）不再附带地图卡片；
+2. 只读、可降级：任何异常都返回 ``None``，不影响评估主流程；
+3. 选表可解释：优先使用评估实际涉及的表；没有坐标时按表名/描述/字段注释
    与问题做确定性语义匹配；
-3. 数据量可控：最多 200 行、15 列，避免超出 MySQL ``metadata`` TEXT 容量；
-4. 图层自动识别：名称+经纬度→标点；seq+实体→航迹；半径列→范围圈。
+4. 数据量可控：最多 60 行、15 列，避免超出 MySQL ``metadata`` TEXT 容量；
+5. 图层自动识别：名称+经纬度→标点；seq+实体→航迹；半径列→范围圈。
 """
 from __future__ import annotations
 
@@ -27,8 +29,9 @@ from .tools import execute_sql_on_database, fetch_skill_datasets_for_database
 
 logger = logging.getLogger("evaluation.geo_artifacts")
 
-# 坐标产物的数据上限（与 ass_chat_message.metadata TEXT 容量对齐）
-MAX_GEO_ROWS = 120
+# 坐标产物的数据上限（与 ass_chat_message.metadata TEXT 容量对齐，
+# 120 行会占约 61KB 直接撑爆 60KB 的持久化上限，故收紧到 60 行）
+MAX_GEO_ROWS = 60
 MAX_GEO_COLUMNS = 15
 MAX_EXTRA_COLUMNS = 6
 # 坐标明细查询的 HTTP 超时（秒），避免拖慢评估结束
@@ -65,6 +68,39 @@ _EXCLUDED_TYPES = re.compile(
 
 _LNG_SUFFIXES = ("_lng", "_lon", "_longitude", "_经度")
 _LAT_SUFFIXES = ("_lat", "_latitude", "_纬度")
+
+# 空间意图关键词：问题命中任一词才生成坐标产物。
+# 注意"分布"在统计语境高频（任务状态分布/类型分布），故只认空间复合词，
+# 避免"各体系毁伤任务完成度"这类纯统计问题被误触发。
+_GEO_INTENT_KEYWORDS = (
+    "地图", "坐标", "经纬度", "经度", "纬度", "航迹", "轨迹", "航线", "路线",
+    "位置", "点位", "落点", "方位", "距离", "半径", "地理", "空间", "态势图",
+    "在哪", "在哪里", "哪里", "何处", "驻泊", "部署点", "集结地",
+)
+# 空间复合分布："地理分布/位置分布/目标分布/基地分布"等才算空间意图
+_GEO_INTENT_DISTRIBUTION_RE = re.compile(
+    r"(地理|空间|位置|地区|区域|坐标|落点|目标|基地|机场|港口|兵力)分布"
+)
+
+
+def question_has_geo_intent(question: str) -> bool:
+    """判断用户问题是否带有空间意图。
+
+    只有明确询问位置/分布/航迹等空间信息时才值得生成坐标产物，
+    纯统计聚合类问题（完成度、比例、排名、状态分布等）不应附带地图卡片。
+
+    Args:
+        question: 用户评估问题原文。
+
+    Returns:
+        命中空间意图返回 True，否则 False。
+    """
+    text = str(question or "")
+    if not text:
+        return False
+    if any(keyword in text for keyword in _GEO_INTENT_KEYWORDS):
+        return True
+    return bool(_GEO_INTENT_DISTRIBUTION_RE.search(text))
 
 _RADIUS_PRIORITY = ("radius_km", "radius", "coverage_km", "半径")
 
@@ -716,7 +752,7 @@ def collect_geo_artifact(
         skill_name: 评估使用的 Skill 名称
 
     Returns:
-        坐标产物字典；无坐标表、查询失败或结果本身已带坐标时返回 None。
+        坐标产物字典；问题无空间意图、无坐标表、查询失败或结果本身已带坐标时返回 None。
     """
     if not database_id or not isinstance(result, dict):
         return None
@@ -729,6 +765,12 @@ def collect_geo_artifact(
         return None
     if result_has_geo_rows(result):
         logger.info("评估结果已带经纬度列，跳过空间分布产物补充")
+        return None
+    if not question_has_geo_intent(question):
+        logger.info(
+            "问题无空间意图，跳过空间分布产物补充: %s",
+            str(question)[:60],
+        )
         return None
 
     try:

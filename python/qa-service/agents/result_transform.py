@@ -17,7 +17,7 @@ import logging
 import re
 from typing import Any, Callable, Optional
 
-from agents.chart_intent import explicit_viz_type, wants_chart
+from agents.chart_intent import explicit_viz_type
 from agents.errors import EvaluationError, ACTION_CLARIFY, INPUT_REQUIRED
 from agents.session_context import PreviousResult
 
@@ -35,50 +35,12 @@ ALLOWED_OPS = {
 ALLOWED_AGGS = {"SUM", "AVG", "COUNT", "MIN", "MAX"}
 ALLOWED_CHART_TYPES = {"bar", "line", "pie", "table"}
 
-_REFER_WORDS = (
-    "以上", "上面", "上述", "刚才", "上一轮", "上一条", "这个结果", "该结果",
-    "这份数据", "这些数据", "当前结果", "前面", "刚刚",
-)
 _FILTER_WORDS = ("只看", "仅看", "只要", "排除", "去掉", "过滤")
 _SORT_DESC_WORDS = ("从高到低", "降序", "最多", "最高", "最大", "倒序")
 _SORT_ASC_WORDS = ("从低到高", "升序", "最少", "最低", "最小", "正序")
 _SUMMARY_WORDS = ("总结", "概括", "归纳", "解释一下", "说明一下")
 _GROUP_PATTERN = re.compile(r"按(.{1,12}?)(?:统计|汇总|分组|计算|求和|平均|聚合)")
 _LIMIT_PATTERN = re.compile(r"(?:前|top|最近)\s*(\d{1,4})", re.IGNORECASE)
-
-
-def is_transform_instruction(question: str) -> bool:
-    """判断问题是否是对上一轮结果的指导性操作。
-
-    Args:
-        question: 用户问题。
-
-    Returns:
-        True 表示应该优先尝试 result_transform。
-    """
-    text = str(question or "").strip()
-    if not text:
-        return False
-
-    has_refer = any(word in text for word in _REFER_WORDS)
-    has_chart = wants_chart(text) or "表格" in text
-    has_filter = any(word in text for word in _FILTER_WORDS)
-    has_sort = any(word in text for word in _SORT_DESC_WORDS + _SORT_ASC_WORDS)
-    has_group = bool(_GROUP_PATTERN.search(text))
-    has_limit = bool(_LIMIT_PATTERN.search(text))
-    has_percentage = "占比" in text or "百分比" in text
-    has_summary = any(word in text for word in _SUMMARY_WORDS)
-
-    if has_chart:
-        return True
-    if has_summary:
-        return True
-    if has_refer and (has_filter or has_sort or has_group or has_limit or has_percentage):
-        return True
-    # 短命令（如“只看红方”“前 10 条”）默认视为对上一轮结果的操作
-    if len(text) <= 20 and (has_filter or has_sort or has_group or has_limit or has_percentage):
-        return True
-    return False
 
 
 def _norm(value: Any) -> str:

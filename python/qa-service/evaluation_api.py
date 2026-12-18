@@ -48,7 +48,6 @@ from agents.errors import (
     EvaluationError,
     INTERNAL,
     classify_llm_exception,
-    clarify_error,
     llm_error,
 )
 from agents.session_context import load_previous_result
@@ -205,10 +204,53 @@ def _apply_row_limit(metadata: dict, limit: int) -> None:
             query["rows"] = query_rows[:limit]
 
 
+def _compress_geo_artifacts(metadata: dict, limit: int) -> None:
+    """裁剪空间分布产物（geoArtifacts）。
+
+    地图产物是展示性装饰数据，优先级低于主结果 rawResults：
+    超限时先逐级裁剪坐标产物的行数与点位，limit=0 时整体丢弃，
+    保证追问/筛选依赖的 rawResults 尽量完整保留。
+    """
+    result = metadata.get("summary")
+    if not isinstance(result, dict):
+        return
+    for artifact in result.get("geoArtifacts") or []:
+        if not isinstance(artifact, dict):
+            continue
+        rows = artifact.get("rows")
+        if isinstance(rows, list) and len(rows) > limit:
+            artifact["totalRows"] = max(int(artifact.get("totalRows") or 0), len(rows))
+            artifact["rows"] = rows[:limit]
+            artifact["truncated"] = True
+        if limit <= 0:
+            artifact.pop("geo", None)
+            continue
+        geo = artifact.get("geo")
+        if not isinstance(geo, dict):
+            continue
+        # 前端按 rows 渲染明细表、按 geo 渲染地图，两者按同一数量级裁剪
+        markers = geo.get("markers")
+        if isinstance(markers, list) and len(markers) > limit:
+            geo["markers"] = markers[:limit]
+        routes = geo.get("routes")
+        if isinstance(routes, list) and routes:
+            kept_routes = []
+            for route in routes[: max(1, limit // 10)]:
+                points = route.get("points")
+                if isinstance(points, list) and len(points) > limit:
+                    route = {**route, "points": points[:limit]}
+                kept_routes.append(route)
+            geo["routes"] = kept_routes
+        areas = geo.get("areas")
+        if isinstance(areas, list) and len(areas) > limit:
+            geo["areas"] = areas[:limit]
+
+
 def _fit_metadata(metadata: dict) -> str:
     """序列化 metadata，超出 MySQL TEXT 上限时按优先级压缩。
 
-    裁剪顺序：执行思考 → 审计用 schemaContext → 长答案 → 原始行数 → 思考整体丢弃。
+    裁剪顺序：执行思考 → 审计用 schemaContext → 长答案 → 中间步骤行 →
+    空间分布产物（geoArtifacts）→ 主结果原始行数 → 思考整体丢弃。
     只影响历史持久化，本次流式下发给前端的结果保持完整。
 
     Args:
@@ -255,14 +297,21 @@ def _fit_metadata(metadata: dict) -> str:
         _apply_step_row_limit(metadata, limit)
         text = json.dumps(metadata, ensure_ascii=False, default=str)
 
-    # 5. 仍超限：再压缩主结果行数
+    # 5. 压缩空间分布产物（装饰性地图数据，优先于主结果行牺牲）
+    for limit in (60, 30, 15, 5, 0):
+        if len(text.encode("utf-8")) <= _METADATA_MAX_BYTES:
+            break
+        _compress_geo_artifacts(metadata, limit)
+        text = json.dumps(metadata, ensure_ascii=False, default=str)
+
+    # 6. 仍超限：再压缩主结果行数（追问/筛选的数据命脉，最后才动）
     for limit in (200, 120, 80, 50, 30, 20, 10, 5, 2, 0):
         if len(text.encode("utf-8")) <= _METADATA_MAX_BYTES:
             break
         _apply_row_limit(metadata, limit)
         text = json.dumps(metadata, ensure_ascii=False, default=str)
 
-    # 6. 仍超限：丢弃执行思考
+    # 7. 仍超限：丢弃执行思考
     if len(text.encode("utf-8")) > _METADATA_MAX_BYTES:
         for step in steps:
             if isinstance(step, dict):
@@ -1020,24 +1069,6 @@ async def _agent_loop_with_fallback(
         yield event
 
 
-_DATA_REQUEST_WORDS = (
-    "统计", "查询", "列出", "对比", "排名", "趋势", "多少", "数量",
-    "战损", "出动架次", "成功率", "完好率", "平均值", "汇总", "占比",
-)
-
-
-def _looks_like_data_request(query: str) -> bool:
-    """判断问题是否明显需要业务数据（用于未选数据源时的澄清）。"""
-    text = str(query or "")
-    if not text:
-        return False
-    if any(word in text for word in (
-        "什么是", "定义", "原理", "概念", "什么意思", "方法", "区别", "含义", "介绍",
-    )):
-        return False
-    return any(word in text for word in _DATA_REQUEST_WORDS)
-
-
 async def _run_router_strict(
     *,
     request: EvaluationRequest,
@@ -1064,40 +1095,7 @@ async def _run_router_strict(
         previous_question=str(getattr(previous_result, "question", "") or ""),
         has_previous_result=bool(previous_result),
     )
-    # 指导性指令但没有上一轮结果：直接澄清，不猜测、不重新查库
-    try:
-        from agents.result_transform import is_transform_instruction
-
-        if is_transform_instruction(request.query) and not previous_result:
-            yield clarify_error(
-                "RESULT_CONTEXT_MISSING",
-                "当前会话没有可操作的上一轮结果。请先提问获取数据，再做图表或筛选。",
-                hint="例如先问：统计红蓝双方各机型的出动架次",
-                clarification={
-                    "kind": "result_context",
-                    "originalQuestion": request.query,
-                    "fields": [],
-                },
-            ).to_event(session_id)
-            return
-    except EvaluationError:
-        raise
-    except Exception as exc:
-        logger.debug("指导性指令预检失败：%s", exc)
-
-    # 需要数据的明显问题但没选数据源：先澄清，不让模型猜测或编造
-    if not request.database_id and _looks_like_data_request(request.query):
-        yield clarify_error(
-            "DATA_SOURCE_REQUIRED",
-            "该问题需要查询数据，请先在顶部选择一个数据源。",
-            hint="选择数据源后重新发送问题即可。",
-            clarification={
-                "kind": "data_source",
-                "originalQuestion": request.query,
-                "fields": [],
-            },
-        ).to_event(session_id)
-        return
+    # 所有输入问题统一交给意图识别大模型决策，入口不做任何规则预检或拦截
 
     # Phase 1.1: 组装预算 + 多轮记忆（新会话自动降级为空）
     await asyncio.to_thread(_prepare_budget_and_memory, ctx, request.query)
