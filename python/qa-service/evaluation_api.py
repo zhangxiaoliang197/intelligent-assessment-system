@@ -52,17 +52,10 @@ from agents.errors import (
     llm_error,
 )
 from agents.session_context import load_previous_result
-from agents import conversation_memory as shared_memory
+from agents import evaluation_memory
 
-# Phase 1: 多轮对话记忆持久化依赖
-from agents.token_budget import (
-    TokenUsage,
-    allocate_budget,
-    calibrated_estimate,
-    estimate_tokens,
-    load_context_window_from_config,
-    should_trigger_memory_compact,
-)
+# LLM 调用 usage 结构（用于预算估算与校准）
+from agents.token_budget import TokenUsage
 from chat_client import (
     get_context as _cs_get_ctx,
     update_context as _cs_update_ctx,
@@ -340,136 +333,15 @@ def _save_session_to_mysql(
 
 
 # ============================================================================
-# Phase 1: 多轮对话记忆持久化 —— 核心函数
+# 多轮对话记忆持久化 —— 评估分析专用入口
 # ============================================================================
-
-
-# ── 记忆优先级（分档裁剪时先丢低优先级的）────────────────────────────
-_MEMORY_PRIORITY_ORDER = ["metric", "data_query", "knowledge_qa", "chart",
-                          "geo", "skill", "mcp", "ontology_trace", "ontology_attribution"]
-_MEMORY_HIGH_PRIORITY = {"metric", "data_query"}  # 追问"这个指标/刚才的SQL"最常见
-
-
-def _load_history_dialogue(sid: str, max_rounds: int = 8) -> str:
-    """复用公共记忆模块读取最近 N 轮对话历史。"""
-    return shared_memory.load_history_dialogue(sid, max_rounds=max_rounds)
-
-
-def _extract_artifacts(turn_result: dict) -> list[dict]:
-    """从一轮执行的 result 对象里提取产物摘要。
-
-    丢弃冗长的 rawResults 原始数据行（只留前 10 行样本 + 行数），
-    保留对追问最有价值的字段：指标值、SQL、图表标题、地图范围。
-    """
-    artifacts = []
-    r = turn_result or {}
-
-    # 1. 指标计算结果
-    for m in (r.get("metricResults") or []):
-        artifacts.append({
-            "type": "metric",
-            "name": m.get("metricName", ""),
-            "value": str(m.get("value", ""))[:50],
-            "unit": m.get("unit", ""),
-            "definition": (m.get("definition") or m.get("description") or "")[:200],
-        })
-
-    # 2. 数据查询：优先使用 stepResults（保留每一步的 SQL、列名、样本与行数），
-    #    兼容旧结果只有 rawResults（行字典列表）的情况。
-    step_results = r.get("stepResults")
-    if isinstance(step_results, list) and step_results:
-        for item in step_results:
-            if not isinstance(item, dict):
-                continue
-            rows = [row for row in (item.get("rows") or [])[:10] if isinstance(row, dict)]
-            if not rows and not item.get("sql"):
-                continue
-            artifacts.append({
-                "type": "data_query",
-                "step": str(item.get("stepId") or ""),
-                "sql": str(item.get("sql") or "")[:500],
-                "columns": [str(c) for c in (item.get("columns") or [])][:12],
-                "rows_sample": [
-                    {k: str(v)[:30] for k, v in list(row.items())[:10]}
-                    for row in rows
-                ],
-                "rowCount": int(item.get("rowCount") or 0),
-            })
-    else:
-        rows = r.get("rawResults") or []
-        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
-            artifacts.append({
-                "type": "data_query",
-                "sql": str(r.get("generatedSql") or "")[:500],
-                "columns": [
-                    str(c) for c in (r.get("columns") or [])
-                ][:12] or [str(key) for key in list(rows[0].keys())[:12]],
-                "rows_sample": [
-                    {k: str(v)[:30] for k, v in list(row.items())[:10]}
-                    for row in rows[:10] if isinstance(row, dict)
-                ],
-                "rowCount": int(r.get("totalRows") or len(rows)),
-            })
-
-    # 3. 图表配置：chartConfig 可能是单个对象，也可能是列表
-    charts = r.get("chartConfig")
-    if isinstance(charts, dict):
-        charts = [charts]
-    if not isinstance(charts, list):
-        charts = []
-    for c in charts:
-        if not isinstance(c, dict):
-            continue
-        artifacts.append({
-            "type": "chart",
-            "title": c.get("title", ""),
-            "kind": c.get("kind", c.get("type", "")),
-            "xAxis": c.get("xAxis", ""),
-            "yAxis": c.get("yAxis", ""),
-        })
-
-    # 4. 地图产物：范围 + 要素类型
-    for g in (r.get("geoArtifacts") or []):
-        artifacts.append({
-            "type": "geo",
-            "bbox": g.get("bbox", []),
-            "featureCount": g.get("featureCount", 0),
-            "categories": g.get("categories", [])[:4],
-        })
-
-    # 5. Skill / MCP / 本体溯源
-    if r.get("executedSkillId"):
-        artifacts.append({"type": "skill", "skillId": r["executedSkillId"]})
-    for m in (r.get("mcpResults") or []):
-        artifacts.append({
-            "type": "mcp",
-            "tool": m.get("tool", ""),
-            "summary": (m.get("summary") or m.get("result") or "")[:300],
-        })
-    if r.get("ontology_trace"):
-        artifacts.append({"type": "ontology_trace", "summary": str(r["ontology_trace"])[:300]})
-    if r.get("ontology_attribution"):
-        artifacts.append({"type": "ontology_attribution", "summary": str(r["ontology_attribution"])[:300]})
-
-    return artifacts
-
-
-def _format_artifacts_for_prompt(artifacts_by_round: list[dict]) -> str:
-    """复用公共记忆模块格式化产物摘要。"""
-    return shared_memory.format_artifacts_for_prompt(artifacts_by_round)
-
-
-def _apply_budget(history_text: str, artifacts_text: str, summary_text: str,
-                  remaining_budget: int) -> tuple[str, str, str, dict]:
-    """复用公共记忆模块的预算分档裁剪。"""
-    return shared_memory.apply_budget(history_text, artifacts_text, summary_text, remaining_budget)
 
 
 def _prepare_budget_and_memory(ctx: RouteContext, query: str,
                                system_prompt_estimate: str = "") -> None:
-    """复用公共记忆模块完成预算读取、记忆加载与分档裁剪，并填回 RouteContext。"""
+    """通过评估分析专用记忆模块完成预算读取、记忆加载与分档裁剪，并填回 RouteContext。"""
     try:
-        bundle = shared_memory.prepare_memory(
+        bundle = evaluation_memory.prepare_memory(
             ctx.session_id,
             query,
             system_prompt_estimate=system_prompt_estimate,
@@ -480,7 +352,7 @@ def _prepare_budget_and_memory(ctx: RouteContext, query: str,
         ctx.memory_summary = bundle.summary
         ctx.budget_info = bundle.budget_info
     except Exception as e:
-        logger.warning("记忆准备失败，降级为无历史模式: %s", e)
+        logger.warning("评估记忆准备失败，降级为无历史模式: %s", e)
         ctx.budget_info = {"error": str(e)[:200]}
 
 
@@ -499,36 +371,21 @@ def _extract_result_from_metadata(metadata_str: str) -> Optional[dict]:
 
 
 def _save_turn_memory(sid: str, turn_result: dict, seq_asst: int) -> None:
-    """每轮结束后提取评估产物并复用公共记忆模块写入 artifact、按预算触发压缩。"""
+    """每轮结束后通过评估分析专用记忆模块提取产物、写入 artifact 并按预算触发压缩。"""
     if not turn_result:
         return
     try:
-        new_artifact = _extract_artifacts(turn_result)
+        new_artifact = evaluation_memory.extract_artifacts(turn_result)
         if not new_artifact:
             return
-        shared_memory.save_turn_memory(
+        evaluation_memory.save_turn_memory(
             sid,
             new_artifact,
             seq_asst,
             llm_call_fn=async_llm_call,
-            summary_label="评估分析系统",
         )
     except Exception as e:
-        logger.warning("保存本轮记忆失败（不影响主流程）: %s", e)
-
-
-async def _run_memory_compact_async(sid: str) -> None:
-    """复用公共记忆模块执行异步压缩。"""
-    await shared_memory.compact_memory_async(
-        sid, async_llm_call, summary_label="评估分析系统"
-    )
-
-
-async def _llm_summarize_artifacts(old_rounds: list[dict]) -> str:
-    """兼容旧调用：委托公共记忆模块的摘要逻辑。"""
-    return await shared_memory._summarize_artifacts(
-        old_rounds, async_llm_call, "评估分析系统"
-    )
+        logger.warning("保存本轮评估记忆失败（不影响主流程）: %s", e)
 
 
 def _delete_session_from_mysql(sid: str) -> bool:

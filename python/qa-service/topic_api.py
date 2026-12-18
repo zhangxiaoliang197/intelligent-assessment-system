@@ -6,7 +6,7 @@
     2. 通过 topic_datasource 绑定用户选择的数据源，彻底移除 CSV 读取与演示模式；
     3. 所有卡片数据一律通过业务 SQL 查询数据库（大模型生成 SQL 或用户自定义 SQL），
        Python 只做 SQL 执行与结果结构归一化，不做任何聚合计算；
-    4. 复用评估分析公共记忆模块（agents/conversation_memory）与路由内核（agents/router_core）
+    4. 使用专题定制独立记忆模块（agents/topic_memory）与路由内核（agents/router_core）
        实现多轮记忆注入、意图识别和追问修订；
     5. 每个板块持久化 querySpec 与结果快照，支持自动刷新保持数据最新。
 """
@@ -27,7 +27,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 import chat_client
-from agents import conversation_memory as shared_memory
+from agents import topic_memory
 from agents.session_context import fit_projection_json, project_topic_block, _parse_metadata
 import topic_config
 import topic_sql_harness
@@ -1780,12 +1780,12 @@ def _clear_conv_block_overrides(conv_id: str, block_id: str) -> None:
         logger.warning("清理专题卡片旧覆盖失败: conv=%s, block=%s, err=%s", conv_id, block_id, exc)
 
 
-def _load_memory_for_session(conv_id: str, query: str) -> shared_memory.MemoryBundle:
+def _load_memory_for_session(conv_id: str, query: str) -> topic_memory.MemoryBundle:
     try:
-        return shared_memory.prepare_memory(conv_id, query)
+        return topic_memory.prepare_memory(conv_id, query)
     except Exception as exc:  # noqa: BLE001
         logger.warning("专题记忆加载失败，降级无记忆: %s", exc)
-        return shared_memory.MemoryBundle()
+        return topic_memory.MemoryBundle()
 
 
 def _prepare_previous_block(conv_id: str) -> tuple[dict[str, Any] | None, str]:
@@ -2125,9 +2125,9 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
     # 在主事件循环中调用，超预算时可 create_task 异步压缩而不阻塞本轮响应
     try:
         if _is_dashboard_block(block):
-            artifacts = shared_memory.extract_topic_artifacts(block, intent)
+            artifacts = topic_memory.extract_topic_artifacts(block, intent)
             if artifacts:
-                shared_memory.save_turn_memory(
+                topic_memory.save_turn_memory(
                     conv_id,
                     artifacts,
                     asst_seq,

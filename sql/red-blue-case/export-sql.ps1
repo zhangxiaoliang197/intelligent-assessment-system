@@ -149,12 +149,27 @@ $headers = @{
     )
     "04-data-admin-config.sql"   = @(
         "-- 定位：系统元数据库（$AdminDbName）的配置数据（$($adminTables.Count) 张：数据源/驱动/数据集/指标/字段注解/语义同义词/MCP 工具/地图服务）。",
-        "-- 作用：让新环境开箱即用地看到 22 个数据集、8 个指标、250 个字段语义与 3 个 MCP 工具。",
+        "-- 作用：让新环境开箱即用地看到当前库内的全部数据集、指标、字段语义与 MCP 工具（数量在下方动态统计后回填）。",
         "-- 前置：$AdminDbName 库与表结构需先由 admin-service 启动时创建（ddl-auto）。",
         "-- 不含：ass_llm_config（含大模型密钥）与 ass_chat_* 会话数据，避免密钥与隐私入库。",
         "-- 生成时间：$stamp。"
     )
 }
+
+# ── 元库配置动态统计（避免头注释写死数量过时）：统计结果回填第 2 行 ──
+$dsCount = 0; $indCount = 0; $faCount = 0; $mcpCount = 0
+foreach ($stat in @(
+    @{ Var = "dsCount";  Sql = "SELECT COUNT(*) FROM ass_dataset" },
+    @{ Var = "indCount"; Sql = "SELECT COUNT(*) FROM ass_indicator" },
+    @{ Var = "faCount";  Sql = "SELECT COUNT(*) FROM ass_field_annotation" },
+    @{ Var = "mcpCount"; Sql = "SELECT COUNT(*) FROM ass_mcp_tool" }
+)) {
+    try {
+        $val = Invoke-Query $stat.Sql $AdminDbName
+        Set-Variable -Name $stat.Var -Value ([int]($val | Select-Object -First 1))
+    } catch { }
+}
+$headers["04-data-admin-config.sql"][1] = "-- 作用：让新环境开箱即用地看到 $dsCount 个数据集、$indCount 个指标、$faCount 个字段语义与 $mcpCount 个 MCP 工具。"
 
 # 写出 SQL：拼装头注释 + 统一 LF + UTF-8 无 BOM
 function Write-SqlFile([string]$Source, [string]$Target, [string[]]$Header) {

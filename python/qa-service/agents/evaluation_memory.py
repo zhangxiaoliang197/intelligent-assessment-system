@@ -1,13 +1,12 @@
-"""多轮对话记忆管理（评估分析与专题定制共用）。
+"""评估分析多轮对话记忆管理模块。
 
-文件定位：qa-service agents 层的公共会话记忆模块。
+文件定位：qa-service agents 层，评估分析（evaluation_api）专用记忆模块，与专题定制记忆完全隔离。
 作用：
-    1. 从 MySQL 会话消息读取最近对话历史；
-    2. 读取 ass_chat_context 中的结构化产物摘要与压缩总结，按 token 预算分档裁剪；
-    3. 每轮结束后把本轮产物摘要写入 ass_chat_context（context_type=artifact）；
-    4. 超过 token 预算阈值时异步调用大模型压缩旧轮次产物为 summary，并裁剪 artifact；
-    5. 提供评估分析与专题定制各自的产物提取适配入口。
-
+    1. 读取最近对话历史、结构化产物摘要与压缩总结；
+    2. 按模型上下文窗口与 token 预算分档裁剪记忆，供路由与结论生成注入；
+    3. 每轮结束后提取评估产物，写入 ass_chat_context(context_type="artifact")；
+    4. 超过预算阈值时异步调用大模型把旧轮次产物压缩为 summary，并裁剪 artifact；
+    5. 内置 token 估算、上下文窗口解析、预算分配与压缩触发判断，不依赖其他业务记忆模块。
 存储约定：
     - 对话消息：ass_chat_message（经 chat_client 读取）
     - 产物摘要：ass_chat_context(context_type="artifact")，JSON 数组 [{round, items: [...]}]
@@ -21,44 +20,69 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Optional
 
 import chat_client
-from agents.token_budget import (
-    allocate_budget,
-    estimate_tokens,
-    load_context_window_from_config,
-    should_trigger_memory_compact,
-)
 
-logger = logging.getLogger("conversation.memory")
+logger = logging.getLogger("evaluation.memory")
 
+# 产物展示/裁剪优先级：追问“这个指标”“刚才的 SQL”最常见，优先保留
 _MEMORY_PRIORITY_ORDER = [
-    "topic_block", "metric", "data_query", "chart", "geo", "knowledge_qa",
-    "skill", "mcp", "ontology_trace", "ontology_attribution",
+    "metric", "data_query", "knowledge_qa", "chart",
+    "geo", "skill", "mcp", "ontology_trace", "ontology_attribution",
 ]
-_MEMORY_HIGH_PRIORITY = {"topic_block", "metric", "data_query"}
+
+# model 名 → context_window 映射（显式配置缺失时的兜底）
+_MODEL_WINDOW_MAP: list[tuple[str, int]] = [
+    ("gpt-4o", 128000),
+    ("gpt-4-turbo", 128000),
+    ("gpt-4", 8192),
+    ("gpt-3.5", 16384),
+    ("glm-4", 128000),
+    ("glm-4.5", 128000),
+    ("glm-5", 128000),
+    ("deepseek-v3", 65536),
+    ("deepseek-chat", 16384),
+    ("deepseek-reasoner", 16384),
+    ("qwen-long", 32768),
+    ("qwen2.5", 32768),
+    ("qwen-omni", 32768),
+    ("qwen", 8192),
+    ("claude-3-opus", 200000),
+    ("claude-3.5-sonnet", 200000),
+    ("claude-3-sonnet", 200000),
+    ("claude-3-haiku", 200000),
+    ("claude", 100000),
+    ("llama-3.1-405b", 128000),
+    ("llama-3.1", 128000),
+    ("llama-3", 8192),
+    ("mistral-large", 32768),
+    ("mistral-medium", 32768),
+    ("gemma-2", 8192),
+    ("gemma", 8192),
+]
+DEFAULT_CONTEXT_WINDOW = 16384
+
+
+@dataclass
+class BudgetAllocation:
+    """一次评估请求的 token 预算分配结果。"""
+
+    context_window: int
+    system_tokens: int
+    query_tokens: int
+    response_reserve: int
+    remaining_for_memory: int
 
 
 @dataclass
 class MemoryBundle:
-    """一次请求可用的多轮记忆内容（已按预算裁剪）。"""
+    """一次评估请求可用的多轮记忆内容（已按预算裁剪）。"""
 
     summary: str = ""
     history: str = ""
     artifacts: str = ""
     budget_info: dict[str, Any] = field(default_factory=dict)
-
-    def to_prompt_text(self) -> str:
-        """拼装成可直接注入提示词的中文上下文文本。"""
-        parts: list[str] = []
-        if self.summary:
-            parts.append("【历史会话摘要（自动生成，覆盖较早轮次）】\n" + self.summary[:1200])
-        if self.history:
-            parts.append("【本会话最近几轮对话历史】\n" + self.history[:3000])
-        if self.artifacts:
-            parts.append("【本会话分析产物（结构化引用，每条标注所属轮次）】\n" + self.artifacts[:3000])
-        return "\n\n".join(parts)
 
 
 def _load_llm_config() -> dict[str, Any] | None:
@@ -71,6 +95,90 @@ def _load_llm_config() -> dict[str, Any] | None:
         return None
 
 
+def estimate_tokens(text: str) -> int:
+    """字符启发式估算 token 数：中文约 1.5 token/字，其余约 4 字符/token。"""
+    if not text:
+        return 0
+    chinese_count = 0
+    other_count = 0
+    for char in text:
+        cp = ord(char)
+        if (0x4E00 <= cp <= 0x9FFF
+                or 0x3400 <= cp <= 0x4DBF
+                or 0x20000 <= cp <= 0x2A6DF
+                or 0x2A700 <= cp <= 0x2B73F
+                or 0x2B740 <= cp <= 0x2B81F
+                or 0x2B820 <= cp <= 0x2CEAF
+                or 0xF900 <= cp <= 0xFAFF):
+            chinese_count += 1
+        else:
+            other_count += 1
+    raw = int(chinese_count * 1.5 + other_count / 4)
+    return int(raw * 1.10) + 10
+
+
+def guess_context_window(model_name: str) -> int:
+    """根据模型名猜测上下文窗口，无法命中时返回默认值。"""
+    if not model_name:
+        return DEFAULT_CONTEXT_WINDOW
+    lower = model_name.lower()
+    for key, window in _MODEL_WINDOW_MAP:
+        if key in lower:
+            return window
+    return DEFAULT_CONTEXT_WINDOW
+
+
+def load_context_window_from_config(llm_config: Optional[dict] = None) -> int:
+    """读取上下文窗口：显式配置优先，其次按模型名猜测，最后使用默认值。"""
+    if llm_config and llm_config.get("contextWindow"):
+        try:
+            val = int(llm_config["contextWindow"])
+            if val >= 512:
+                return val
+        except (ValueError, TypeError):
+            pass
+    if llm_config:
+        return guess_context_window(llm_config.get("model", ""))
+    return DEFAULT_CONTEXT_WINDOW
+
+
+def allocate_budget(context_window: int, system_prompt: str, query: str) -> BudgetAllocation:
+    """按上下文窗口分配系统提示、当前问题、输出预留与记忆可用预算。"""
+    system_tokens = estimate_tokens(system_prompt)
+    query_tokens = estimate_tokens(query)
+    response_reserve = max(int(context_window / 3), 1024)
+    remaining = context_window - system_tokens - query_tokens - response_reserve
+    if remaining < 512:
+        logger.warning(
+            "token 预算紧张：window=%s, system=%s, query=%s, reserve=%s, remaining=%s",
+            context_window, system_tokens, query_tokens, response_reserve, remaining,
+        )
+    return BudgetAllocation(
+        context_window=context_window,
+        system_tokens=system_tokens,
+        query_tokens=query_tokens,
+        response_reserve=response_reserve,
+        remaining_for_memory=max(remaining, 0),
+    )
+
+
+def should_trigger_memory_compact(
+    artifact_tokens: int,
+    summary_tokens: int,
+    history_rounds: int,
+    context_window: int,
+    response_reserve: int,
+    system_prompt_tokens: int,
+) -> bool:
+    """判断是否触发记忆异步压缩：轮次 ≥3 且已用与预估总 token 达到 80% 阈值。"""
+    if history_rounds < 3:
+        return False
+    future_guaranteed = system_prompt_tokens + 300 + min(history_rounds * 400, 2000)
+    used_plus_future = artifact_tokens + summary_tokens + future_guaranteed
+    threshold = int((context_window - response_reserve) * 0.80)
+    return used_plus_future >= threshold
+
+
 def load_history_dialogue(session_id: str, max_rounds: int = 8) -> str:
     """从 MySQL 读取最近 N 轮 user/assistant 消息，拼成 LLM 可读的历史文本。"""
     if not session_id:
@@ -79,16 +187,16 @@ def load_history_dialogue(session_id: str, max_rounds: int = 8) -> str:
         resp = chat_client.get_messages(session_id, limit=max_rounds * 2)
         if not resp.get("success"):
             return ""
-    except Exception as e:
-        logger.warning("加载历史对话失败: %s", e)
+    except Exception as exc:
+        logger.warning("加载历史对话失败: %s", exc)
         return ""
     msgs = resp.get("data") or []
     if not msgs:
         return ""
     lines: list[str] = []
-    for m in msgs:
-        role = m.get("role", "")
-        content = (m.get("content") or "")[:500]
+    for message in msgs:
+        role = message.get("role", "")
+        content = (message.get("content") or "")[:500]
         if role == "user":
             lines.append(f"用户：{content}")
         elif role == "assistant":
@@ -97,9 +205,9 @@ def load_history_dialogue(session_id: str, max_rounds: int = 8) -> str:
 
 
 def _format_artifact_item(art: dict[str, Any]) -> str:
-    """格式化单条产物摘要为中文文本。"""
-    t = art.get("type", "other")
-    if t == "metric":
+    """把单条评估产物摘要格式化为中文文本。"""
+    art_type = art.get("type", "other")
+    if art_type == "metric":
         line = (
             f"指标[{art.get('name', '')}] = {art.get('value', '')}"
             f"{(' ' + art['unit']) if art.get('unit') else ''}"
@@ -107,7 +215,7 @@ def _format_artifact_item(art: dict[str, Any]) -> str:
         if art.get("definition"):
             line += f" 口径：{art['definition']}"
         return line
-    if t == "data_query":
+    if art_type == "data_query":
         line = f"数据查询 SQL: {art.get('sql', '')}"
         if art.get("columns"):
             line += f"\n  列: {', '.join(str(c) for c in art['columns'])}"
@@ -115,41 +223,31 @@ def _format_artifact_item(art: dict[str, Any]) -> str:
             line += f"\n  样本: {art['rows_sample'][:5]}"
         line += f"\n  总行数: {art.get('rowCount', 0)}"
         return line
-    if t == "topic_block":
-        payload = {
-            k: art.get(k)
-            for k in (
-                "blockId", "title", "template", "metric", "side", "dimension",
-                "sqlSource", "databaseName", "rowCount", "columns",
-            )
-            if art.get(k) not in (None, "")
-        }
-        return "专题板块: " + json.dumps(payload, ensure_ascii=False)
-    if t == "chart":
+    if art_type == "chart":
         line = f"图表 标题: {art.get('title', '')}  类型: {art.get('kind', '')}"
         if art.get("xAxis"):
             line += f"  X轴: {art['xAxis']}"
         if art.get("yAxis"):
             line += f"  Y轴: {art['yAxis']}"
         return line
-    if t == "geo":
+    if art_type == "geo":
         return (
             f"地图 范围: bbox={art.get('bbox', [])}"
             f"  要素数: {art.get('featureCount', 0)}"
             f"  类型: {art.get('categories', [])}"
         )
-    if t == "skill":
+    if art_type == "skill":
         return f"Skill 执行: {art.get('skillId', '')}"
-    if t == "mcp":
+    if art_type == "mcp":
         return f"MCP 工具[{art.get('tool', '')}] 结果摘要: {art.get('summary', '')}"
-    if t in ("ontology_trace", "ontology_attribution"):
-        label = "溯源" if t == "ontology_trace" else "归因"
+    if art_type in ("ontology_trace", "ontology_attribution"):
+        label = "溯源" if art_type == "ontology_trace" else "归因"
         return f"本体{label}: {art.get('summary', '')}"
     return f"{art}"
 
 
 def format_artifacts_for_prompt(artifacts_by_round: list[dict]) -> str:
-    """把 artifact JSON 渲染成 LLM 好读的结构化文本。"""
+    """把评估产物 JSON 渲染成按轮次分组的可读文本。"""
     if not artifacts_by_round:
         return ""
     sections: list[str] = []
@@ -165,7 +263,6 @@ def format_artifacts_for_prompt(artifacts_by_round: list[dict]) -> str:
         for priority_type in _MEMORY_PRIORITY_ORDER:
             for art in grouped.get(priority_type, []):
                 section_lines.append(_format_artifact_item(art))
-        # 未知类型兜底，保证不丢信息也不崩溃
         for other_type, values in grouped.items():
             if other_type in _MEMORY_PRIORITY_ORDER:
                 continue
@@ -224,7 +321,7 @@ def apply_budget(
         blocks = artifacts_text.split("\n── ")
         kept_blocks: list[str] = []
         for block in blocks:
-            if any(key in block for key in ("指标", "数据查询", "专题板块")):
+            if any(key in block for key in ("指标", "数据查询")):
                 kept_blocks.append("── " + block if not block.startswith("──") else block)
         artifacts_text = "\n\n".join(kept_blocks) if kept_blocks else ""
         used_artifacts = estimate_tokens(artifacts_text)
@@ -246,7 +343,7 @@ def prepare_memory(
     system_prompt_estimate: str = "",
     llm_config: dict[str, Any] | None = None,
 ) -> MemoryBundle:
-    """读取预算与记忆并分档裁剪；任何失败都降级为空记忆。"""
+    """读取预算与评估记忆并分档裁剪；任何失败都降级为空记忆。"""
     bundle = MemoryBundle()
     if not session_id:
         return bundle
@@ -262,8 +359,8 @@ def prepare_memory(
             ctx_resp = chat_client.get_context(session_id, context_type="summary")
             if ctx_resp.get("success"):
                 summary_text = (ctx_resp.get("data") or {}).get("content", "") or ""
-        except Exception as e:
-            logger.debug("加载记忆 summary 失败（新会话无数据属正常）: %s", e)
+        except Exception as exc:
+            logger.debug("加载记忆 summary 失败（新会话无数据属正常）: %s", exc)
 
         artifacts_text = ""
         try:
@@ -277,8 +374,8 @@ def prepare_memory(
                             artifacts_text = format_artifacts_for_prompt(rounds)
                     except json.JSONDecodeError:
                         logger.warning("记忆 artifact JSON 解析失败，跳过")
-        except Exception as e:
-            logger.debug("加载记忆 artifact 失败（新会话无数据属正常）: %s", e)
+        except Exception as exc:
+            logger.debug("加载记忆 artifact 失败（新会话无数据属正常）: %s", exc)
 
         if summary_text or history_text or artifacts_text:
             summary_text, history_text, artifacts_text, debug_info = apply_budget(
@@ -291,7 +388,7 @@ def prepare_memory(
                 **debug_info,
             }
             logger.info(
-                "记忆预算: window=%s, tier=%s, summary=%s, history=%s, artifacts=%s",
+                "评估记忆预算: window=%s, tier=%s, summary=%s, history=%s, artifacts=%s",
                 context_window,
                 debug_info.get("tier"),
                 estimate_tokens(summary_text),
@@ -308,101 +405,112 @@ def prepare_memory(
         bundle.summary = summary_text
         bundle.history = history_text
         bundle.artifacts = artifacts_text
-    except Exception as e:
-        logger.warning("记忆准备失败，降级为无历史模式: %s", e)
-        bundle.budget_info = {"error": str(e)[:200]}
+    except Exception as exc:
+        logger.warning("评估记忆准备失败，降级为无历史模式: %s", exc)
+        bundle.budget_info = {"error": str(exc)[:200]}
     return bundle
 
 
-def memory_degrade_tiers(bundle: MemoryBundle) -> list[MemoryBundle]:
-    """token 超限时的三级降级候选：完整 → 仅 summary → 全丢。"""
-    return [
-        bundle,
-        MemoryBundle(summary=bundle.summary, budget_info={**bundle.budget_info, "degradeTier": 1}),
-        MemoryBundle(budget_info={**bundle.budget_info, "degradeTier": 2}),
-    ]
+def extract_artifacts(turn_result: dict) -> list[dict]:
+    """从一轮评估结果中提取产物摘要。
 
+    丢弃冗长的 rawResults 原始数据行（只留前 10 行样本 + 行数），
+    保留对追问最有价值的字段：指标值、SQL、图表标题、地图范围。
+    """
+    artifacts: list[dict] = []
+    result = turn_result or {}
 
-def extract_topic_artifacts(block: dict[str, Any], intent: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """从专题板块提取可写入记忆的结构化产物摘要。"""
-    if not isinstance(block, dict):
-        return []
-    artifacts: list[dict[str, Any]] = []
-    block_type = str(block.get("type") or "")
-    query_spec = block.get("querySpec") or {}
-    rows = block.get("rows") if isinstance(block.get("rows"), list) else []
-    geo_points = block.get("geoPoints") if isinstance(block.get("geoPoints"), list) else []
-    routes = block.get("routes") if isinstance(block.get("routes"), list) else []
-    circles = block.get("circles") if isinstance(block.get("circles"), list) else []
-
-    block_id = str(block.get("id", "") or "")
-    artifacts.append({
-        "type": "topic_block",
-        "blockId": block_id,
-        "title": block.get("title", ""),
-        "template": block.get("template") or block_type,
-        "metric": query_spec.get("metric") or (intent or {}).get("metric") or "",
-        "side": (query_spec.get("params") or {}).get("side") or (intent or {}).get("side") or "",
-        "dimension": (query_spec.get("params") or {}).get("dimension") or (intent or {}).get("dimension") or "",
-        "sqlSource": query_spec.get("sqlSource") or "",
-        "databaseId": query_spec.get("databaseId") or "",
-        "databaseName": query_spec.get("databaseName") or "",
-        "rowCount": len(rows) if rows else (len(geo_points) if geo_points else 0),
-        "columns": list(block.get("columns") or [])[:12],
-    })
-
-    if block_type == "metric":
+    # 1. 指标计算结果
+    for metric in (result.get("metricResults") or []):
         artifacts.append({
             "type": "metric",
-            "blockId": block_id,
-            "name": block.get("title", ""),
-            "value": str(block.get("value", ""))[:50],
-            "unit": block.get("unit", ""),
+            "name": metric.get("metricName", ""),
+            "value": str(metric.get("value", ""))[:50],
+            "unit": metric.get("unit", ""),
+            "definition": (metric.get("definition") or metric.get("description") or "")[:200],
         })
 
-    if query_spec.get("sql"):
-        rows_sample = [
-            {k: str(v)[:30] for k, v in list(row.items())[:10]}
-            for row in rows[:10] if isinstance(row, dict)
-        ]
-        columns = [str(c) for c in (block.get("columns") or [])][:12]
-        if not columns and rows and isinstance(rows[0], dict):
-            columns = [str(c) for c in rows[0].keys()][:12]
-        artifacts.append({
-            "type": "data_query",
-            "blockId": block_id,
-            "sql": str(query_spec.get("sql") or "")[:500],
-            "columns": columns,
-            "rows_sample": rows_sample,
-            "rowCount": int(block.get("rowCount") or len(rows)),
-        })
+    # 2. 数据查询：优先使用 stepResults，兼容旧结果只有 rawResults 的情况
+    step_results = result.get("stepResults")
+    if isinstance(step_results, list) and step_results:
+        for item in step_results:
+            if not isinstance(item, dict):
+                continue
+            rows = [row for row in (item.get("rows") or [])[:10] if isinstance(row, dict)]
+            if not rows and not item.get("sql"):
+                continue
+            artifacts.append({
+                "type": "data_query",
+                "step": str(item.get("stepId") or ""),
+                "sql": str(item.get("sql") or "")[:500],
+                "columns": [str(c) for c in (item.get("columns") or [])][:12],
+                "rows_sample": [
+                    {k: str(v)[:30] for k, v in list(row.items())[:10]}
+                    for row in rows
+                ],
+                "rowCount": int(item.get("rowCount") or 0),
+            })
+    else:
+        rows = result.get("rawResults") or []
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            artifacts.append({
+                "type": "data_query",
+                "sql": str(result.get("generatedSql") or "")[:500],
+                "columns": [
+                    str(c) for c in (result.get("columns") or [])
+                ][:12] or [str(key) for key in list(rows[0].keys())[:12]],
+                "rows_sample": [
+                    {k: str(v)[:30] for k, v in list(row.items())[:10]}
+                    for row in rows[:10] if isinstance(row, dict)
+                ],
+                "rowCount": int(result.get("totalRows") or len(rows)),
+            })
 
-    if block_type in ("bar", "line", "pie", "radar", "gauge"):
-        cfg = block.get("config") or {}
+    # 3. 图表配置：chartConfig 可能是单个对象，也可能是列表
+    charts = result.get("chartConfig")
+    if isinstance(charts, dict):
+        charts = [charts]
+    if not isinstance(charts, list):
+        charts = []
+    for chart in charts:
+        if not isinstance(chart, dict):
+            continue
         artifacts.append({
             "type": "chart",
-            "blockId": block_id,
-            "title": block.get("title", ""),
-            "kind": block_type,
-            "xAxis": cfg.get("xField", ""),
-            "yAxis": cfg.get("yField", ""),
+            "title": chart.get("title", ""),
+            "kind": chart.get("kind", chart.get("type", "")),
+            "xAxis": chart.get("xAxis", ""),
+            "yAxis": chart.get("yAxis", ""),
         })
 
-    if block_type == "map" or geo_points or routes:
+    # 4. 地图产物：范围 + 要素类型
+    for geo in (result.get("geoArtifacts") or []):
         artifacts.append({
             "type": "geo",
-            "blockId": block_id,
-            "bbox": [],
-            "featureCount": len(geo_points) + sum(len(r.get("points") or []) for r in routes if isinstance(r, dict)),
-            "categories": [
-                block.get("title", ""),
-                f"circuits={len(circles)}" if circles else "",
-            ][:4],
+            "bbox": geo.get("bbox", []),
+            "featureCount": geo.get("featureCount", 0),
+            "categories": geo.get("categories", [])[:4],
         })
+
+    # 5. Skill / MCP / 本体溯源
+    if result.get("executedSkillId"):
+        artifacts.append({"type": "skill", "skillId": result["executedSkillId"]})
+    for mcp in (result.get("mcpResults") or []):
+        artifacts.append({
+            "type": "mcp",
+            "tool": mcp.get("tool", ""),
+            "summary": (mcp.get("summary") or mcp.get("result") or "")[:300],
+        })
+    if result.get("ontology_trace"):
+        artifacts.append({"type": "ontology_trace", "summary": str(result["ontology_trace"])[:300]})
+    if result.get("ontology_attribution"):
+        artifacts.append({"type": "ontology_attribution", "summary": str(result["ontology_attribution"])[:300]})
+
     return artifacts
 
 
 def _read_artifact_rounds(session_id: str) -> list[dict]:
+    """读取会话已写入的 artifact 轮次列表，失败返回空列表。"""
     try:
         resp = chat_client.get_context(session_id, context_type="artifact")
         if not resp.get("success"):
@@ -419,10 +527,10 @@ def _read_artifact_rounds(session_id: str) -> list[dict]:
 async def _summarize_artifacts(
     old_rounds: list[dict],
     llm_call_fn: Callable[[str, str], Awaitable[str]],
-    summary_label: str,
 ) -> str:
+    """调用大模型把旧轮次产物压缩为自然语言总结。"""
     prompt_payload = json.dumps(old_rounds, ensure_ascii=False, indent=2)[:6000]
-    system = f"你是{summary_label}的会话记忆整理助手。"
+    system = "你是评估分析系统的会话记忆整理助手。"
     user = (
         f"以下是本会话前几轮产生的分析产物摘要（共 {len(old_rounds)} 轮）：\n\n"
         f"{prompt_payload}\n\n"
@@ -440,10 +548,9 @@ async def _summarize_artifacts(
 async def compact_memory_async(
     session_id: str,
     llm_call_fn: Callable[[str, str], Awaitable[str]],
-    summary_label: str = "评估分析系统",
     keep_recent: int = 2,
 ) -> None:
-    """异步压缩：把最旧轮次产物调 LLM 生成自然语言摘要，artifact 只保留最近 N 轮。"""
+    """异步压缩评估记忆：旧轮次产物生成 summary，artifact 只保留最近 N 轮。"""
     try:
         all_rounds = _read_artifact_rounds(session_id)
         if len(all_rounds) < 4:
@@ -451,9 +558,9 @@ async def compact_memory_async(
         old_rounds = all_rounds[:-keep_recent]
         recent_rounds = all_rounds[-keep_recent:]
         try:
-            summary_text = await _summarize_artifacts(old_rounds, llm_call_fn, summary_label)
-        except Exception as e:
-            logger.warning("记忆压缩 LLM 调用失败，跳过: %s", e)
+            summary_text = await _summarize_artifacts(old_rounds, llm_call_fn)
+        except Exception as exc:
+            logger.warning("评估记忆压缩 LLM 调用失败，跳过: %s", exc)
             return
         if not summary_text:
             return
@@ -472,16 +579,14 @@ async def compact_memory_async(
             token_estimate=estimate_tokens(trimmed_json),
         )
         logger.info(
-            "记忆压缩完成: sid=%s, 保留轮次=%s, artifact_tokens=%s, summary_tokens=%s",
+            "评估记忆压缩完成: sid=%s, 保留轮次=%s, artifact_tokens=%s, summary_tokens=%s",
             session_id,
             keep_recent,
             estimate_tokens(trimmed_json),
             estimate_tokens(summary_text),
         )
-        # 刷新内存计数展示
-        _ = recent_rounds
-    except Exception as e:
-        logger.warning("异步记忆压缩异常: %s", e)
+    except Exception as exc:
+        logger.warning("评估异步记忆压缩异常: %s", exc)
 
 
 def save_turn_memory(
@@ -490,37 +595,12 @@ def save_turn_memory(
     seq_asst: int,
     *,
     llm_call_fn: Callable[[str, str], Awaitable[str]] | None = None,
-    summary_label: str = "专题定制系统",
-    replaces_block_id: str = "",
 ) -> None:
-    """每轮结束后写入本轮产物，并按 token 预算决定是否触发异步压缩。
-
-    replaces_block_id 非空表示本轮原地修订了该卡片，写入前移除历史轮次中同卡片的旧产物，
-    避免后续路由同时看到同一卡片的新旧两个版本。
-    """
+    """每轮结束后写入评估产物，并按 token 预算决定是否触发异步压缩。"""
     if not session_id or not artifacts:
         return
     try:
         existing_rounds = _read_artifact_rounds(session_id)
-        target_block_id = str(replaces_block_id or "").strip()
-        if target_block_id:
-            cleaned_rounds: list[dict[str, Any]] = []
-            for round_item in existing_rounds:
-                if not isinstance(round_item, dict):
-                    continue
-                items = round_item.get("items")
-                if not isinstance(items, list):
-                    continue
-                kept_items = [
-                    item for item in items
-                    if not (
-                        isinstance(item, dict)
-                        and str(item.get("blockId") or "") == target_block_id
-                    )
-                ]
-                if kept_items:
-                    cleaned_rounds.append({**round_item, "items": kept_items})
-            existing_rounds = cleaned_rounds
         existing_rounds.append({"round": seq_asst, "items": artifacts})
         merged_json = json.dumps(existing_rounds, ensure_ascii=False)
         token_est = estimate_tokens(merged_json)
@@ -552,7 +632,7 @@ def save_turn_memory(
             system_prompt_tokens=1200,
         ):
             logger.info(
-                "记忆预算触发异步压缩: sid=%s, rounds=%s, artifact_tokens=%s",
+                "评估记忆预算触发异步压缩: sid=%s, rounds=%s, artifact_tokens=%s",
                 session_id,
                 len(existing_rounds),
                 token_est,
@@ -560,13 +640,8 @@ def save_turn_memory(
             if llm_call_fn is not None:
                 try:
                     loop = asyncio.get_running_loop()
-                    loop.create_task(
-                        compact_memory_async(session_id, llm_call_fn, summary_label=summary_label)
-                    )
+                    loop.create_task(compact_memory_async(session_id, llm_call_fn))
                 except RuntimeError:
-                    # 无运行事件循环（如同步测试环境）时直接同步执行
-                    asyncio.run(
-                        compact_memory_async(session_id, llm_call_fn, summary_label=summary_label)
-                    )
-    except Exception as e:
-        logger.warning("保存本轮记忆失败（不影响主流程）: %s", e)
+                    asyncio.run(compact_memory_async(session_id, llm_call_fn))
+    except Exception as exc:
+        logger.warning("保存本轮评估记忆失败（不影响主流程）: %s", exc)

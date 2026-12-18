@@ -1,7 +1,7 @@
-"""多轮对话记忆公共模块单元测试。
+"""专题定制记忆模块单元测试。
 
-文件定位：qa-service 测试文件，覆盖 agents/conversation_memory 的记忆读写、产物提取与压缩。
-作用：确认评估分析与专题定制共用同一套记忆逻辑时读写与压缩行为正确。
+文件定位：qa-service 测试文件，覆盖 agents/topic_memory 的记忆读写、产物提取与压缩。
+作用：确认专题定制独立记忆模块的板块产物提取、原地替换、写入与压缩行为正确。
 """
 import asyncio
 import json
@@ -14,7 +14,7 @@ SERVICE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if SERVICE_ROOT not in sys.path:
     sys.path.insert(0, SERVICE_ROOT)
 
-from agents import conversation_memory as cm  # noqa: E402
+from agents import topic_memory as tm  # noqa: E402
 
 
 class MemoryStore:
@@ -37,7 +37,7 @@ class MemoryStore:
         return {"success": True}
 
 
-class ConversationMemoryTest(unittest.TestCase):
+class TopicMemoryTest(unittest.TestCase):
     def test_extract_topic_artifacts(self):
         block = {
             "id": "blk_1",
@@ -53,13 +53,12 @@ class ConversationMemoryTest(unittest.TestCase):
                 "databaseId": "db_test", "databaseName": "测试库",
             },
         }
-        arts = cm.extract_topic_artifacts(block, {"side": "red", "dimension": "base"})
+        arts = tm.extract_topic_artifacts(block, {"side": "red", "dimension": "base"})
         types = {a["type"] for a in arts}
         self.assertIn("topic_block", types)
         self.assertIn("data_query", types)
         self.assertIn("chart", types)
         self.assertEqual(arts[0]["blockId"], "blk_1")
-        # 所有产物条目都要携带卡片 id，便于修订时按卡片去旧
         self.assertTrue(all(item.get("blockId") == "blk_1" for item in arts))
 
     def test_prepare_memory_reads_history_and_summary(self):
@@ -73,22 +72,23 @@ class ConversationMemoryTest(unittest.TestCase):
             "round": 1,
             "items": [{"type": "topic_block", "title": "红方各基地战备完好率", "template": "bar"}],
         }], ensure_ascii=False)
-        with patch.object(cm.chat_client, "get_messages", side_effect=store.get_messages), \
-                patch.object(cm.chat_client, "get_context", side_effect=store.get_context), \
-                patch.object(cm, "_load_llm_config", return_value={"model": "deepseek-chat"}):
-            bundle = cm.prepare_memory("sid1", "那蓝方呢")
+        with patch.object(tm.chat_client, "get_messages", side_effect=store.get_messages), \
+                patch.object(tm.chat_client, "get_context", side_effect=store.get_context), \
+                patch.object(tm, "_load_llm_config", return_value={"model": "deepseek-chat"}):
+            bundle = tm.prepare_memory("sid1", "那蓝方呢")
         self.assertIn("历史总结", bundle.summary)
         self.assertIn("红方各基地战备完好率", bundle.history)
         self.assertIn("专题板块", bundle.artifacts)
         self.assertIn("tier", bundle.budget_info)
+        self.assertIn("专题板块", bundle.to_prompt_text())
 
     def test_save_turn_memory_appends_artifact(self):
         store = MemoryStore()
-        with patch.object(cm.chat_client, "get_context", side_effect=store.get_context), \
-                patch.object(cm.chat_client, "update_context", side_effect=store.update_context), \
-                patch.object(cm, "_load_llm_config", return_value={"model": "deepseek-chat"}), \
-                patch.object(cm, "should_trigger_memory_compact", return_value=False):
-            cm.save_turn_memory("sid2", [{"type": "topic_block", "title": "板块1"}], 2)
+        with patch.object(tm.chat_client, "get_context", side_effect=store.get_context), \
+                patch.object(tm.chat_client, "update_context", side_effect=store.update_context), \
+                patch.object(tm, "_load_llm_config", return_value={"model": "deepseek-chat"}), \
+                patch.object(tm, "should_trigger_memory_compact", return_value=False):
+            tm.save_turn_memory("sid2", [{"type": "topic_block", "title": "板块1"}], 2)
         raw = store.ctx[("sid2", "artifact")]
         data = json.loads(raw)
         self.assertEqual(len(data), 1)
@@ -105,11 +105,11 @@ class ConversationMemoryTest(unittest.TestCase):
                 {"type": "topic_block", "blockId": "blk_2", "title": "另一张卡片"},
             ]},
         ], ensure_ascii=False)
-        with patch.object(cm.chat_client, "get_context", side_effect=store.get_context), \
-                patch.object(cm.chat_client, "update_context", side_effect=store.update_context), \
-                patch.object(cm, "_load_llm_config", return_value={"model": "deepseek-chat"}), \
-                patch.object(cm, "should_trigger_memory_compact", return_value=False):
-            cm.save_turn_memory(
+        with patch.object(tm.chat_client, "get_context", side_effect=store.get_context), \
+                patch.object(tm.chat_client, "update_context", side_effect=store.update_context), \
+                patch.object(tm, "_load_llm_config", return_value={"model": "deepseek-chat"}), \
+                patch.object(tm, "should_trigger_memory_compact", return_value=False):
+            tm.save_turn_memory(
                 "sid4",
                 [
                     {"type": "topic_block", "blockId": "blk_1", "title": "新卡片"},
@@ -136,9 +136,9 @@ class ConversationMemoryTest(unittest.TestCase):
         async def fake_llm(system, user):
             return "这是压缩总结"
 
-        with patch.object(cm.chat_client, "get_context", side_effect=store.get_context), \
-                patch.object(cm.chat_client, "update_context", side_effect=store.update_context):
-            asyncio.run(cm.compact_memory_async("sid3", fake_llm, summary_label="专题定制系统"))
+        with patch.object(tm.chat_client, "get_context", side_effect=store.get_context), \
+                patch.object(tm.chat_client, "update_context", side_effect=store.update_context):
+            asyncio.run(tm.compact_memory_async("sid3", fake_llm, summary_label="专题定制系统"))
         self.assertEqual(store.ctx[("sid3", "summary")], "这是压缩总结")
         kept = json.loads(store.ctx[("sid3", "artifact")])
         self.assertEqual(len(kept), 2)

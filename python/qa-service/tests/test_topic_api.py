@@ -448,7 +448,7 @@ class TopicApiTest(unittest.TestCase):
                 patch.object(topic_api.chat_client, "add_message_batch",
                              return_value={"success": True, "data": {"messages": [{"sequenceNum": 1}]}}) as mock_batch, \
                 patch.object(topic_api.chat_client, "add_message") as mock_single:
-            mock_mem.return_value = topic_api.shared_memory.MemoryBundle()
+            mock_mem.return_value = topic_api.topic_memory.MemoryBundle()
             res = asyncio.run(topic_api.ask_in_conversation("c1", ask))
         self.assertTrue(res["success"])
         self.assertEqual(mock_batch.call_count, 1)
@@ -464,7 +464,7 @@ class TopicApiTest(unittest.TestCase):
                 patch.object(topic_api.chat_client, "add_message_batch",
                              return_value={"success": False, "message": "模拟事务失败"}) as mock_batch2, \
                 patch.object(topic_api.chat_client, "add_message") as mock_single2:
-            mock_mem2.return_value = topic_api.shared_memory.MemoryBundle()
+            mock_mem2.return_value = topic_api.topic_memory.MemoryBundle()
             with self.assertRaises(HTTPException) as cm:
                 asyncio.run(topic_api.ask_in_conversation("c1", ask))
         self.assertEqual(cm.exception.status_code, 503)
@@ -771,7 +771,7 @@ class TopicApiTest(unittest.TestCase):
                 patch.object(topic_api, "_save_conv_snapshots") as mock_snap, \
                 patch.object(topic_api.chat_client, "add_message_batch",
                              return_value={"success": True, "data": {"messages": [{"sequenceNum": 3}]}}):
-            topic_api._load_memory_for_session.return_value = topic_api.shared_memory.MemoryBundle()
+            topic_api._load_memory_for_session.return_value = topic_api.topic_memory.MemoryBundle()
             res = asyncio.run(topic_api.ask_in_conversation("c1", topic_api.AskRequest(query="换成饼图")))
         self.assertEqual(res["block"]["id"], "blk_prev")
         self.assertEqual(res["block"]["type"], "pie")
@@ -805,7 +805,7 @@ class TopicApiTest(unittest.TestCase):
                 patch.object(topic_api, "_save_conv_snapshots") as mock_snap, \
                 patch.object(topic_api.chat_client, "add_message_batch",
                              return_value={"success": True, "data": {"messages": [{"sequenceNum": 3}]}}):
-            topic_api._load_memory_for_session.return_value = topic_api.shared_memory.MemoryBundle()
+            topic_api._load_memory_for_session.return_value = topic_api.topic_memory.MemoryBundle()
             res = asyncio.run(topic_api.ask_in_conversation("c1", topic_api.AskRequest(query="只看红方")))
         self.assertEqual(res["block"]["id"], "blk_map")
         self.assertEqual(len(res["block"]["layers"]), 1)

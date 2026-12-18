@@ -81,7 +81,7 @@ class RouteContext:
     previous_question: str = ""
     has_previous_result: bool = False
 
-    # 多轮对话记忆（由 conversation_memory 注入；空字符串表示无历史）
+    # 多轮对话记忆（由 evaluation_memory / topic_memory 分别注入；空字符串表示无历史）
     history_text: str = ""
     memory_artifacts: str = ""
     memory_summary: str = ""
