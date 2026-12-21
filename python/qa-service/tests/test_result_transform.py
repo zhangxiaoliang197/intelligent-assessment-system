@@ -61,6 +61,16 @@ class TransformRuleTest(unittest.TestCase):
         self.assertEqual("机型", chart["xAxis"])
         self.assertIn("出动架次", chart["yAxis"])
 
+    def test_radar_chart_rule(self):
+        """"用雷达图"指令解析为 radar 类型，数值列作维度。"""
+        spec = parse_transform_rules("用雷达图展示以上数据", _rows(), list(_rows()[0].keys()))
+        self.assertIsNotNone(spec)
+        chart = next(op for op in spec["ops"] if op["op"] == "set_chart")
+        self.assertEqual("radar", chart["vizType"])
+        self.assertEqual("机型", chart["xAxis"])
+        self.assertIn("出动架次", chart["yAxis"])
+        self.assertIn("成功率", chart["yAxis"])
+
     def test_filter_rule(self):
         spec = parse_transform_rules("只看红方", _rows(), list(_rows()[0].keys()))
         self.assertIsNotNone(spec)
@@ -109,6 +119,15 @@ class TransformRunTest(unittest.TestCase):
         self.assertEqual("bar", result["chartConfig"]["vizType"])
         self.assertTrue(result["need_conclusion"])
         self.assertEqual("msg-1", result["transformOf"])
+
+    def test_radar_chart_transform(self):
+        """雷达图结果变换：类型写入 chartConfig 且通过校验。"""
+        result = asyncio.run(
+            run_result_transform("用雷达图展示以上数据", _previous(), None)
+        )
+        self.assertEqual("radar", result["chartConfig"]["vizType"])
+        self.assertTrue(result["need_chart"])
+        self.assertEqual(4, len(result["rawResults"]))
 
     def test_filter_transform(self):
         result = asyncio.run(

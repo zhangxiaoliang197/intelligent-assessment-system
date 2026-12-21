@@ -15,7 +15,10 @@ import topic_config
 
 logger = logging.getLogger("topic.result_infer")
 
-TEMPLATES = {"map", "bar", "line", "pie", "table", "metric"}
+TEMPLATES = {"map", "bar", "line", "pie", "table", "metric", "radar"}
+# 雷达图维度数量下限与系列数量上限（可配置），防止"两维度雷达"或几十条系列把图挤成不可读
+RADAR_MIN_INDICATORS = max(2, int(topic_config.TOPIC_RADAR_MIN_INDICATORS))
+RADAR_MAX_SERIES = max(1, int(topic_config.TOPIC_RADAR_MAX_SERIES))
 TITLE_MAX_CHARS = topic_config.TOPIC_TITLE_MAX_CHARS
 _TITLE_PUNCTUATIONS = "，。；;：:、,. ）)"
 # 地图板块缺经纬度时的统一提示文案，生成/自定义 SQL/刷新三处共用
@@ -103,6 +106,16 @@ def validate_template(template: str, result: dict[str, Any], max_pie: int | None
         return "bar"
     if template == "line" and len(rows) < 2:
         return "bar"
+    if template == "radar":
+        # 雷达图需要至少 2 个数值维度且系列数可读，否则降级柱状图
+        columns = result.get("columns") or (
+            list(rows[0].keys()) if rows and isinstance(rows[0], dict) else []
+        )
+        if len(_numeric_columns(rows, columns)) < RADAR_MIN_INDICATORS:
+            return "bar"
+        if len(rows) > RADAR_MAX_SERIES:
+            return "bar"
+        return "radar"
     if not rows and kind not in ("geo", "list"):
         return "text"
     return template
@@ -157,6 +170,53 @@ def choose_template(
 ) -> str:
     """根据结果形态、用户图表提示与分组维度选择最终模板。"""
     return choose_template_with_hint(result, explicit_hint, dimension)[0]
+
+
+def _numeric_columns(rows: list[dict[str, Any]], columns: list[str]) -> list[str]:
+    """按样本行找出全为数值的列。"""
+    numeric = []
+    sample = _sample_rows(rows)
+    for col in columns:
+        vals = [r.get(col) for r in sample if r.get(col) is not None]
+        if vals and all(_is_number(v) for v in vals):
+            numeric.append(col)
+    return numeric
+
+
+def build_radar_data(
+    rows: list[dict[str, Any]],
+    columns: list[str],
+    x_field: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """把表格结果映射为雷达图数据：数值列作雷达维度，每一行作一个系列。
+
+    Args:
+        rows: 查询结果行。
+        columns: 结果列名。
+        x_field: 分类列（系列名来源），未指定时自动取首个非数值列。
+
+    Returns:
+        (indicators, series)；不满足雷达可读性条件时返回 ([], [])。
+        indicators 形如 [{"name": 维度列名}]，series 形如 [{"name": 系列名, "values": [...]}]。
+    """
+    if not rows or not isinstance(rows[0], dict):
+        return [], []
+    cols = [str(c) for c in columns] if columns else list(rows[0].keys())
+    numeric = _numeric_columns(rows, cols)
+    if not x_field or x_field not in cols or x_field in numeric:
+        x_field = next((c for c in cols if c not in numeric), numeric[0] if numeric else "")
+    dimensions = [c for c in numeric if c != x_field]
+    if len(dimensions) < RADAR_MIN_INDICATORS or len(rows) > RADAR_MAX_SERIES:
+        return [], []
+    indicators = [{"name": c} for c in dimensions]
+    series = [
+        {
+            "name": str(row.get(x_field) or f"系列{idx + 1}"),
+            "values": [(_to_float(row.get(c)) or 0) for c in dimensions],
+        }
+        for idx, row in enumerate(rows)
+    ]
+    return indicators, series
 
 
 def _lng_tokens() -> set[str]:

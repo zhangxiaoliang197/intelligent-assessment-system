@@ -8,7 +8,7 @@ from typing import Any
 
 CHART_WORDS = (
     "柱状图", "柱形图", "柱型图", "条形图", "饼图", "饼状图", "环形图",
-    "折线图", "趋势图", "曲线图", "图表", "可视化", "画个图", "画图",
+    "折线图", "趋势图", "曲线图", "雷达图", "雷达对比", "图表", "可视化", "画个图", "画图",
 )
 
 
@@ -18,8 +18,14 @@ def wants_chart(question: str) -> bool:
 
 
 def explicit_viz_type(question: str) -> str:
-    """解析用户点名的图表类型；未点名返回空串。"""
+    """解析用户点名的图表类型；未点名返回空串。
+
+    注意：只用"雷达图/雷达对比"等完整词匹配，不用裸"雷达"，
+    避免"雷达站""雷达兵"等军事实体名被误判为图表意图。
+    """
     text = str(question or "")
+    if any(w in text for w in ("雷达图", "雷达对比")):
+        return "radar"
     if any(w in text for w in ("饼图", "饼状图", "环形图")):
         return "pie"
     if any(w in text for w in ("折线", "趋势", "走势", "曲线")):

@@ -118,6 +118,11 @@
       </main>
     </div>
 
+    <!-- 五模块统一切换栏：悬浮定位，与智能问答/指标分析的视觉位置对齐，不占用布局空间 -->
+    <div class="topic-switch-bar">
+      <ToolSwitchBar />
+    </div>
+
     <!-- 卡片数据表与 SQL 下钻弹窗 -->
     <BlockDetailDialog
       v-model="detailVisible"
@@ -152,6 +157,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { DataAnalysis } from '@element-plus/icons-vue'
 import Layout from '@/components/Layout.vue'
+import ToolSwitchBar from '@/components/ToolSwitchBar.vue'
 import TopicBoard from '@/components/evaluation/TopicBoard.vue'
 import BlockDetailDialog from '@/components/evaluation/BlockDetailDialog.vue'
 import { useTopicAutoRefresh } from '@/composables/useTopicAutoRefresh'
@@ -679,6 +685,8 @@ onMounted(async () => {
 
 <style scoped>
 .topic-customize { display: flex; height: 100%; min-height: 0; }
+/* 悬浮切换栏：对齐智能问答/指标分析/评估分析页视觉位置（输入区距底 24px + 组件自带 margin-bottom 14px；260px 侧栏使主列中心偏右 130px） */
+.topic-switch-bar { position: fixed; bottom: 24px; left: calc(50% + 130px); transform: translateX(-50%); z-index: 100; }
 .topic-side { flex: 0 0 42%; min-width: 0; display: flex; flex-direction: column; border-right: 1px solid #e5e7eb; background: #fff; }
 .side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid #eef2f6; }
 .side-title { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; color: #111827; flex-shrink: 0; }

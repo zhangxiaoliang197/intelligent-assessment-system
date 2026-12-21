@@ -320,7 +320,7 @@ def save_custom_sql(
         )
 
     existing_type = str(block.get("type") or block.get("template") or "")
-    template_hint = existing_type if existing_type in ("map", "bar", "line", "pie", "table", "metric") else None
+    template_hint = existing_type if existing_type in ("map", "bar", "line", "pie", "table", "metric", "radar") else None
     question = str(normalized_block.get("title") or qs.get("question") or "分析结果")
     index: SchemaIndex | None = None
     try:

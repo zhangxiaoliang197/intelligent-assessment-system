@@ -32,6 +32,7 @@ from topic_result_infer import (
     TRUNCATED_REASON_ROW_LIMIT,
     TRUNCATED_REASON_SOURCE,
     build_geo_result,
+    build_radar_data,
     detect_geo_columns,
     make_result_title,
     resolve_row_limit,
@@ -274,6 +275,23 @@ def apply_query_result(
                 "yField": y_field,
                 "unit": result.get("unit", ""),
             }
+            # 雷达板块：从最新 rows 推导维度与系列（indicators/series）供前端渲染；
+            # rows/columns 保留，保证刷新后可切回柱状图且 dataHash 仍由数据变化驱动
+            if target_type == "radar":
+                indicators, series = build_radar_data(rows, columns, x_field)
+                if indicators and series:
+                    out["indicators"] = indicators
+                    out["series"] = series
+                else:
+                    # 数据形态不再满足雷达条件（数值列不足/系列过多）：降级柱状图
+                    out["type"] = "bar"
+                    out["template"] = "bar"
+                    out["hint"] = "结果不再满足雷达图条件（需多个数值列且系列不过多），已改为柱状图"
+                    out.pop("indicators", None)
+                    out.pop("series", None)
+            else:
+                out.pop("indicators", None)
+                out.pop("series", None)
             out["rowCount"] = int(result.get("row_count") or len(rows))
             out["truncated"] = bool(result.get("truncated"))
             if result_kind == "index" or not rows:

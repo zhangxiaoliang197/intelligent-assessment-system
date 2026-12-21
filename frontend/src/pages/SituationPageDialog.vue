@@ -183,7 +183,7 @@
                   </el-button>
                 </div>
               </div>
-              <!-- 四模块切换卡片 -->
+              <!-- 五模块切换卡片：与评估分析/智能问答保持一致，位于输入框正下方（文档流，输入框自动上移） -->
               <ToolSwitchBar />
             </div>
           </div>
@@ -699,6 +699,8 @@ onMounted(async () => {
   flex-direction: row;
   overflow: hidden;
   min-height: 0;
+  /* 作为悬浮执行面板的定位基准 */
+  position: relative;
 }
 .chat-panel {
   flex: 1;
@@ -854,13 +856,18 @@ onMounted(async () => {
 
 /* ── 执行面板（右栏）── */
 .execution-panel {
-  flex-shrink: 0;
+  /* 悬浮抽屉：盖在对话框上方而非挤压中栏，对话框位置与智能问答等页面保持一致 */
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 20;
   display: flex;
   flex-direction: column;
   border-left: 1px solid #e2e8f0;
   background: #fafbfc;
-  position: relative;
   overflow: hidden;
+  box-shadow: -12px 0 24px rgba(15, 23, 42, 0.08);
 }
 .resize-handle {
   position: absolute;
@@ -919,7 +926,12 @@ onMounted(async () => {
 
 /* ── 折叠切换按钮 ── */
 .execution-panel-toggle {
-  flex-shrink: 0;
+  /* 悬浮展开把手：不占布局宽度，面板关闭时对话框仍占满中栏 */
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 10;
   width: 32px;
   background: #fafafa;
   border-left: 1px solid #e2e8f0;

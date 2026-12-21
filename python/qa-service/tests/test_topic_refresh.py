@@ -105,6 +105,61 @@ class TopicRefreshTest(unittest.TestCase):
         self.assertEqual(res["block"]["value"], 88)
         self.assertEqual(res["block"]["type"], "metric")
 
+    def test_radar_block_refresh_rebuilds_indicators_and_series(self):
+        """雷达板块刷新：按最新 rows 重建 indicators/series，同时保留 rows 供切回柱状图。"""
+        block = _base_block()
+        block["type"] = "radar"
+        block["template"] = "radar"
+        block.pop("config", None)
+        block["querySpec"].update({
+            "sqlSource": "generated",
+            "question": "用雷达图对比各机型能力",
+            "sql": "SELECT 机型, 机动性, 火力 FROM t",
+            "resultMapping": {
+                "columns": ["机型", "机动性", "火力"], "xField": "机型", "yField": "机动性",
+                "template": "radar", "resultKind": "numeric",
+            },
+        })
+        rows = [
+            {"机型": "歼击机", "机动性": 90, "火力": 80},
+            {"机型": "轰炸机", "机动性": 60, "火力": 95},
+        ]
+        fake_ctx = FakeCtx(rows=rows)
+        with patch.object(topic_refresh, "resolve_context", return_value=fake_ctx):
+            res = topic_refresh.refresh_block(block)
+        self.assertTrue(res["ok"], res.get("error"))
+        refreshed = res["block"]
+        self.assertEqual(refreshed["type"], "radar")
+        self.assertEqual(["机动性", "火力"], [i["name"] for i in refreshed["indicators"]])
+        self.assertEqual("歼击机", refreshed["series"][0]["name"])
+        self.assertEqual([90, 80], refreshed["series"][0]["values"])
+        self.assertEqual(2, len(refreshed["rows"]))
+        self.assertEqual(refreshed["querySpec"]["resultMapping"]["template"], "radar")
+
+    def test_radar_block_refresh_degrades_when_numeric_missing(self):
+        """刷新后数据只剩一个数值列时，雷达板块降级柱状图并给出提示。"""
+        block = _base_block()
+        block["type"] = "radar"
+        block["template"] = "radar"
+        block.pop("config", None)
+        block["querySpec"].update({
+            "sqlSource": "generated",
+            "question": "用雷达图对比各机型能力",
+            "sql": "SELECT 机型, 机动性 FROM t",
+            "resultMapping": {
+                "columns": ["机型", "机动性"], "xField": "机型", "yField": "机动性",
+                "template": "radar", "resultKind": "numeric",
+            },
+        })
+        fake_ctx = FakeCtx(rows=[{"机型": "歼击机", "机动性": 90}])
+        with patch.object(topic_refresh, "resolve_context", return_value=fake_ctx):
+            res = topic_refresh.refresh_block(block)
+        self.assertTrue(res["ok"], res.get("error"))
+        refreshed = res["block"]
+        self.assertEqual(refreshed["type"], "bar")
+        self.assertIn("雷达", refreshed.get("hint", ""))
+        self.assertNotIn("indicators", refreshed)
+
     def test_data_source_missing_returns_error_but_refreshable(self):
         block = _base_block()
         from topic_datasource import TopicDataError

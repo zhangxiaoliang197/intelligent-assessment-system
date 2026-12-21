@@ -121,7 +121,7 @@ class ReactWorkflowState(TypedDict, total=False):
 
 # 用户显式要求可视化时，不必等模型判断 need_chart
 _CHART_WORDS = ("柱状图", "柱形图", "柱型图", "条形图", "饼图", "饼状图", "环形图",
-                "折线图", "趋势图", "曲线图", "图表", "可视化", "画个图", "画图")
+                "折线图", "趋势图", "曲线图", "雷达图", "雷达对比", "图表", "可视化", "画个图", "画图")
 
 
 def _question_wants_chart(question: str) -> bool:
@@ -130,8 +130,13 @@ def _question_wants_chart(question: str) -> bool:
 
 
 def _explicit_viz_type(question: str) -> str:
-    """从问题里解析用户点名的图表类型；没说返回空串。"""
+    """从问题里解析用户点名的图表类型；没说返回空串。
+
+    只用"雷达图/雷达对比"完整词匹配，避免"雷达站"等实体名误判。
+    """
     text = str(question or "")
+    if any(w in text for w in ("雷达图", "雷达对比")):
+        return "radar"
     if any(w in text for w in ("饼图", "饼状图", "环形图", "占比")):
         return "pie"
     if any(w in text for w in ("折线", "趋势", "走势", "曲线")):

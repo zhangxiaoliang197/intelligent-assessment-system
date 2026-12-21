@@ -912,9 +912,9 @@ import type { EvaluationSkill } from '@/types/evaluationSkill'
 import { sendMessageOnEnter } from '@/utils/messageInput'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
-import { BarChart, PieChart, LineChart } from 'echarts/charts'
+import { BarChart, PieChart, LineChart, RadarChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, LegendComponent, TitleComponent } from 'echarts/components'
-use([CanvasRenderer, BarChart, PieChart, LineChart, GridComponent, TooltipComponent, LegendComponent, TitleComponent] as any)
+use([CanvasRenderer, BarChart, PieChart, LineChart, RadarChart, GridComponent, TooltipComponent, LegendComponent, TitleComponent] as any)
 
 const router = useRouter()
 const route = useRoute()
@@ -1543,7 +1543,7 @@ const formatRowsAsText = (columns: any[], rows: any[]) => {
 // 根据 chartConfig + 全量 rawResults 构建 ECharts option
 const buildChartOption = (chartConfig: any, rawResults: any[]): any => {
   if (!chartConfig || !rawResults || rawResults.length === 0) return undefined
-  const vizType = chartConfig.vizType || 'bar'
+  let vizType = chartConfig.vizType || 'bar'
   const xAxisField = chartConfig.xAxis || Object.keys(rawResults[0])[0]
   const yAxisFields = chartConfig.yAxis && chartConfig.yAxis.length > 0
     ? chartConfig.yAxis
@@ -1552,6 +1552,36 @@ const buildChartOption = (chartConfig: any, rawResults: any[]): any => {
   if (vizType === 'table') return undefined
 
   const categories = rawResults.map((r: any) => String(r[xAxisField] ?? ''))
+
+  // 雷达图：yAxis 数值列作雷达维度，每一行作一个系列；数值维度不足 2 个时降级柱状图
+  if (vizType === 'radar') {
+    const radarFields = yAxisFields.filter((field: string) =>
+      rawResults.some((r: any) => r[field] !== null && r[field] !== undefined && !isNaN(Number(r[field])))
+    )
+    if (radarFields.length < 2) {
+      vizType = 'bar'
+    } else {
+      return {
+        title: { text: chartConfig.chartTitle || '', left: 'center', textStyle: { fontSize: 14 } },
+        tooltip: { trigger: 'item' },
+        legend: { data: categories, top: 30 },
+        radar: {
+          indicator: radarFields.map((field: string) => ({ name: field })),
+          radius: '60%',
+          center: ['50%', '55%'],
+          axisName: { fontSize: 11.5 }
+        },
+        series: [{
+          type: 'radar',
+          data: rawResults.map((r: any) => ({
+            name: String(r[xAxisField] ?? ''),
+            value: radarFields.map((field: string) => Number(r[field]) || 0)
+          })),
+          areaStyle: { opacity: 0.15 }
+        }]
+      }
+    }
+  }
 
   if (vizType === 'pie') {
     const firstY = yAxisFields[0]

@@ -33,7 +33,7 @@ ALLOWED_OPS = {
     "summarize",
 }
 ALLOWED_AGGS = {"SUM", "AVG", "COUNT", "MIN", "MAX"}
-ALLOWED_CHART_TYPES = {"bar", "line", "pie", "table"}
+ALLOWED_CHART_TYPES = {"bar", "line", "pie", "table", "radar"}
 
 _FILTER_WORDS = ("只看", "仅看", "只要", "排除", "去掉", "过滤")
 _SORT_DESC_WORDS = ("从高到低", "降序", "最多", "最高", "最大", "倒序")
@@ -124,6 +124,9 @@ def _chart_axes(
     non_numeric = [column for column in columns if column not in numeric]
     if viz_type == "pie":
         return (non_numeric[0] if non_numeric else (columns[0] if columns else "")), numeric[:1]
+    if viz_type == "radar":
+        # 雷达图：X 轴列作系列名来源，数值列作维度（最多 6 个，保证可读）
+        return (non_numeric[0] if non_numeric else (columns[0] if columns else "")), numeric[:6]
     x_axis = non_numeric[0] if non_numeric else (columns[0] if columns else "")
     return x_axis, numeric[:2]
 
@@ -237,7 +240,7 @@ def _build_llm_prompt(question: str, previous: PreviousResult, columns: list[str
         "你只能把用户指令翻译成受限 DSL，不能生成 SQL、代码或新数据。"
         "只输出一个 JSON 对象，不要解释。JSON 结构："
         '{"ops":[{"op":"set_chart|filter|sort|group_by|limit|percentage|summarize", ...}]}。'
-        "规则：set_chart 的 vizType 只能是 bar/line/pie/table；"
+        "规则：set_chart 的 vizType 只能是 bar/line/pie/table/radar；"
         "filter 需要 column 和 values；sort 需要 column 和 direction（asc/desc）；"
         "group_by 需要 keys 和 metrics（metric 的 agg 只能是 SUM/AVG/COUNT/MIN/MAX）；"
         "limit 的 n 不超过 5000；column 必须来自给定列名。"
@@ -506,7 +509,7 @@ def _build_final_answer(spec: dict[str, Any], row_count: int) -> str:
     for op in ops:
         name = op.get("op")
         if name == "set_chart":
-            label = {"bar": "柱状图", "line": "折线图", "pie": "饼图", "table": "表格"}.get(
+            label = {"bar": "柱状图", "line": "折线图", "pie": "饼图", "table": "表格", "radar": "雷达图"}.get(
                 op.get("vizType"), "图表"
             )
             parts.append(f"已按{label}展示")

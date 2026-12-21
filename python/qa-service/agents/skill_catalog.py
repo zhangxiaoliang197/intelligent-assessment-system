@@ -68,7 +68,7 @@ _STEP_OPERATIONS = {
     "table_structure",
 }
 _METADATA_OPERATIONS = _STEP_OPERATIONS - {"dataset_query"}
-_VISUALIZATION_TYPES = {"auto", "bar", "line", "pie"}
+_VISUALIZATION_TYPES = {"auto", "bar", "line", "pie", "radar"}
 
 
 class SkillCatalogError(ValueError):

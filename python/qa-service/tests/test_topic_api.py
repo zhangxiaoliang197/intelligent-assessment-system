@@ -229,6 +229,43 @@ class TopicApiTest(unittest.TestCase):
                   "forced_template": "metric", "geo_points": [], "geo_routes": []}
         self.assertEqual(topic_api._choose_template(single, None, "type"), "metric")
 
+    def test_choose_template_radar(self):
+        """雷达模板选择：多维数值结果保持 radar，条件不满足时降级柱状图。"""
+        rows = [
+            {"机型": "歼击机", "机动性": 90, "火力": 80, "防护": 70},
+            {"机型": "轰炸机", "机动性": 60, "火力": 95, "防护": 85},
+        ]
+        result = {"rows": rows, "result_kind": "numeric",
+                  "forced_template": "bar", "geo_points": [], "geo_routes": []}
+        self.assertEqual(topic_api._choose_template(result, "radar", "type"), "radar")
+        # 数值列不足 2 个时降级柱状图
+        single_dim = {"rows": [{"机型": "歼击机", "机动性": 90}], "result_kind": "numeric",
+                      "forced_template": "bar", "geo_points": [], "geo_routes": []}
+        self.assertEqual(topic_api._choose_template(single_dim, "radar", "type"), "bar")
+        # 系列数（行数）超过上限时降级柱状图
+        many_rows = {"rows": rows * 5, "result_kind": "numeric",
+                     "forced_template": "bar", "geo_points": [], "geo_routes": []}
+        self.assertEqual(topic_api._choose_template(many_rows, "radar", "type"), "bar")
+
+    def test_detect_template_hint_radar(self):
+        """雷达关键词识别：雷达图/能力对比命中 radar 且不被柱状图关键词抢走。"""
+        self.assertEqual(topic_api._detect_template_hint("用雷达图对比双方"), "radar")
+        self.assertEqual(topic_api._detect_template_hint("各机型能力对比"), "radar")
+        self.assertNotEqual(topic_api._detect_template_hint("雷达站分布情况"), "radar")
+
+    def test_build_radar_data_mapping(self):
+        """雷达数据推导：数值列作维度，每行作一个系列。"""
+        from topic_result_infer import build_radar_data
+        rows = [
+            {"机型": "歼击机", "机动性": 90, "火力": 80},
+            {"机型": "轰炸机", "机动性": 60, "火力": 95},
+        ]
+        indicators, series = build_radar_data(rows, list(rows[0].keys()))
+        self.assertEqual(["机动性", "火力"], [item["name"] for item in indicators])
+        self.assertEqual(2, len(series))
+        self.assertEqual("歼击机", series[0]["name"])
+        self.assertEqual([90, 80], series[0]["values"])
+
     def test_explicit_pie_block_stays_pie_after_refresh(self):
         rows = [{"品类": f"品类{i}", "订单数量": 100 - i} for i in range(1, 21)]
         fake_ctx = FakeCtx()

@@ -55,6 +55,23 @@ class TopicIntentRouterTest(unittest.TestCase):
         self.assertEqual(intent.block_id, "blk_1")
         self.assertEqual(intent.to_dict()["displayTitle"], "蓝方各基地战备完好率")
 
+    def test_route_accepts_radar_template_hint(self):
+        """路由 templateHint=radar 被接受并透传，供雷达图板块生成使用。"""
+        payload = {
+            "intent": "new_block", "tool": "topic_sql_query",
+            "templateHint": "radar",
+            "normalizedQuestion": "用雷达图对比红蓝双方能力",
+            "displayTitle": "红蓝双方能力雷达对比",
+            "reason": "用户点名雷达图", "confidence": 0.9,
+        }
+        fake_llm = lambda system, user: json.dumps(payload, ensure_ascii=False)
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=fake_llm):
+            intent = router_mod.route_topic_intent(
+                "用雷达图对比红蓝双方能力", database_id="db_1", database_name="库",
+            )
+        self.assertEqual("radar", intent.template_hint)
+
     def test_revise_block_id_normalized_to_previous_block(self):
         payload = {
             "intent": "followup_block", "tool": "topic_block_revise",

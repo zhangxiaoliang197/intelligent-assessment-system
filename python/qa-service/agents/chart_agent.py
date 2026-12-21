@@ -30,14 +30,15 @@ CHART_SYSTEM_PROMPT = f"""# 角色: {CHART_AGENT['role']}
 | 2 列 + 多行 + 第 2 列适合看占比 | pie |
 | 2 列 + 多行 + 第 2 列适合直接对比 | bar |
 | 3+ 列 + 首列文本 + 其余为数值 | bar |
+| 数值列 ≥ 3 且需要对多个实体做多维能力/指标对比 | radar |
 | 首列是时间/日期 | line |
 | 仅 1 行数据 | table |
 | 数据为空 | table |
 | 文本列多于数值列 | table |
 
 ## 字段映射
-- xAxis: X 轴（分类轴）字段名，必须是第一列（通常是维度/分类字段）
-- yAxis: Y 轴（数值轴）字段名列表，其余数值列
+- xAxis: X 轴（分类轴）字段名，必须是第一列（通常是维度/分类字段）；radar 时为系列名来源列
+- yAxis: Y 轴（数值轴）字段名列表，其余数值列；radar 时为雷达维度列（最多 6 个）
 
 ## 输出 JSON（不要 markdown 包裹）
 {{{{
@@ -153,7 +154,7 @@ def _parse_chart_response(text: str) -> dict:
 
     # 校验必要字段，类型不在白名单内则降级为表格
     viz_type = config.get("vizType", "table")
-    if viz_type not in ("bar", "line", "pie"):
+    if viz_type not in ("bar", "line", "pie", "radar"):
         viz_type = "table"
 
     return {

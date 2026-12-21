@@ -461,7 +461,8 @@ def _build_skill_visualization(
         if not numeric_columns:
             continue
         x_axis = category_columns[0] if category_columns else columns[0]
-        y_axis = [column for column in numeric_columns if column != x_axis][:4]
+        metric_columns = [column for column in numeric_columns if column != x_axis]
+        y_axis = metric_columns[:4]
         if not y_axis:
             continue
         preferred = str(visualization.get("preferredType") or "auto")
@@ -474,6 +475,9 @@ def _build_skill_visualization(
                 if len(rows) <= 8 and len(y_axis) == 1
                 else "bar"
             )
+            # 多维能力对比（≥3 个数值指标且行数适中）优先雷达图
+            if preferred == "bar" and len(metric_columns) >= 3 and len(rows) <= 10:
+                preferred = "radar"
         return {
             "chartConfig": {
                 "vizType": preferred,

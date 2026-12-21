@@ -613,8 +613,39 @@ function normalizeCircles(circles: any): any[] {
     .filter(Boolean)
 }
 
+// 判断单个值是否可作为数值参与雷达维度
+function isNumericValue(v: any): boolean {
+  if (v === null || v === undefined || v === '') return false
+  return !isNaN(Number(v))
+}
+
+// 从 rows 现场推导雷达数据（数值列=维度，每行=一个系列），与后端 build_radar_data 同一套映射规则；
+// 后端已下发 indicators/series 时优先使用后端结构
+function radarDataFromRows(block: any): { indicators: any[]; series: any[] } {
+  const rows = Array.isArray(block?.rows) ? block.rows : []
+  if (!rows.length || typeof rows[0] !== 'object') return { indicators: [], series: [] }
+  const cols = resolveColumns(block)
+  if (cols.length < 2 || rows.length > 8) return { indicators: [], series: [] }
+  const config = block?.config || {}
+  const xField = config.xField && cols.includes(config.xField) ? config.xField : cols[0]
+  const dimCols = cols.filter((c: string) => {
+    if (c === xField) return false
+    const vals = rows.map((r: any) => r[c]).filter((v: any) => v !== null && v !== undefined && v !== '')
+    return vals.length > 0 && vals.every((v: any) => isNumericValue(v))
+  })
+  if (dimCols.length < 2) return { indicators: [], series: [] }
+  const indicators = dimCols.map((c: string) => ({ name: c }))
+  const series = rows.map((r: any, idx: number) => ({
+    name: String(r[xField] ?? `系列${idx + 1}`),
+    values: dimCols.map((c: string) => Number(r[c]) || 0)
+  }))
+  return { indicators, series }
+}
+
 function hasRadarData(block: any): boolean {
-  return !!(block?.indicators?.length && block?.series?.length)
+  if (block?.indicators?.length && block?.series?.length) return true
+  // 兜底：无后端雷达结构时，rows 含 ≥2 个数值列即可切雷达（支持柱状图板块手动切雷达）
+  return radarDataFromRows(block).indicators.length >= 2
 }
 
 function canSwitchChart(block: any): boolean {
@@ -673,13 +704,18 @@ function buildChartOption(block: any): any {
     }
   }
 
-  if (block.type === 'radar' && hasRadarData(block)) {
+  if (block.type === 'radar') {
+    // 优先使用后端下发的 indicators/series；缺失时从 rows 现场推导（手动切换雷达的场景）
+    const derived = radarDataFromRows(block)
+    const indicators = block.indicators?.length ? block.indicators : derived.indicators
+    const seriesData = block.series?.length ? block.series : derived.series
+    if (!indicators.length || !seriesData.length) return null
     return {
       color: isDark.value ? ['#f87171', '#38bdf8', '#34d399'] : ['#dc2626', '#2563eb', '#10b981'],
       tooltip: { trigger: 'item' },
       legend: { bottom: 0, textStyle: { color: textColor } },
       radar: {
-        indicator: block.indicators,
+        indicator,
         radius: '60%',
         center: ['50%', '45%'],
         axisName: { color: textColor, fontSize: 11.5 },
@@ -688,7 +724,7 @@ function buildChartOption(block: any): any {
       },
       series: [{
         type: 'radar',
-        data: block.series.map((s: any, idx: number) => ({
+        data: seriesData.map((s: any, idx: number) => ({
           name: s.name,
           value: s.values || s.value || [],
           areaStyle: { opacity: idx === 0 ? 0.24 : 0.15 }

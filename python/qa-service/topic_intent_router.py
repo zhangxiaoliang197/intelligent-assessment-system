@@ -40,7 +40,7 @@ TOOL_INTENT_MAP = {
 
 _ALLOWED_TOOLS = set(TOOL_INTENT_MAP)
 _ALLOWED_SIDES = {"red", "blue", "both"}
-_ALLOWED_TEMPLATES = {"bar", "line", "pie", "table", "metric", "map"}
+_ALLOWED_TEMPLATES = {"bar", "line", "pie", "table", "metric", "map", "radar"}
 
 
 @dataclass
@@ -248,7 +248,7 @@ def build_topic_candidates(has_database: bool, has_previous_block: bool) -> list
                             "items": {"type": "string"},
                             "description": "能确定的候选筛选取值，不确定则留空数组",
                         },
-                        "templateHint": {"type": "string", "enum": ["bar", "line", "pie", "table", "metric", "map"]},
+                        "templateHint": {"type": "string", "enum": ["bar", "line", "pie", "table", "metric", "map", "radar"]},
                         "topN": {"type": "integer", "minimum": 1, "maximum": top_n_max},
                         "order": {"type": "string", "enum": ["asc", "desc"]},
                     },
