@@ -302,6 +302,49 @@ def project_topic_block(
     return projection
 
 
+def project_topic_cards(
+    blocks: list[dict[str, Any]] | None,
+    *,
+    max_count: int | None = None,
+    question_max_chars: int = 60,
+) -> list[dict[str, Any]]:
+    """把会话可见卡片投影为带稳定编号的紧凑目录，供路由按编号/标题选择修订目标。
+
+    编号按卡片列表顺序从 1 开始（含地图卡片），与前端徽标同源；
+    超出数量上限的卡片被裁剪并记录日志，不改变已保留卡片的编号。
+    """
+    try:
+        import topic_config as _cfg
+        if max_count is None:
+            max_count = int(_cfg.TOPIC_ROUTER_CARDS_MAX_COUNT)
+        marker = _cfg.TRUNCATION_MARKER
+    except Exception:  # noqa: BLE001
+        max_count = 60 if max_count is None else max_count
+        marker = "…（已截断）"
+    max_count = max(1, int(max_count))
+    items = [b for b in (blocks or []) if isinstance(b, dict)]
+    if len(items) > max_count:
+        logger.info("专题路由卡片目录已截断: 总数=%s, 上限=%s", len(items), max_count)
+    catalog: list[dict[str, Any]] = []
+    for idx, block in enumerate(items[:max_count]):
+        query_spec = block.get("querySpec") if isinstance(block.get("querySpec"), dict) else {}
+        params = query_spec.get("params") if isinstance(query_spec.get("params"), dict) else {}
+        question = str(query_spec.get("question") or "")
+        if len(question) > question_max_chars:
+            question = question[:question_max_chars].rstrip() + marker
+        catalog.append({
+            "no": idx + 1,
+            "blockId": str(block.get("id") or ""),
+            "title": str(block.get("title") or ""),
+            "type": str(block.get("type") or ""),
+            "template": str(block.get("template") or block.get("type") or ""),
+            "dimension": str(params.get("dimension") or ""),
+            "metric": str(query_spec.get("metric") or ""),
+            "question": question,
+        })
+    return catalog
+
+
 def fit_projection_json(projection: dict[str, Any] | None, max_chars: int) -> str:
     """在字符预算内序列化投影对象，逐级裁剪字段值但始终保持 JSON 合法。"""
     if not projection:

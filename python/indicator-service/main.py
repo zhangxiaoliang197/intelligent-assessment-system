@@ -327,7 +327,7 @@ def call_llm_for_indicator_analysis(query: str, context: str = "") -> dict:
 6. 只返回 JSON 数据，不要其他说明文字
 """
 
-        data = http_post(f"{QA_SERVICE_URL}/qa/chat", {"query": prompt, "top_k": 10, "no_persist": True}, timeout=120)
+        data = http_post(f"{QA_SERVICE_URL}/qa/chat", {"query": prompt, "top_k": 10, "no_persist": True, "scene": "indicator_analysis"}, timeout=120)
         if data:
             answer = data.get("answer", "")
             result = parse_structured_response(answer)
@@ -350,43 +350,66 @@ def call_llm_for_indicator_analysis(query: str, context: str = "") -> dict:
         }
 
 
+# 大模型调用失败时 qa-service 会以文本块形式返回这些前缀，用于与"返回格式异常"区分
+_LLM_ERROR_PREFIXES = ("大模型调用失败", "大模型 API Key 未配置")
+
+
+def _extract_llm_error(text: str) -> str:
+    """从大模型返回文本中识别携带的错误信息，未命中返回空串。"""
+    stripped = (text or "").strip()
+    for prefix in _LLM_ERROR_PREFIXES:
+        if stripped.startswith(prefix):
+            return stripped
+    return ""
+
+
 def parse_structured_response(answer: str) -> dict:
-    try:
-        json_str = None
+    """解析大模型返回的指标体系 JSON。
 
-        json_match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', answer)
-        if json_match:
-            json_str = json_match.group(1)
-        else:
-            json_match = re.search(r'\{[\s\S]*\}', answer)
-            if json_match:
-                json_str = json_match.group(0)
-            else:
-                json_str = answer
+    兼容模型按任意语言标记的代码块包裹 JSON（如 ```json、```map_annotations）
+    以及直接输出裸 JSON 的情况；所有候选内容解析失败时返回空指标体系。
+    """
+    raw = answer or ""
+    empty_result = {
+        "answer": answer,
+        "tree": None,
+        "indicators": [],
+        "summary": "",
+        "references": []
+    }
 
-        json_str = json_str.strip()
-        data = json.loads(json_str)
+    # 提取所有代码块：优先 json 或无语言标记，其次其他语言标记
+    blocks = re.findall(r'```([a-zA-Z0-9_-]*)\s*([\s\S]*?)```', raw)
+    preferred = [content for lang, content in blocks if lang.lower() in ("", "json")]
+    others = [content for lang, content in blocks if lang.lower() not in ("", "json")]
+    candidates = preferred + others
 
-        result = {
-            "answer": answer,
-            "tree": data.get("tree"),
-            "indicators": data.get("indicators", []),
-            "summary": data.get("summary", ""),
-            "references": []
-        }
+    # 兜底：从正文中截取最外层花括号内容
+    start, end = raw.find("{"), raw.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(raw[start:end + 1])
+    candidates.append(raw.strip())
 
-        return result
+    for candidate in candidates:
+        json_str = candidate.strip()
+        if not json_str:
+            continue
+        try:
+            data = json.loads(json_str)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            return {
+                "answer": answer,
+                "tree": data.get("tree"),
+                "indicators": data.get("indicators", []),
+                "summary": data.get("summary", ""),
+                "references": []
+            }
 
-    except json.JSONDecodeError as e:
-        logger.warning(f"JSON parse failed: {e}")
-        logger.debug(f"Failed JSON (first 500 chars): {json_str[:500] if json_str else 'N/A'}")
-        return {
-            "answer": answer,
-            "tree": None,
-            "indicators": [],
-            "summary": "",
-            "references": []
-        }
+    logger.warning("大模型返回内容无法解析为指标体系 JSON")
+    logger.debug(f"Failed JSON (first 500 chars): {raw[:500] if raw else 'N/A'}")
+    return empty_result
 
 
 # ========== 指标来源标注（代码层根据实际证据标注，不让 LLM 自主打标） ==========
@@ -1153,7 +1176,7 @@ JSON 格式要求：
         }, ensure_ascii=False) + "\n"
 
         try:
-            for line in http_post_stream(f"{QA_SERVICE_URL}/qa/chat/stream", {"query": prompt, "top_k": 10, "no_persist": True}, timeout=180):
+            for line in http_post_stream(f"{QA_SERVICE_URL}/qa/chat/stream", {"query": prompt, "top_k": 10, "no_persist": True, "scene": "indicator_analysis"}, timeout=180):
                 line_str = line.strip()
                 if not line_str:
                     continue
@@ -1184,10 +1207,18 @@ JSON 格式要求：
         source_dist = _compute_source_distribution(indicators)
 
         if not indicators:
+            # 区分为大模型调用失败、返回为空、返回格式异常三种情况，避免统一误报为配置问题
+            llm_error = _extract_llm_error(full_text)
+            if llm_error:
+                error_message = f"指标体系生成失败：{llm_error[:300]}"
+            elif not full_text.strip():
+                error_message = "指标体系生成失败：大模型未返回任何内容，请稍后重试。"
+            else:
+                error_message = "指标体系生成失败：大模型返回内容无法解析为有效指标体系，请重试。"
             yield json.dumps({
                 "type": "error",
                 "session_id": session_id,
-                "message": "指标体系生成失败：大模型未返回有效结果，请检查大模型配置后重试。",
+                "message": error_message,
             }, ensure_ascii=False) + "\n"
             return
         
@@ -1258,7 +1289,7 @@ JSON 格式要求：
 
             try:
                 summary_text_buf = ""
-                for line in http_post_stream(f"{QA_SERVICE_URL}/qa/chat/stream", {"query": summary_system_prompt, "top_k": 3, "no_persist": True}, timeout=180):
+                for line in http_post_stream(f"{QA_SERVICE_URL}/qa/chat/stream", {"query": summary_system_prompt, "top_k": 3, "no_persist": True, "scene": "indicator_analysis"}, timeout=180):
                     line_str = line.strip()
                     if not line_str:
                         continue

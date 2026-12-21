@@ -22,7 +22,7 @@
           @layout-updated="onLayoutUpdated"
         >
       <GridItem
-        v-for="(item, index) in localLayout"
+        v-for="item in localLayout"
         :key="item.i"
         :x="item.x"
         :y="item.y"
@@ -44,7 +44,10 @@
           <div class="topic-block-head topic-drag-handle" :title="readonly ? '' : '按住标题栏可拖拽调整位置'">
             <div class="topic-head-left">
               <span v-if="!readonly" class="drag-dots" aria-hidden="true">⋮⋮</span>
-              <span class="block-index-badge">{{ index + 1 }}</span>
+              <span
+                class="block-index-badge"
+                :title="readonly ? `第 ${blockNoOf(item.i)} 张卡片` : `第 ${blockNoOf(item.i)} 张卡片，可在对话中输入“修改第${blockNoOf(item.i)}个图…”`"
+              >{{ blockNoOf(item.i) }}</span>
               <span class="topic-block-title" :title="blockById(item.i).title">{{ blockById(item.i).title }}</span>
               <el-tag
                 v-if="blockById(item.i).source"
@@ -219,7 +222,10 @@
         >
           <div class="topic-block-head">
             <div class="topic-head-left">
-              <span class="block-index-badge">{{ mapBlockIndex + 1 }}</span>
+              <span
+                class="block-index-badge"
+                :title="readonly ? `第 ${blockNoOf(mapBlock.id)} 张卡片` : `第 ${blockNoOf(mapBlock.id)} 张卡片，可在对话中输入“修改第${blockNoOf(mapBlock.id)}个图…”`"
+              >{{ blockNoOf(mapBlock.id) }}</span>
               <span class="topic-block-title" :title="mapBlock.title">{{ mapBlock.title }}</span>
               <el-tag
                 v-if="(mapBlock.layers || []).length > 1"
@@ -462,7 +468,20 @@ function blockById(id: string | number) {
 
 // ── 地图卡片：固定在右侧半屏，不参与拖拽布局 ──
 const mapBlock = computed(() => displayBlocks.value.find((b: any) => b && b.type === 'map') || null)
-const mapBlockIndex = computed(() => (props.blocks || []).findIndex((b: any) => b && b.type === 'map'))
+// 业务编号与后端会话卡片目录同源：按 props.blocks 顺序（含地图卡片）从 1 连续编号，
+// 拖动布局只改变视觉位置，不改变编号
+const blockNoById = computed<Record<string, number>>(() => {
+  const mapping: Record<string, number> = {}
+  ;(props.blocks || []).forEach((b: any, idx: number) => {
+    if (b?.id !== undefined && b?.id !== null) mapping[String(b.id)] = idx + 1
+  })
+  return mapping
+})
+
+function blockNoOf(id: string | number): number {
+  return blockNoById.value[String(id)] || 0
+}
+
 const gridCols = computed(() => (mapBlock.value ? 6 : 12))
 
 const mapLayers = computed(() => {
@@ -710,12 +729,18 @@ function buildChartOption(block: any): any {
     const indicators = block.indicators?.length ? block.indicators : derived.indicators
     const seriesData = block.series?.length ? block.series : derived.series
     if (!indicators.length || !seriesData.length) return null
+    // 为缺少 max 的雷达维度按各系列最大值补齐上限，避免多量纲下图形坍缩
+    const radarIndicators = indicators.map((ind: any, idx: number) => {
+      const maxVal = Math.max(0, ...seriesData.map((s: any) => Number(((s.values || s.value) || [])[idx]) || 0))
+      return { ...ind, max: ind.max ?? (maxVal > 0 ? Math.ceil(maxVal * 1.15) : undefined) }
+    })
     return {
       color: isDark.value ? ['#f87171', '#38bdf8', '#34d399'] : ['#dc2626', '#2563eb', '#10b981'],
       tooltip: { trigger: 'item' },
       legend: { bottom: 0, textStyle: { color: textColor } },
       radar: {
-        indicator,
+        // 雷达图维度定义，使用前面解析出的指标数组（后端 indicators 或按结果行推导）
+        indicator: radarIndicators,
         radius: '60%',
         center: ['50%', '45%'],
         axisName: { color: textColor, fontSize: 11.5 },
@@ -779,7 +804,12 @@ function buildChartOption(block: any): any {
     },
     yAxis: {
       type: 'value',
-      axisLabel: { color: textColor, fontSize: 11 },
+      axisLabel: {
+        color: textColor,
+        fontSize: 11,
+        // 百分比口径指标在纵轴刻度后追加百分号，避免被误读为绝对数量
+        formatter: unit === '%' ? '{value}%' : undefined
+      },
       splitLine: { lineStyle: { color: splitColor } }
     },
     series: yFields.map(yf => ({

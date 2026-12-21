@@ -71,6 +71,22 @@ class TransformRuleTest(unittest.TestCase):
         self.assertIn("出动架次", chart["yAxis"])
         self.assertIn("成功率", chart["yAxis"])
 
+    def test_chart_rule_prefers_completion_rate_and_name_axis(self):
+        """问题提到完成度时优先选择率类列，分类轴优先中文名称列而非编号列。"""
+        rows = [
+            {"region_id": "REG_01", "region_name": "第一作战区", "task_count": 12,
+             "plan_target_total": 128, "completion_rate": 68.75},
+            {"region_id": "REG_02", "region_name": "第二作战区", "task_count": 10,
+             "plan_target_total": 118, "completion_rate": 63.56},
+        ]
+        spec = parse_transform_rules(
+            "把上面的区域完成度结果改成柱状图，纵轴显示完成度百分比", rows, list(rows[0].keys())
+        )
+        self.assertIsNotNone(spec)
+        chart = next(op for op in spec["ops"] if op["op"] == "set_chart")
+        self.assertEqual("region_name", chart["xAxis"])
+        self.assertEqual(["completion_rate"], chart["yAxis"])
+
     def test_filter_rule(self):
         spec = parse_transform_rules("只看红方", _rows(), list(_rows()[0].keys()))
         self.assertIsNotNone(spec)

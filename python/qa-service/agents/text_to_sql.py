@@ -31,6 +31,7 @@ import re
 from .state import EvaluationState
 from .crewdefs import SQL_AGENT
 from .sql_dialect import database_profile_from_schemas, normalize_database_dialect, sql_dialect_prompt
+from .sql_caliber import render_caliber_block, split_description, validate_sql_caliber
 
 logger = logging.getLogger("evaluation.text_to_sql")
 
@@ -109,6 +110,7 @@ TEXT_TO_SQL_SYSTEM_PROMPT = f"""# 角色: {SQL_AGENT['role']}
     - SQL Server: 分页用 OFFSET...FETCH，字符串拼接用 +，当前时间用 GETDATE()
     - 达梦数据库V8.1: 参考 Oracle 语法，字符串拼接用 ||，当前时间用 SYSDATE
 15. **严禁跨表混用字段**：SQL 中 SELECT 的列和 WHERE 条件引用的列，**必须全部来自 FROM 子句中指定的表**。如果你在 FROM 中写了 `FROM test_radar`，那么 SELECT 和 WHERE 中只能用 test_radar 的列，绝对不能用其他表（如 test_supplier_scores）的列。多表查询用 JOIN 明确关联关系。
+16. **严格遵守数据集口径声明**：表结构中出现 `口径:` 行时，凡对该表度量做聚合，必须严格按口径行执行过滤与聚合，不得自行增加、删除或替换过滤条件；只输出口径规定的唯一口径列，未在问题中要求对比时禁止并列输出其他口径列，结论也只围绕该唯一口径表述；口径行与其它通用规则冲突时以口径行为准。
 
 ## 输出格式（先给字段映射，再给SQL）
 ```
@@ -188,8 +190,11 @@ async def run_text_to_sql(state: EvaluationState, llm_call_fn, max_retries: int 
         header = f"\n### 表: {table_name}"
         if ds_name and ds_name != table_name:
             header += f" ({ds_name})"
-        if desc:
-            header += f"\n描述: {desc}"
+        # 口径声明单独成行展示，避免被普通描述截断或与字段说明混在一起
+        plain_desc, _caliber_text = split_description(desc)
+        if plain_desc:
+            header += f"\n描述: {plain_desc}"
+        header += render_caliber_block(desc)
         table_context_parts.append(header + "\n列:")
         for col in schema.get("columns", []):
             parts = [f"  - {col['columnName']} ({col['dataType']})"]
@@ -321,6 +326,20 @@ async def run_text_to_sql(state: EvaluationState, llm_call_fn, max_retries: int 
             if sql:
                 # SQL 提取成功，进行安全校验
                 is_valid, error_msg = _validate_sql(sql, state.sql_dialect)
+                if is_valid:
+                    # 口径校验：按表结构上下文中的数据集口径声明检查过滤条件
+                    caliber_ok, caliber_msg = validate_sql_caliber(
+                        sql,
+                        [
+                            (
+                                str(item.get("tableName") or ""),
+                                str(item.get("description") or ""),
+                            )
+                            for item in (state.table_schemas or [])
+                        ],
+                    )
+                    if not caliber_ok:
+                        is_valid, error_msg = False, caliber_msg
                 if is_valid:
                     # 校验通过：清理 SQL 并写入 state
                     state.generated_sql = _clean_sql(sql)

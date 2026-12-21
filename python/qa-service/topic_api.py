@@ -28,7 +28,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import chat_client
 from agents import topic_memory
-from agents.session_context import fit_projection_json, project_topic_block, _parse_metadata
+from agents.session_context import (
+    fit_projection_json,
+    project_topic_block,
+    project_topic_cards,
+    _parse_metadata,
+)
 import topic_config
 import topic_sql_harness
 from topic_datasource import (
@@ -101,6 +106,17 @@ CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
 TOP_N_RE = re.compile(r"前\s*([0-9]+|[零一二三四五六七八九十百千两]+)\s*(?:个|名|项|位|类|种|条)?")
 # 排名类问法中没有"前N"时的数量词兜底（如"距离最长的十个订单"）
 TOP_N_RANK_RE = re.compile(r"([0-9]+|[零一二三四五六七八九十百千两]+)\s*(?:个|条|笔|名|项|位)")
+# 显式卡片编号引用：第N个图/第N张卡片/第N个板块/第N个图表（支持中文数字与阿拉伯数字）
+_CARD_ORDINAL_CN = r"([0-9]+|[零一二两三四五六七八九十百千]+)"
+CARD_ORDINAL_RE = re.compile(
+    r"第\s*" + _CARD_ORDINAL_CN +
+    r"\s*(?:个|张|幅|块)?\s*(?:柱状|折线|饼|条形|雷达|曲线|趋势|数据)?\s*(?:图|卡片|板块|图表)"
+)
+# 前缀式编号引用：图2/卡片2/编号3/图表 2/板块2（排除后接量词单位的普通计数）
+CARD_PREFIX_RE = re.compile(
+    r"(?:图|卡片|板块|图表|编号)\s*" + _CARD_ORDINAL_CN +
+    r"(?![0-9零一二两三四五六七八九十百千]|\s*(?:列|行|条|个|名|项|种|类|倍|年|月|天|日|小时|分钟|秒|元|%|％))"
+)
 # “按 X 筛选/过滤/切换”类问法：交互式筛选线索（如“按红蓝筛选”“按南北地区筛选”）
 _FILTER_SWITCH_RE = re.compile(r"按.{1,12}(?:筛选|过滤|切换)|筛选(?:查看|切换)|切换(?:查看|筛选)")
 # 仅保留真正无法由只读查询完成的能力提示；均值/同比等可由 SQL 表达的能力不再阻断
@@ -216,6 +232,22 @@ def _top_n_detail(query: str) -> tuple[int | None, bool]:
 
 def _top_n(query: str) -> int | None:
     return _top_n_detail(query)[0]
+
+
+def _parse_target_block_no(query: str) -> int | None:
+    """解析用户问题中的显式卡片编号（第N个图/第N张卡片/图N/编号N），未指定返回 None。
+
+    仅匹配带卡片指代名词的编号表达，避免把“前 3 个”“表格 3 列”等普通计数误判为目标编号。
+    """
+    text = str(query or "")
+    for pattern in (CARD_ORDINAL_RE, CARD_PREFIX_RE):
+        match = pattern.search(text)
+        if not match:
+            continue
+        value = _parse_count_token(match.group(1))
+        if value >= 1:
+            return value
+    return None
 
 
 def _unsupported_notes(query: str, intent: dict[str, Any]) -> list[str]:
@@ -653,11 +685,13 @@ def _infer_interactive_filter(
     params: dict[str, Any],
     raw_rows: list[dict[str, Any]],
     sql_tables: list[str] | None = None,
+    question_text: str = "",
 ) -> dict[str, Any] | None:
     """构建卡片交互式筛选配置；无法确定筛选字段或候选值时返回 None。
 
     字段识别以本次 SQL 涉及的表 + 结果列为准：
-      1. 先在 SQL 涉及的表内匹配筛选语义字段；
+      0. 先看结果列：低基数文本列的取值全部出现在候选值或问题原文中（如陆军/空军/火箭军）→ 直接用该结果列本地筛选；
+      1. 再在 SQL 涉及的表内匹配筛选语义字段；
       2. 字段名与结果列同名 → 直接命中；不同名（别名/中文别名）→ 用字段真实取值集合匹配结果列；
       3. 结果列命中 → field 使用结果列名、localFilter=True、options 直接取结果行去重值（零 LLM 调用）；
       4. 结果行不含筛选列 → 走重查路径，options 取真实枚举值/值映射/数据库 distinct。
@@ -668,6 +702,28 @@ def _infer_interactive_filter(
     router_options = [str(x).strip() for x in (params.get("filterOptions") or []) if str(x).strip()]
     row_columns = _row_columns_of(raw_rows)
     row_value_map = {col: _distinct_from_rows(raw_rows, col) for col in row_columns}
+    # ── 优先按结果列取值识别筛选维度：模型给的筛选字段偶发错误（如命中编号列）时仍能定位到正确维度 ──
+    context_text = f"{question_text} {filter_text}"
+    for col in row_columns:
+        values = [str(v).strip() for v in (row_value_map.get(col) or []) if str(v).strip()]
+        if not (2 <= len(values) <= 6):
+            continue
+        # 数值/编号类列不作为中文枚举筛选维度
+        if all(re.fullmatch(r"[-+]?\d+(?:\.\d+)?", v) or re.fullmatch(r"[A-Za-z]+_[A-Za-z0-9_]+", v) for v in values):
+            continue
+        if not all(v in context_text for v in values):
+            continue
+        options = list(values)
+        if router_options and set(router_options) <= set(values):
+            options = router_options + [v for v in values if v not in router_options]
+        return {
+            "field": col,
+            "label": (filter_text or col)[:12],
+            "options": [{"label": v, "value": v} for v in options[:6]],
+            "current": "",
+            "localFilter": True,
+            "moreValues": False,
+        }
     matched = _match_filter_field(ctx, filter_text, tables=sql_tables) if filter_text else None
     matched_field, matched_table = (matched if matched else (None, ""))
     actual_column = ""
@@ -1016,7 +1072,10 @@ def _generate_via_sql(
         sql_tables = extract_sql_tables(sql, ctx.index())
     except Exception:  # noqa: BLE001
         sql_tables = []
-    interactive_filter = _infer_interactive_filter(ctx, params, raw_rows, sql_tables=sql_tables)
+    interactive_filter = _infer_interactive_filter(
+        ctx, params, raw_rows, sql_tables=sql_tables,
+        question_text=f"{question} {query}",
+    )
     if interactive_filter:
         query_spec["interactiveFilter"] = interactive_filter
         intent["filterInteractive"] = True
@@ -1056,18 +1115,20 @@ def _generate_via_sql(
 
 # ─────────────────────────── 板块修订（追问） ───────────────────────────
 
-def _revise_previous_block(
+def _revise_target_block(
     *,
-    previous_block: dict[str, Any],
+    target_block: dict[str, Any],
     query: str,
     ctx: TopicDataContext,
     router_intent: TopicIntent | None,
     memory_bundle: Any,
     previous_question: str,
+    target_block_no: int = 0,
 ) -> tuple[dict[str, Any] | None, str]:
-    prev_qs = previous_block.get("querySpec") or {}
+    """以目标卡片为基线合并本轮修改并重新生成 SQL，保留目标卡片 id。"""
+    prev_qs = target_block.get("querySpec") or {}
     if not isinstance(prev_qs, dict) or not prev_qs:
-        return None, "上一板块是旧版快照，无法自动修订，请重新提问生成"
+        return None, "目标卡片是旧版快照，无法自动修订，请重新提问生成"
     prev_params = dict(prev_qs.get("params") or {})
     explicit_side = _detect_side_explicit(query)
     side = explicit_side or prev_params.get("side") or ""
@@ -1075,8 +1136,8 @@ def _revise_previous_block(
     dimension = explicit_dim or prev_params.get("dimension") or ""
     filter_text = str((router_intent.filter if router_intent else "") or "").strip()
     explicit_tpl = _detect_template_hint(query)
-    prev_tpl = previous_block.get("template") or previous_block.get("type")
-    # 路由模板优先，规则关键词与上一板块类型依次兜底
+    prev_tpl = target_block.get("template") or target_block.get("type")
+    # 路由模板优先，规则关键词与目标卡片类型依次兜底
     template_hint = (
         (router_intent.template_hint if router_intent else None)
         or explicit_tpl
@@ -1093,7 +1154,8 @@ def _revise_previous_block(
     order = "asc" if any(w in query for w in ASC_WORDS) else (
         router_intent.order if router_intent else prev_params.get("order")
     )
-    inherited = str(previous_block.get("id") or "").strip()
+    inherited = str(target_block.get("id") or "").strip()
+    target_question = str(prev_qs.get("question") or previous_question or "")
     intent = {
         "intentType": "followup_block",
         "inheritedFromBlockId": inherited,
@@ -1103,9 +1165,11 @@ def _revise_previous_block(
         "method": "rule+router" if router_intent else "rule",
         "routePlan": (
             router_intent.route_plan if router_intent else
-            {"source": "rule", "reason": "基于上一板块修订"}
+            {"source": "rule", "reason": "基于目标卡片修订"}
         ),
     }
+    if target_block_no:
+        intent["targetBlockNo"] = target_block_no
     if filter_text:
         intent["filter"] = filter_text
     if top_n_clamped:
@@ -1126,7 +1190,7 @@ def _revise_previous_block(
         modifications.append(f"前{top_n}条")
     if order:
         modifications.append("升序排列" if order == "asc" else "降序排列")
-    base_q = str(prev_qs.get("question") or previous_block.get("title") or previous_question or query)
+    base_q = str(prev_qs.get("question") or target_block.get("title") or previous_question or query)
     normalized = ""
     if router_intent and router_intent.normalized_question and router_intent.normalized_question != query:
         normalized = router_intent.normalized_question
@@ -1159,8 +1223,8 @@ def _revise_previous_block(
         params=params,
         explicit_template=template_hint,
         memory_bundle=memory_bundle,
-        previous_block=previous_block,
-        previous_question=previous_question,
+        previous_block=target_block,
+        previous_question=target_question,
         title_question=title_source,
         target_block_id=inherited,
     )
@@ -1209,12 +1273,19 @@ def _generate(
     previous_block: dict[str, Any] | None = None,
     previous_question: str = "",
     session_id: str = "",
+    conversation_blocks: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """生成一个专题板块（意图识别为唯一决策入口，每轮必调路由，规则仅提供辅助线索）。"""
     query = (query or "").strip()
     if not query:
         block = _make_text_block("请输入问题", "请输入要展示的分析内容。", query)
         return block, block.get("intent") or {}
+
+    # 会话可见卡片目录：用于路由按编号/标题选卡，以及后端确定性编号绑定
+    block_list = [b for b in (conversation_blocks or []) if isinstance(b, dict)]
+    if previous_block is None and block_list:
+        previous_block = block_list[-1]
+    cards = project_topic_cards(block_list) if block_list else []
 
     # 数据源上下文仅做解析，不产生返回分支；未选择/不可用由路由结果与后续分支处理
     ctx: TopicDataContext | None = None
@@ -1240,6 +1311,7 @@ def _generate(
             previous_block=previous_block,
             previous_question=previous_question,
             rule_evidence=rule_evidence,
+            cards=cards,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("专题意图识别失败，返回失败提示: session=%s, err=%s", session_id, exc)
@@ -1273,13 +1345,6 @@ def _generate(
     # 模板提示以大模型路由为准，规则关键词只在路由未给出时兜底
     explicit_tpl = router_intent.template_hint or rule_evidence.get("templateHint") or None
     query_for_sql = router_intent.normalized_question or query
-    # 修订只能指向上一张卡片，忽略路由模型可能编造的 blockId
-    prev_id = str((previous_block or {}).get("id") or "").strip()
-    if router_intent.tool == "topic_block_revise" and router_intent.block_id and router_intent.block_id != prev_id:
-        logger.warning(
-            "专题意图路由返回的 blockId 与上一卡片不一致，已纠正: session=%s, modelBlockId=%s, previousBlockId=%s",
-            session_id, router_intent.block_id, prev_id,
-        )
     logger.info(
         "专题意图路由完成: session=%s, intent=%s, tool=%s, templateHint=%s, side=%s, dimension=%s, confidence=%s, displayTitle=%s, normalizedQuestion=%s, reason=%s",
         session_id, router_intent.intent_type, router_intent.tool,
@@ -1323,35 +1388,98 @@ def _generate(
     # ── 5. 按路由结果执行：修订已有板块 / 新板块统一走 SQL 生成 ──
 
     if router_intent.tool == "topic_block_revise":
-        if not previous_block:
+        target_block: dict[str, Any] | None = None
+        target_no = 0
+        # 目标绑定层：显式“第 N 个图/编号 N”由后端确定性绑定，不依赖大模型稳定性
+        explicit_no = _parse_target_block_no(query)
+        if explicit_no is not None and block_list:
+            if 1 <= explicit_no <= len(block_list):
+                target_block = block_list[explicit_no - 1]
+                target_no = explicit_no
+                router_pick = str(router_intent.block_id or "")
+                if router_pick and router_pick != str(target_block.get("id") or ""):
+                    logger.info(
+                        "专题修订显式编号绑定覆盖路由目标: session=%s, blockNo=%s, routerBlockId=%s, boundBlockId=%s",
+                        session_id, explicit_no, router_pick, target_block.get("id"),
+                    )
+            else:
+                intent = {
+                    **base_intent,
+                    "intentType": "clarify",
+                    "targetBlockNo": explicit_no,
+                    "routePlan": rt_plan,
+                }
+                logger.info(
+                    "专题修订编号越界，不执行查询: session=%s, blockNo=%s, cardCount=%s",
+                    session_id, explicit_no, len(block_list),
+                )
+                text = f"当前会话只有 {len(block_list)} 张卡片，没有第 {explicit_no} 张。请核对卡片编号后再试。"
+                block = _make_text_block("卡片编号不存在", text, query, intent)
+                return block, intent
+        if target_block is None:
+            pick_id = str(router_intent.block_id or "").strip()
+            if pick_id:
+                matched_idx = next(
+                    (idx for idx, b in enumerate(block_list) if str(b.get("id") or "") == pick_id),
+                    None,
+                )
+                if matched_idx is not None:
+                    target_block = block_list[matched_idx]
+                    target_no = matched_idx + 1
+                elif previous_block is not None and pick_id != str(previous_block.get("id") or ""):
+                    logger.warning(
+                        "专题修订 blockId 不在会话卡片中，回落上一板块: session=%s, modelBlockId=%s",
+                        session_id, pick_id,
+                    )
+            if target_block is None and previous_block is not None:
+                target_block = previous_block
+                fallback_id = str(previous_block.get("id") or "")
+                for idx, b in enumerate(block_list):
+                    if str(b.get("id") or "") == fallback_id:
+                        target_no = idx + 1
+                        break
+            if target_block is None and block_list:
+                target_block = block_list[-1]
+                target_no = len(block_list)
+        if target_block is None:
             intent = {**base_intent, "intentType": "clarify", "routePlan": rt_plan}
             block = _make_text_block("没有可修订的板块", "当前会话还没有可修改的板块，请先提问生成一个板块。", query, intent)
             return block, intent
+        target_id = str(target_block.get("id") or "").strip()
+        logger.info(
+            "专题修订目标定位: session=%s, targetBlockNo=%s, targetBlockId=%s, title=%s, explicitNo=%s, routerBlockId=%s, routerBlockNo=%s",
+            session_id, target_no or "", target_id, target_block.get("title") or "",
+            explicit_no if explicit_no is not None else "", router_intent.block_id or "",
+            router_intent.block_no if router_intent.block_no is not None else "",
+        )
         revise_intent = {
             **base_intent,
             "intentType": "followup_block",
-            "targetBlockId": prev_id,
-            "inheritedFromBlockId": prev_id,
+            "targetBlockId": target_id,
+            "inheritedFromBlockId": target_id,
             "routePlan": rt_plan,
         }
-        block, err = _revise_previous_block(
-            previous_block=previous_block,
+        if target_no:
+            revise_intent["targetBlockNo"] = target_no
+        block, err = _revise_target_block(
+            target_block=target_block,
             query=query,
             ctx=ctx,
             router_intent=router_intent,
             memory_bundle=memory_bundle,
             previous_question=previous_question,
+            target_block_no=target_no,
         )
         if block:
             logger.info(
-                "专题追问修订成功: session=%s, blockId=%s, type=%s",
-                session_id, block.get("id"), block.get("type"),
+                "专题追问修订成功: session=%s, blockId=%s, targetBlockNo=%s, type=%s",
+                session_id, block.get("id"), target_no or "", block.get("type"),
             )
             return block, block.get("intent", revise_intent)
         # 修订失败不回落生成新板块，保持原卡片不变并返回明确提示
         logger.info(
             "路由选择的板块修订未成功，保持原卡片不变: session=%s, blockId=%s, err=%s",
-            session_id, prev_id, err,
+            session_id, target_id, err,
         )
         fail_intent = {
             **revise_intent,
@@ -1693,6 +1821,19 @@ def _fold_map_layer_delta(blocks: list[dict[str, Any]], delta: dict[str, Any]) -
     return str(new_block.get("id") or "")
 
 
+def _parse_extra_hidden_ids(session: dict[str, Any]) -> set[str]:
+    """解析会话 extraData 中持久化隐藏（已删除）的卡片 id 集合。"""
+    extra = _parse_metadata(session.get("extraData"))
+    raw = extra.get("hiddenBlockIds") if isinstance(extra, dict) else None
+    if not isinstance(raw, list):
+        return set()
+    limit = max(1, int(topic_config.TOPIC_METADATA_MAX_BLOCKS))
+    return {
+        str(item).strip() for item in raw[:limit]
+        if str(item).strip()
+    }
+
+
 def _load_conversation_state(conv_id: str) -> tuple[dict[str, Any], str]:
     """加载会话并返回 (会话信息, 最近一次生成或修订触达的卡片 id)。"""
     resp = chat_client.get_session(conv_id)
@@ -1702,6 +1843,7 @@ def _load_conversation_state(conv_id: str) -> tuple[dict[str, Any], str]:
     layouts = _parse_extra_layouts(session)
     block_specs = _parse_extra_block_specs(session)
     snapshots = _parse_extra_snapshots(session)
+    hidden_ids = _parse_extra_hidden_ids(session)
     messages = (chat_client.get_messages(conv_id).get("data") or [])
     blocks: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
@@ -1720,9 +1862,13 @@ def _load_conversation_state(conv_id: str) -> tuple[dict[str, Any], str]:
             if not _is_dashboard_block(raw_block):
                 continue
             if str(raw_block.get("type") or "") in ("map_layer", "map_layer_update"):
+                if str(raw_block.get("targetBlockId") or "") in hidden_ids:
+                    continue
                 touched = _fold_map_layer_delta(blocks, raw_block)
                 if touched:
                     last_touched = touched
+                continue
+            if str(raw_block.get("id") or "") in hidden_ids:
                 continue
             merged_block = _apply_layout(raw_block, layouts)
             merged_block = _apply_query_override(merged_block, block_specs)
@@ -1749,6 +1895,10 @@ def _load_conversation_state(conv_id: str) -> tuple[dict[str, Any], str]:
             if block.get("layout") and not merged_snap.get("layout"):
                 merged_snap["layout"] = block["layout"]
             blocks[idx] = merged_snap
+    # 最近触达卡片被隐藏或不存在时，回落到最后一个可见卡片
+    visible_ids = {str(b.get("id") or "") for b in blocks}
+    if last_touched not in visible_ids:
+        last_touched = str(blocks[-1].get("id") or "") if blocks else ""
     info = _conversation_from_session(session)
     info["messages"] = history
     info["blocks"] = blocks
@@ -1791,11 +1941,16 @@ def _load_memory_for_session(conv_id: str, query: str) -> topic_memory.MemoryBun
         return topic_memory.MemoryBundle()
 
 
-def _prepare_previous_block(conv_id: str) -> tuple[dict[str, Any] | None, str]:
-    """读取最近一次生成或修订触达的看板卡片（已折叠地图图层并应用快照覆盖）。"""
+def _load_conversation_context(conv_id: str) -> dict[str, Any]:
+    """一次加载会话上下文：可见卡片目录、最近触达卡片与默认上一板块。
+
+    避免同一轮中多次读取会话造成卡片状态不一致，供意图路由按编号选卡与修订目标绑定共用。
+    """
     try:
         conv, last_touched = _load_conversation_state(conv_id)
-        blocks = [b for b in (conv.get("blocks") or []) if isinstance(b, dict)]
+        blocks = [
+            dict(b) for b in (conv.get("blocks") or []) if isinstance(b, dict)
+        ]
         block: dict[str, Any] | None = None
         if last_touched:
             found = next(
@@ -1811,10 +1966,26 @@ def _prepare_previous_block(conv_id: str) -> tuple[dict[str, Any] | None, str]:
             if str(msg.get("role") or "") == "user":
                 previous_question = str(msg.get("content") or "")
                 break
-        return block, previous_question
+        return {
+            "blocks": blocks,
+            "last_touched": last_touched,
+            "previous_block": block,
+            "previous_question": previous_question,
+        }
     except Exception as exc:  # noqa: BLE001
-        logger.warning("读取上一板块失败: %s", exc)
-        return None, ""
+        logger.warning("读取会话上下文失败: conv=%s, err=%s", conv_id, exc)
+        return {
+            "blocks": [],
+            "last_touched": "",
+            "previous_block": None,
+            "previous_question": "",
+        }
+
+
+def _prepare_previous_block(conv_id: str) -> tuple[dict[str, Any] | None, str]:
+    """读取最近一次生成或修订触达的看板卡片（兼容旧调用，内部复用会话上下文加载）。"""
+    context = _load_conversation_context(conv_id)
+    return context.get("previous_block"), str(context.get("previous_question") or "")
 
 
 async def _topic_async_llm_call(system_prompt: str, user_message: str) -> str:
@@ -1917,6 +2088,44 @@ def save_conversation_layout(conv_id: str, payload: LayoutUpdateRequest):
     return {"success": True, "message": "画布布局已保存"}
 
 
+@router.delete("/conversations/{conv_id}/blocks/{block_id}")
+def delete_conversation_block(conv_id: str, block_id: str):
+    """持久化隐藏会话中的指定卡片并清理旧快照与记忆产物，保持前后端编号一致。"""
+    target_id = str(block_id or "").strip()
+    if not target_id:
+        raise HTTPException(status_code=400, detail="卡片 id 不能为空")
+    resp = chat_client.get_session(conv_id)
+    if not resp.get("success") or not isinstance(resp.get("data"), dict):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    extra = _parse_metadata(resp["data"].get("extraData"))
+    limit = max(1, int(topic_config.TOPIC_METADATA_MAX_BLOCKS))
+    raw_hidden = extra.get("hiddenBlockIds")
+    hidden = (
+        [str(item).strip() for item in raw_hidden if str(item).strip()]
+        if isinstance(raw_hidden, list)
+        else []
+    )
+    if target_id not in hidden:
+        hidden.append(target_id)
+    extra["hiddenBlockIds"] = hidden[-limit:]
+    for key in ("blockSnapshots", "blockQuerySpecs"):
+        mapping = extra.get(key)
+        if isinstance(mapping, dict) and str(target_id) in mapping:
+            cleaned = dict(mapping)
+            cleaned.pop(str(target_id), None)
+            extra[key] = cleaned
+    if not chat_client.update_session(
+        conv_id, extraData=json.dumps(extra, ensure_ascii=False)
+    ).get("success"):
+        raise HTTPException(status_code=503, detail="删除卡片失败")
+    try:
+        topic_memory.remove_block_artifacts(conv_id, target_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("删除卡片后清理记忆产物失败: conv=%s, block=%s, err=%s", conv_id, target_id, exc)
+    logger.info("专题卡片已持久化隐藏: session=%s, block=%s", conv_id, target_id)
+    return {"success": True, "message": "卡片已删除", "data": {"blockId": target_id}}
+
+
 @router.post("/conversations/{conv_id}/ask")
 async def ask_in_conversation(conv_id: str, payload: AskRequest):
     """提指标 → 记忆加载 → 意图路由 → 取数 → 选模板 → 原子落库 → 记忆回写。"""
@@ -1939,7 +2148,13 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
     )
 
     memory = await asyncio.to_thread(_load_memory_for_session, conv_id, payload.query)
-    previous_block, previous_question = await asyncio.to_thread(_prepare_previous_block, conv_id)
+    # 一次加载会话卡片目录与默认上一板块，供目标绑定与后续地图/修订落库复用
+    context = await asyncio.to_thread(_load_conversation_context, conv_id)
+    previous_block = context.get("previous_block")
+    previous_question = str(context.get("previous_question") or "")
+    conv_blocks: list[dict[str, Any]] = [
+        b for b in (context.get("blocks") or []) if isinstance(b, dict)
+    ]
     block, intent = await asyncio.to_thread(
         _generate,
         payload.query,
@@ -1949,6 +2164,7 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
         previous_block=previous_block,
         previous_question=previous_question,
         session_id=conv_id,
+        conversation_blocks=conv_blocks,
     )
     is_revision_intent = str(intent.get("intentType") or "") == "followup_block"
     revision_target_id = str(intent.get("targetBlockId") or "").strip() if is_revision_intent else ""
@@ -1958,18 +2174,6 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
     response_block: dict[str, Any] = block
     merged_snapshot: dict[str, Any] | None = None
     merged_snapshot_id = ""
-
-    # 读取当前会话已有卡片，供地图合并/修订定位目标卡片使用
-    conv_blocks: list[dict[str, Any]] = []
-    need_conv_blocks = (
-        isinstance(block, dict) and block.get("type") == "map"
-    ) or (is_revision_intent and revision_target_id and _is_dashboard_block(block))
-    if need_conv_blocks:
-        try:
-            conv = await asyncio.to_thread(_load_conversation, conv_id)
-            conv_blocks = [b for b in (conv.get("blocks") or []) if isinstance(b, dict)]
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("读取已有卡片失败: session=%s, err=%s", conv_id, exc)
 
     if is_revision_intent and revision_target_id and _is_dashboard_block(block):
         target_card = next(

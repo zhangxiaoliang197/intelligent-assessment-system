@@ -79,7 +79,7 @@ def _read_bool(name: str, default: bool) -> bool:
 TOPIC_TABLE_CONTEXT_MAX_TABLES = _read_int("TOPIC_TABLE_CONTEXT_MAX_TABLES", 30, minimum=1, maximum=500)
 TOPIC_TABLE_CONTEXT_MAX_CHARS = _read_int("TOPIC_TABLE_CONTEXT_MAX_CHARS", 16000, minimum=1000, maximum=200000)
 TOPIC_TABLE_MAX_FIELDS = _read_int("TOPIC_TABLE_MAX_FIELDS", 60, minimum=1, maximum=2000)
-TOPIC_FIELD_DESC_MAX_CHARS = _read_int("TOPIC_FIELD_DESC_MAX_CHARS", 120, minimum=10, maximum=2000)
+TOPIC_FIELD_DESC_MAX_CHARS = _read_int("TOPIC_FIELD_DESC_MAX_CHARS", 200, minimum=10, maximum=2000)
 TOPIC_INDEX_TTL_SECONDS = _read_int("TOPIC_INDEX_TTL_SECONDS", 60, minimum=0, maximum=86400)
 TOPIC_ROUTE_TABLE_BOOST = _read_int("TOPIC_ROUTE_TABLE_BOOST", 30, minimum=0, maximum=1000)
 
@@ -117,6 +117,13 @@ TOPIC_ROUTER_PREVIOUS_SQL_MAX_CHARS = _read_int(
 )
 TOPIC_ROUTER_PREVIOUS_MAX_COLUMNS = _read_int(
     "TOPIC_ROUTER_PREVIOUS_MAX_COLUMNS", 20, minimum=1, maximum=200,
+)
+# 会话卡片目录预算：控制注入路由提示词的卡片数量与字符数，避免卡片多时撑爆上下文
+TOPIC_ROUTER_CARDS_MAX_COUNT = _read_int(
+    "TOPIC_ROUTER_CARDS_MAX_COUNT", 60, minimum=1, maximum=500,
+)
+TOPIC_ROUTER_CARDS_MAX_CHARS = _read_int(
+    "TOPIC_ROUTER_CARDS_MAX_CHARS", 3000, minimum=100, maximum=50000,
 )
 TOPIC_ROUTER_NORMALIZED_QUESTION_MAX_CHARS = _read_int(
     "TOPIC_ROUTER_NORMALIZED_QUESTION_MAX_CHARS", 1000, minimum=50, maximum=10000,

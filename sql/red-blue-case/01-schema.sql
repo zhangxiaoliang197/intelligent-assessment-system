@@ -1,7 +1,7 @@
 -- 定位：红蓝对抗案例库（物理库 airpower_assessment）的完整建库脚本，含 27 张表的表结构与注释。
 -- 作用：在空 MySQL 实例上重建业务库；不含业务数据，不涉及系统元数据库 assessment。
 -- 执行顺序：01-schema.sql → 02-data-airpower.sql → 03-data-mock-situation.sql
--- 生成时间：2026-12-18 14:46（由 export-sql.ps1 从当前库导出，排序规则统一为 utf8mb4_0900_ai_ci）。
+-- 生成时间：2026-12-21 16:31（由 export-sql.ps1 从当前库导出，排序规则统一为 utf8mb4_0900_ai_ci）。
 
 -- MySQL dump 10.13  Distrib 8.0.46, for Win64 (x86_64)
 --
@@ -721,4 +721,4 @@ CREATE TABLE `mock_track_point` (
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
--- Dump completed on 2026-12-18 14:46:41
+-- Dump completed on 2026-12-21 16:31:05

@@ -18,6 +18,7 @@ import urllib.request
 import urllib.error
 import ssl
 import logging
+import time
 
 from logging_config import setup_logging
 setup_logging("qa-service")
@@ -37,7 +38,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 # 专题会话与 2000 点位地图响应体积较大，启用 GZip 降低传输开销
-app.add_middleware(GZipMiddleware, minimum_size=1024)
+# 流式 NDJSON 不走压缩：避免中间件暂存响应头，前端能立即感知流式已开始
+import inspect as _inspect
+_gzip_kwargs = {"minimum_size": 1024}
+if "exclude_content_types" in _inspect.signature(GZipMiddleware.__init__).parameters:
+    from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
+    _gzip_kwargs["exclude_content_types"] = DEFAULT_EXCLUDED_CONTENT_TYPES + ("application/x-ndjson",)
+app.add_middleware(GZipMiddleware, **_gzip_kwargs)
 
 
 @app.on_event("startup")
@@ -58,7 +65,7 @@ async def validate_required_skill_catalog():
 
 # LLM 配置现在从 Java admin-service 的 MySQL 数据库中获取
 # 支持多配置管理和活跃配置切换
-ADMIN_SERVICE_URL = os.getenv("ADMIN_SERVICE_URL", "http://localhost:10258")
+ADMIN_SERVICE_URL = os.getenv("ADMIN_SERVICE_URL", "http://127.0.0.1:10258")
 INTERNAL_SERVICE_TOKEN = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
 
 
@@ -110,14 +117,31 @@ def _smart_truncate(text: str, max_len: int = 200) -> str:
     return truncated + '…'
 
 
-def load_llm_config():
-    """从 Java admin-service API 获取当前活跃的大模型配置"""
+# LLM 配置短 TTL 缓存：避免每次问答都通过 HTTP 反复拉取 admin-service
+LLM_CONFIG_CACHE_TTL = float(os.getenv("QA_LLM_CONFIG_TTL", "30"))
+_llm_config_cache = {"ts": 0.0, "data": None}
+
+
+def _invalidate_llm_config_cache() -> None:
+    """清空大模型配置缓存（配置发生变更后调用）。"""
+    _llm_config_cache["ts"] = 0.0
+    _llm_config_cache["data"] = None
+
+
+def load_llm_config(force_refresh: bool = False):
+    """从 Java admin-service API 获取当前活跃的大模型配置（带短 TTL 缓存）"""
+    now = time.time()
+    cached = _llm_config_cache["data"]
+    if not force_refresh and cached is not None and now - _llm_config_cache["ts"] < LLM_CONFIG_CACHE_TTL:
+        return dict(cached)
     try:
         req = _admin_request("/api/admin/internal/config/llm/active")
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             if data.get("success") and data.get("data"):
-                return data["data"]
+                _llm_config_cache["ts"] = now
+                _llm_config_cache["data"] = data["data"]
+                return dict(data["data"])
             logger.warning("没有找到活跃的 LLM 配置")
     except Exception as e:
         logger.warning(f"从 admin-service 获取 LLM 配置失败: {e}")
@@ -134,7 +158,7 @@ def load_llm_config():
         "contextWindow": 16384,
     }
 
-KNOWLEDGE_SERVICE_URL = os.getenv("KNOWLEDGE_SERVICE_URL", "http://localhost:10252")
+KNOWLEDGE_SERVICE_URL = os.getenv("KNOWLEDGE_SERVICE_URL", "http://127.0.0.1:10252")
 
 def search_knowledge(query, top_k=5, category=None):
     try:
@@ -347,13 +371,18 @@ def _get_skill_catalog() -> str:
 
     return "\n".join(entries)
 
-def _build_base_prompt(query: str = "") -> str:
+def _build_base_prompt(query: str = "", allow_map_skill: bool = True) -> str:
     """构建 system prompt。
 
     地图 skill 采用轻量目录模式：
     1. 只将技能摘要（名称+描述+JSON格式模板）注入 prompt
     2. 不加载完整 .md 示例和渲染规则
     3. 摘要足以让 LLM 生成正确的 map_annotations JSON
+
+    Args:
+        query: 用户问题文本。
+        allow_map_skill: 是否允许注入地图标注技能目录。内部服务调用传 False，
+            避免调用方自行组装的提示词被地图关键词误判后污染 system prompt。
     """
     prompt = (
         "你是一个专业的智能评估系统助手，擅长作战效能评估、指标体系分析、评估分析等领域。\n"
@@ -364,8 +393,8 @@ def _build_base_prompt(query: str = "") -> str:
         "不要凭空编造编号，只引用确实使用了其内容的参考资料。\n"
     )
 
-    # 按需注入地图 Skill 轻量目录
-    if query and _is_map_related(query):
+    # 按需注入地图 Skill 轻量目录（内部场景不注入）
+    if allow_map_skill and query and _is_map_related(query):
         catalog = _get_skill_catalog()
         if catalog:
             prompt += (
@@ -390,6 +419,18 @@ def _should_skip_knowledge(query: str) -> bool:
     """判断是否需要跳过知识库检索。"""
     q = query.lower()
     return any(kw in q for kw in _SKIP_KNOWLEDGE_KEYWORDS)
+
+
+# ── 内部调用场景标识 ──
+# 内部服务（如指标分析）传给 qa-service 的 query 是自行组装的完整提示词，
+# 含模板说明、字段要求与参考资料，不能按普通用户问题做地图/知识库关键词判定。
+# 内部场景关闭地图技能注入与 qa-service 侧知识库检索，证据与格式由调用方控制。
+INTERNAL_SCENES = {"indicator_analysis"}
+
+
+def _is_internal_scene(scene: Optional[str]) -> bool:
+    """判断是否为内部服务调用场景。"""
+    return bool(scene) and scene in INTERNAL_SCENES
 
 
 # ── 图片支持检测 ──
@@ -464,8 +505,8 @@ def _get_attachment_info(attachment_id: Optional[str]) -> tuple:
         logger.warning(f"获取附件信息失败 {attachment_id}: {e}")
         return "", ""
 
-def call_llm_api(query, context="", attachment_text="", attachment_filename="", image_data_url="", category=None):
-    api_url, api_key, model, temperature, max_tokens, messages, err = get_llm_messages(query, context, attachment_text, attachment_filename, image_data_url, category)
+def call_llm_api(query, context="", attachment_text="", attachment_filename="", image_data_url="", category=None, scene=None):
+    api_url, api_key, model, temperature, max_tokens, messages, err = get_llm_messages(query, context, attachment_text, attachment_filename, image_data_url, category, scene=scene)
     if api_url is None:
         return err, [], []
 
@@ -507,8 +548,14 @@ def call_llm_api(query, context="", attachment_text="", attachment_filename="", 
     except Exception as e:
         return f"大模型调用失败: {str(e)[:500]}", [], []
 
-def get_llm_messages(query, context="", attachment_text="", attachment_filename="", image_data_url="", category=None):
-    """构建 LLM 请求消息（复用逻辑）。当 image_data_url 非空时使用多模态格式。"""
+def get_llm_messages(query, context="", attachment_text="", attachment_filename="", image_data_url="", category=None, scene=None):
+    """构建 LLM 请求消息（复用逻辑）。当 image_data_url 非空时使用多模态格式。
+
+    Args:
+        scene: 调用场景标识。内部场景（INTERNAL_SCENES）不做地图关键词判定，
+            不注入地图技能，也不在 qa-service 侧检索知识库。
+    """
+    internal_scene = _is_internal_scene(scene)
     config = load_llm_config()
     llm_type = config.get("type", "deepseek")
     api_key = config.get("apiKey", "")
@@ -526,8 +573,11 @@ def get_llm_messages(query, context="", attachment_text="", attachment_filename=
     if not api_key and llm_type != "vllm":
         return None, None, None, None, None, None, "大模型 API Key 未配置，请在「基础管理 → 大模型配置」中设置。"
 
-    # ── 知识库检索（地理/坐标类问题无需检索） ──
-    if _should_skip_knowledge(query):
+    # ── 知识库检索（内部场景由调用方自带证据；地理/坐标类问题无需检索） ──
+    if internal_scene:
+        logger.info(f"内部场景 {scene}：跳过 qa-service 知识库检索")
+        knowledge_chunks = []
+    elif _should_skip_knowledge(query):
         logger.info(f"跳过知识库检索（地理/坐标相关）: {query[:50]}")
         knowledge_chunks = []
     else:
@@ -563,8 +613,8 @@ def get_llm_messages(query, context="", attachment_text="", attachment_filename=
                 "snippet": _smart_truncate(ch.get("content", "") or "", 200)
             })
 
-    # ── 构建 system prompt（按需注入地图 Skill）──
-    system_prompt = _build_base_prompt(query)
+    # ── 构建 system prompt（按需注入地图 Skill；内部场景禁用）──
+    system_prompt = _build_base_prompt(query, allow_map_skill=not internal_scene)
 
     if has_attachment:
         # 文档优先：文档是主要来源，知识库仅作补充
@@ -614,19 +664,28 @@ def get_llm_messages(query, context="", attachment_text="", attachment_filename=
             )
         else:
             user_plain = str(user_content)
-        max_tokens = _compute_safe_max_tokens(system_prompt, user_plain)
+        # 复用本次已读取的配置，避免 _compute_safe_max_tokens 二次请求 admin-service
+        max_tokens = _compute_safe_max_tokens(system_prompt, user_plain, llm_config=config)
     except Exception as e:
         logger.debug(f"安全 max_tokens 计算失败，使用 admin 配置值: {e}")
 
     return api_url, api_key, model, temperature, max_tokens, messages, (references, sources, knowledge_chunks)
 
 
-def stream_llm_api(query, context="", attachment_text="", attachment_filename="", image_data_url="", category=None) -> Generator[str, None, tuple]:
-    """流式调用 LLM API，逐块 yield 文本，最后 return (完整文本, references, sources)"""
-    api_url, api_key, model, temperature, max_tokens, messages, refs_src = get_llm_messages(query, context, attachment_text, attachment_filename, image_data_url, category)
+def stream_llm_api(query, context="", attachment_text="", attachment_filename="", image_data_url="", category=None, scene=None) -> Generator[str, None, tuple]:
+    """流式调用 LLM API，逐块 yield 文本，最后 return (完整文本, references, sources)。
+
+    请求只构建一次（知识库检索与 LLM 配置读取均只执行一次），
+    引用信息直接复用同一次构建结果，避免调用方与流式函数各构建一遍。
+    """
+    references: list = []
+    sources: list = []
+    api_url, api_key, model, temperature, max_tokens, messages, refs_src = get_llm_messages(query, context, attachment_text, attachment_filename, image_data_url, category, scene=scene)
     if api_url is None:
-        yield refs_src  # 这是错误信息字符串
-        return refs_src, [], []
+        error_msg = refs_src if isinstance(refs_src, str) else "大模型配置不可用"
+        yield error_msg
+        return error_msg, references, sources
+    references, sources, _ = refs_src
 
     body = json.dumps({
         "model": model,
@@ -666,7 +725,7 @@ def stream_llm_api(query, context="", attachment_text="", attachment_filename=""
                 except json.JSONDecodeError:
                     continue
 
-        return full_answer
+        return full_answer, references, sources
 
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="ignore")
@@ -680,11 +739,11 @@ def stream_llm_api(query, context="", attachment_text="", attachment_filename=""
             msg = "当前模型不支持图片识别，请切换至 gpt-4o、qwen-vl 等支持多模态的模型"
         error_msg = f"大模型调用失败 (HTTP {e.code}): {msg[:500]}"
         yield error_msg
-        return error_msg
+        return error_msg, references, sources
     except Exception as e:
         error_msg = f"大模型调用失败: {str(e)[:500]}"
         yield error_msg
-        return error_msg
+        return error_msg, references, sources
 
 class ChatMessage(BaseModel):
     role: str
@@ -702,6 +761,8 @@ class ChatRequest(BaseModel):
     ontology_id: Optional[str] = None
     # 临时会话：不持久化，不创建 session/message/history（供 indicator 等内部服务调用）
     no_persist: bool = False
+    # 调用场景标识：内部服务传 "indicator_analysis" 等，关闭地图技能注入与地图/知识库关键词判定
+    scene: Optional[str] = None
 
 class ChatResponse(BaseModel):
     answer: str
@@ -875,7 +936,8 @@ async def check_model_image_support():
 
 
 @app.post("/qa/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
+def chat(request: ChatRequest):
+    """非流式问答接口（同步函数，由 FastAPI 放入线程池，避免阻塞事件循环）"""
     session_id = request.session_id or str(uuid.uuid4()).replace("-", "")[:32]
     ephemeral = request.no_persist
 
@@ -897,7 +959,7 @@ async def chat(request: ChatRequest):
         if not image_data_url:
             raise HTTPException(status_code=400, detail="图片不存在或已过期")
 
-    answer, references, sources = call_llm_api(request.query, context, attachment_text, attachment_filename, image_data_url, request.category)
+    answer, references, sources = call_llm_api(request.query, context, attachment_text, attachment_filename, image_data_url, request.category, scene=request.scene)
 
     # 保存消息到 MySQL（临时会话跳过）
     if not ephemeral:
@@ -960,7 +1022,12 @@ def _save_qa_messages(session_id: str, query: str, answer: str,
 # ========== 流式对话 API ==========
 
 @app.post("/qa/chat/stream")
-async def chat_stream(request: ChatRequest):
+def chat_stream(request: ChatRequest):
+    """流式问答接口（同步函数，由 FastAPI 放入线程池，避免阻塞事件循环）。
+
+    请求构建（知识库检索、LLM 配置读取）不再在入口处预取，
+    统一在流式生成器内执行一次，引用信息从同一次构建结果中返回。
+    """
     session_id = request.session_id or str(uuid.uuid4()).replace("-", "")[:32]
     ephemeral = request.no_persist
 
@@ -971,7 +1038,6 @@ async def chat_stream(request: ChatRequest):
     else:
         context = ""
 
-    # 先发送 sources + session_id
     attachment_text, attachment_filename = _get_attachment_info(request.attachment_id)
 
     # ── 图片处理 ──
@@ -983,16 +1049,21 @@ async def chat_stream(request: ChatRequest):
         if not image_data_url:
             raise HTTPException(status_code=400, detail="图片不存在或已过期")
 
-    _, __, ___, ____, _____, ______, refs_src = get_llm_messages(request.query, context, attachment_text, attachment_filename, image_data_url, request.category)
-    if refs_src is None:
-        refs_src = ([], [], [])
-    references_pre, sources_pre, knowledge_chunks = refs_src
-
     def generate():
         full_answer = ""
-        gen = stream_llm_api(request.query, context, attachment_text, attachment_filename, image_data_url, request.category)
+        references_pre: list = []
+        sources_pre: list = []
+        gen = stream_llm_api(request.query, context, attachment_text, attachment_filename, image_data_url, request.category, scene=request.scene)
         try:
-            for chunk in gen:
+            while True:
+                try:
+                    chunk = next(gen)
+                except StopIteration as stop:
+                    # 流式函数结束时返回 (完整文本, references, sources)
+                    result = stop.value
+                    if isinstance(result, tuple) and len(result) == 3:
+                        full_answer, references_pre, sources_pre = result
+                    break
                 full_answer += chunk
                 yield json.dumps({"type": "text", "content": chunk}, ensure_ascii=False) + "\n"
             # 引用信息
@@ -1167,6 +1238,7 @@ async def save_llm_config_endpoint(config: LlmConfigRequest):
         body = json.dumps(config.dict()).encode("utf-8")
         req = _admin_request("/api/admin/config/llm", data=body, method="POST")
         with urllib.request.urlopen(req, timeout=5) as resp:
+            _invalidate_llm_config_cache()
             return json.loads(resp.read().decode("utf-8"))
     except Exception as e:
         return {"success": False, "message": f"保存失败: {str(e)}"}
@@ -1177,6 +1249,7 @@ async def activate_llm_config(config_id: str):
     try:
         req = _admin_request(f"/api/admin/config/llm/{config_id}/activate", method="PUT")
         with urllib.request.urlopen(req, timeout=5) as resp:
+            _invalidate_llm_config_cache()
             return json.loads(resp.read().decode("utf-8"))
     except Exception as e:
         return {"success": False, "message": f"切换失败: {str(e)}"}
@@ -1187,6 +1260,7 @@ async def delete_llm_config(config_id: str):
     try:
         req = _admin_request(f"/api/admin/config/llm/{config_id}", method="DELETE")
         with urllib.request.urlopen(req, timeout=5) as resp:
+            _invalidate_llm_config_cache()
             return json.loads(resp.read().decode("utf-8"))
     except Exception as e:
         return {"success": False, "message": f"删除失败: {str(e)}"}
@@ -1251,6 +1325,7 @@ async def classify_query(request: ChatRequest):
         llm_max = _compute_safe_max_tokens(
             system_prompt="你是问题分类器，只输出 general_chat / concept_qa / indicator_analysis 其中一个。",
             user_message=user_prompt,
+            llm_config=config,
         )
     except Exception:
         llm_max = 20

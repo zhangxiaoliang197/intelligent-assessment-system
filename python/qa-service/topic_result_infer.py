@@ -183,6 +183,58 @@ def _numeric_columns(rows: list[dict[str, Any]], columns: list[str]) -> list[str
     return numeric
 
 
+def _looks_like_rate(text: Any) -> bool:
+    """判断列名或字段含义是否属于比率/百分比类指标。"""
+    low = str(text or "").lower()
+    return any(token in low for token in ("rate", "ratio", "pct", "percent", "占比", "百分比", "率", "完成度"))
+
+
+def _pick_x_field(
+    question: str,
+    columns: list[str],
+    numeric_cols: list[str],
+    y_field: str,
+) -> str:
+    """挑选图表分类轴列：优先问题点名的名称类文本列，避开类型/状态/编号等辅助列。"""
+    candidates = [c for c in columns if c != y_field and c not in numeric_cols]
+    if not candidates:
+        return next((c for c in columns if c != y_field), y_field)
+    type_like = ("类型", "类别", "分类", "状态", "编号", "编码", "id", "code", "type", "status", "category")
+    name_like = ("名称", "部队", "体系", "区域", "作战区", "日期", "时间", "任务", "基地", "机型", "name", "date", "time")
+    q = str(question or "")
+
+    def _score(col: str) -> tuple[float, int]:
+        low = str(col).lower()
+        score = 0.0
+        if str(col) and str(col) in q:
+            score += 10.0
+        if any(token in low for token in type_like):
+            score -= 5.0
+        if any(token in low for token in name_like):
+            score += 3.0
+        # 同分时保持 SELECT 列顺序
+        return score, -candidates.index(col)
+
+    return max(candidates, key=_score)
+
+
+def _pick_measure_field(
+    question: str,
+    numeric_cols: list[str],
+    meanings: dict[str, str] | None = None,
+) -> tuple[str, bool]:
+    """挑选图表主指标列：问题问完成度/百分比时优先率类列，否则取首个数值列。"""
+    q = str(question or "")
+    meanings = meanings or {}
+    asks_rate = any(token in q for token in ("完成度", "完成率", "百分比", "占比", "率", "%"))
+    if asks_rate:
+        for col in numeric_cols:
+            if _looks_like_rate(col) or _looks_like_rate(meanings.get(col, "")):
+                return col, True
+    first = numeric_cols[0]
+    return first, _looks_like_rate(first) or _looks_like_rate(meanings.get(first, ""))
+
+
 def build_radar_data(
     rows: list[dict[str, Any]],
     columns: list[str],
@@ -193,22 +245,27 @@ def build_radar_data(
     Args:
         rows: 查询结果行。
         columns: 结果列名。
-        x_field: 分类列（系列名来源），未指定时自动取首个非数值列。
+        x_field: 分类列（系列名来源），未指定时自动取首个名称类文本列。
 
     Returns:
         (indicators, series)；不满足雷达可读性条件时返回 ([], [])。
-        indicators 形如 [{"name": 维度列名}]，series 形如 [{"name": 系列名, "values": [...]}]。
+        indicators 形如 [{"name": 维度列名, "max": 轴上限}]，series 形如 [{"name": 系列名, "values": [...]}]。
     """
     if not rows or not isinstance(rows[0], dict):
         return [], []
     cols = [str(c) for c in columns] if columns else list(rows[0].keys())
     numeric = _numeric_columns(rows, cols)
     if not x_field or x_field not in cols or x_field in numeric:
-        x_field = next((c for c in cols if c not in numeric), numeric[0] if numeric else "")
+        text_cols = [c for c in cols if c not in numeric]
+        # 优先名称类文本列（如区域名称/体系名称），避免用编号列作为系列名
+        name_like = [
+            c for c in text_cols
+            if any(token in str(c).lower() for token in ("name", "名称", "地区", "区域", "体系", "部队", "作战区"))
+        ]
+        x_field = name_like[0] if name_like else (text_cols[0] if text_cols else (numeric[0] if numeric else ""))
     dimensions = [c for c in numeric if c != x_field]
     if len(dimensions) < RADAR_MIN_INDICATORS or len(rows) > RADAR_MAX_SERIES:
         return [], []
-    indicators = [{"name": c} for c in dimensions]
     series = [
         {
             "name": str(row.get(x_field) or f"系列{idx + 1}"),
@@ -216,6 +273,13 @@ def build_radar_data(
         }
         for idx, row in enumerate(rows)
     ]
+    indicators: list[dict[str, Any]] = []
+    for idx, dim in enumerate(dimensions):
+        max_val = max((values[idx] for values in (item["values"] for item in series)), default=0)
+        indicator: dict[str, Any] = {"name": dim}
+        if max_val > 0:
+            indicator["max"] = round(max_val * 1.15, 2)
+        indicators.append(indicator)
     return indicators, series
 
 
@@ -799,12 +863,15 @@ def infer_generated_result(
         vals = [r.get(col) for r in sample if r.get(col) is not None]
         if vals and all(_is_number(v) for v in vals):
             numeric_cols.append(col)
+    unit = ""
     if len(columns) == 1 and len(rows) == 1:
         x_field, y_field = columns[0], columns[0]
         forced = "metric"
     elif numeric_cols:
-        y_field = numeric_cols[0]
-        x_field = next((c for c in columns if c != y_field), y_field)
+        # 问题问完成度/百分比等比率指标时，优先绑定率类数值列，避免图表误用分子或分母列
+        y_field, is_rate = _pick_measure_field(question, numeric_cols, column_meanings)
+        unit = "%" if is_rate else ""
+        x_field = _pick_x_field(question, columns, numeric_cols, y_field)
         if template_hint:
             forced = template_hint
         elif len(columns) >= int(topic_config.TOPIC_TABLE_MIN_COLUMNS):
@@ -824,7 +891,7 @@ def infer_generated_result(
         "columns": columns,
         "x_field": x_field,
         "y_field": y_field,
-        "unit": "",
+        "unit": unit,
         "title": title,
         "result_kind": "numeric" if numeric_cols else "list",
         "forced_template": forced,

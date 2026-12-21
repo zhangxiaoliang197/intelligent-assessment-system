@@ -19,6 +19,7 @@ import urllib.request
 from typing import Any
 
 from agents.sql_dialect import sql_dialect_prompt
+from agents.sql_caliber import render_caliber_block, split_description, validate_sql_caliber
 from agents.text_to_sql import (
     TEXT_TO_SQL_SYSTEM_PROMPT,
     _clean_sql,
@@ -207,8 +208,13 @@ def _render_table_block(
     if table.dataset_name and table.dataset_name != table.table_name:
         header += f" ({table.dataset_name})"
     if table.description:
-        desc = str(table.description)
-        header += "\n描述: " + (desc if len(desc) <= max_desc else desc[:max_desc].rstrip() + "…")
+        # 普通描述按预算截断；口径声明单独成行完整展示，避免关键过滤条件被截掉
+        plain_desc, _caliber_text = split_description(table.description)
+        if plain_desc:
+            header += "\n描述: " + (
+                plain_desc if len(plain_desc) <= max_desc else plain_desc[:max_desc].rstrip() + "…"
+            )
+        header += render_caliber_block(table.description)
     semantic_hint = _semantic_summary(table)
     if semantic_hint:
         header += f"\n语义: {semantic_hint}"
@@ -218,14 +224,16 @@ def _render_table_block(
     )
     for f in kept_fields:
         col_parts = [f"  - {f.name} ({f.data_type or 'unknown'})"]
+        # 注释、注解与业务含义可能重复，去重后再拼接，避免占满描述预算
         desc_parts: list[str] = []
-        if f.comment:
-            desc_parts.append(str(f.comment).strip())
-        if f.annotation:
-            desc_parts.append(str(f.annotation).strip())
-        if f.business_meaning:
-            desc_parts.append(f"含义: {str(f.business_meaning).strip()}")
-        desc = "；".join(part for part in desc_parts if part)
+        for part in (
+            str(f.comment).strip() if f.comment else "",
+            str(f.annotation).strip() if f.annotation else "",
+            f"含义: {str(f.business_meaning).strip()}" if f.business_meaning else "",
+        ):
+            if part and part not in desc_parts:
+                desc_parts.append(part)
+        desc = "；".join(desc_parts)
         if desc:
             if len(desc) > max_desc:
                 desc = desc[:max_desc].rstrip() + "…"
@@ -534,6 +542,12 @@ def generate_sql(
             "- WHERE 条件的取值常量（阵营、状态、类型、编号等）必须来自表结构语义、过滤提示或数据集实际取值，"
             "禁止臆测编号/ID 类常量（如 case_id='xxx'）；描述性中文取值（如红方/蓝方）必须与列实际存储值一致，"
             "过滤提示中给出了实际取值时必须使用实际取值。\n"
+            "- 表结构中出现 `口径:` 行时，必须按口径行执行过滤与聚合，并只输出口径规定的唯一口径列，"
+            "未要求对比时禁止并列其他口径。\n"
+            "- 用户问题为中文时，SELECT 输出列别名使用简洁中文业务名称（如：体系、完成度百分比、有效毁伤数量、"
+            "有效毁伤记录数），保证图表坐标轴、图例与提示直接可读；不要用英文编码列作图表分类轴，优先输出名称列。\n"
+            "- 只输出回答问题的维度列与目标指标列；除问题明确要求外，不要附带分子、分母、任务数等辅助计算列，"
+            "避免图表把辅助列误当成展示指标。\n"
         )
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "sql": "", "error": f"构建 SQL 提示词失败：{str(exc)[:200]}"}
@@ -612,6 +626,16 @@ def generate_sql(
                 error_msg[:200], sql[:1000], raw_content[:1000],
             )
             return {"ok": False, "sql": sql, "error": f"SQL 校验失败：{error_msg}"}
+    # 口径校验：按候选表数据集描述中的口径声明检查过滤条件，不通过时回传错误供外层重试
+    caliber_ok, caliber_msg = validate_sql_caliber(
+        sql,
+        [(t.table_name, t.description) for t in getattr(index, "tables", [])],
+    )
+    if not caliber_ok:
+        logger.info(
+            "专题生成 SQL 口径校验失败: error=%s, sql=%s", caliber_msg[:200], sql[:1000],
+        )
+        return {"ok": False, "sql": sql, "error": caliber_msg}
     # Harness 静态校验：对照数据库语义索引检查表/列/低基数列取值是否真实存在
     if topic_sql_harness.harness_enabled():
         try:

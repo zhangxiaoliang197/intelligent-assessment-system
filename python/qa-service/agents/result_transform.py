@@ -108,26 +108,56 @@ def _find_value_column(question: str, rows: list[dict], columns: list[str]) -> t
     return "", []
 
 
+def _preferred_y_columns(rows: list[dict], columns: list[str], question: str) -> list[str]:
+    """按用户问题语义挑选优先展示的数值列：率类关键词优先匹配率类列名，其次匹配问题点名的列。"""
+    numeric = _numeric_columns(rows, columns)
+    text = str(question or "")
+    if not text:
+        return []
+    if any(word in text for word in ("率", "百分比", "占比", "%")):
+        rate_columns = [
+            column for column in numeric
+            if any(token in _norm(column) for token in ("rate", "ratio", "pct", "percent"))
+        ]
+        if rate_columns:
+            return rate_columns
+    return [column for column in numeric if column in text]
+
+
+def _preferred_x_column(columns: list[str], numeric: list[str]) -> str:
+    """非数值列优先取名称类列（列名含 name/label/名称/标题），避免用编号列作分类轴。"""
+    non_numeric = [column for column in columns if column not in numeric]
+    for column in non_numeric:
+        low = str(column or "").lower()
+        if "name" in low or "label" in low or "名称" in low or "标题" in low:
+            return column
+    return non_numeric[0] if non_numeric else (columns[0] if columns else "")
+
+
 def _chart_axes(
     rows: list[dict],
     columns: list[str],
     viz_type: str,
     group_keys: Optional[list[str]] = None,
     metric_names: Optional[list[str]] = None,
+    question: str = "",
 ) -> tuple[str, list[str]]:
     """推断图表 X 轴和 Y 轴。"""
+    numeric = _numeric_columns(rows, columns)
     if group_keys:
         x_axis = group_keys[0]
-        y_axis = metric_names or [c for c in _numeric_columns(rows, columns) if c not in group_keys]
+        y_axis = metric_names or [c for c in numeric if c not in group_keys]
         return x_axis, y_axis[:2]
-    numeric = _numeric_columns(rows, columns)
-    non_numeric = [column for column in columns if column not in numeric]
+    preferred = _preferred_y_columns(rows, columns, question)
+    x_axis = _preferred_x_column(columns, numeric)
     if viz_type == "pie":
-        return (non_numeric[0] if non_numeric else (columns[0] if columns else "")), numeric[:1]
+        return x_axis, (preferred or numeric)[:1]
     if viz_type == "radar":
         # 雷达图：X 轴列作系列名来源，数值列作维度（最多 6 个，保证可读）
-        return (non_numeric[0] if non_numeric else (columns[0] if columns else "")), numeric[:6]
-    x_axis = non_numeric[0] if non_numeric else (columns[0] if columns else "")
+        merged = preferred + [column for column in numeric if column not in preferred]
+        return x_axis, merged[:6]
+    if preferred:
+        return x_axis, preferred[:2]
     return x_axis, numeric[:2]
 
 
@@ -216,7 +246,7 @@ def parse_transform_rules(
     if not viz_type and "表格" in text:
         viz_type = "table"
     if viz_type:
-        x_axis, y_axis = _chart_axes(rows, columns, viz_type, group_keys or None, metric_names or None)
+        x_axis, y_axis = _chart_axes(rows, columns, viz_type, group_keys or None, metric_names or None, text)
         ops.append({
             "op": "set_chart",
             "vizType": viz_type,

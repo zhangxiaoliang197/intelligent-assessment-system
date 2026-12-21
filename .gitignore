@@ -92,6 +92,12 @@ deliverables/
 offline-deps/
 _build_docker.ps1
 
+# 演示视频资料目录：仅大体积视频/压缩包与含本机配置的演示工具不入库，文档正常入库
+演示视频资料/**/*.mp4
+演示视频资料/**/*.webm
+演示视频资料/**/*.zip
+演示视频资料/04-演示数据与工具/**/*.py
+
 # Personal dev docs (don't commit)
 CLAUDE.md
 CLAUDE.local.md

@@ -575,8 +575,18 @@ function quickAsk(q: string) {
   submit()
 }
 
-function removeBlock(id: string) {
-  blocks.value = blocks.value.filter(b => b.id !== id)
+/** 删除卡片：会话模式先调用后端持久化隐藏，成功后再移除本地卡片，避免编号漂移或刷新复活 */
+async function removeBlock(id: string) {
+  if (!id) return
+  if (currentConvId.value && !viewingTopic.value) {
+    try {
+      await api.delete(`/topic/conversations/${currentConvId.value}/blocks/${id}`)
+    } catch (e: any) {
+      ElMessage.error(e?.serverMessage || '删除卡片失败，请稍后重试')
+      return
+    }
+  }
+  blocks.value = blocks.value.filter(b => String(b.id) !== String(id))
 }
 
 async function saveTopic() {

@@ -160,6 +160,126 @@ class TopicIntentRouterTest(unittest.TestCase):
         self.assertIn("规则辅助线索只是参考", captured["system"])
         self.assertNotIn("topic_metric_query", captured["system"])
 
+    # ── 会话卡片目录与按编号选卡 ──
+
+    def _cards(self):
+        return [
+            {
+                "no": 1, "blockId": "blk_1", "title": "各体系毁伤任务完成度",
+                "type": "bar", "template": "bar", "dimension": "base",
+                "metric": "", "question": "各体系毁伤任务完成度",
+            },
+            {
+                "no": 2, "blockId": "blk_2", "title": "各区域毁伤任务完成度",
+                "type": "bar", "template": "bar", "dimension": "base",
+                "metric": "", "question": "各区域毁伤任务完成度",
+            },
+            {
+                "no": 3, "blockId": "blk_3", "title": "各部队毁伤任务完成度",
+                "type": "bar", "template": "bar", "dimension": "base",
+                "metric": "", "question": "各部队毁伤任务完成度",
+            },
+        ]
+
+    def test_cards_catalog_injected_and_block_no_selects_card(self):
+        cards = self._cards()
+        captured = {}
+        payload = {
+            "intent": "followup_block", "tool": "topic_block_revise",
+            "blockNo": 1, "blockId": "blk_3",
+            "normalizedQuestion": "各体系毁伤任务完成度，横坐标使用中文",
+            "displayTitle": "各体系毁伤任务完成度",
+            "reason": "用户指认第一个图", "confidence": 0.9,
+        }
+
+        def fake_llm(system, user):
+            captured["system"] = system
+            captured["user"] = user
+            return json.dumps(payload, ensure_ascii=False)
+
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=fake_llm):
+            intent = router_mod.route_topic_intent(
+                "第一个图横坐标使用中文", database_id="db_1", database_name="库",
+                previous_block={"id": "blk_3", "title": "各部队毁伤任务完成度"},
+                cards=cards,
+            )
+        self.assertIn("【本会话已有卡片（按编号）】", captured["user"])
+        self.assertIn("blk_1", captured["user"])
+        self.assertIn("blockNo", captured["system"])
+        # blockNo=1 优先于模型给出的其它 blockId
+        self.assertEqual(intent.tool, "topic_block_revise")
+        self.assertEqual(intent.block_id, "blk_1")
+        self.assertEqual(intent.block_no, 1)
+        self.assertEqual(intent.to_dict()["blockNo"], 1)
+
+    def test_router_block_id_matched_in_catalog(self):
+        cards = self._cards()
+        payload = {
+            "intent": "followup_block", "tool": "topic_block_revise",
+            "blockId": "blk_2", "normalizedQuestion": "各区域毁伤任务完成度饼图",
+            "displayTitle": "各区域毁伤任务完成度", "reason": "按标题匹配", "confidence": 0.85,
+        }
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call",
+                             return_value=lambda s, u: json.dumps(payload, ensure_ascii=False)):
+            intent = router_mod.route_topic_intent(
+                "把各区域那张图换成饼图", database_id="db_1", database_name="库",
+                previous_block={"id": "blk_3", "title": "各部队毁伤任务完成度"},
+                cards=cards,
+            )
+        self.assertEqual(intent.block_id, "blk_2")
+        self.assertEqual(intent.block_no, 2)
+
+    def test_router_invalid_block_id_or_no_falls_back_to_previous(self):
+        cards = self._cards()
+        previous = {"id": "blk_3", "title": "各部队毁伤任务完成度"}
+        bad_id = {
+            "intent": "followup_block", "tool": "topic_block_revise",
+            "blockId": "blk_fake", "normalizedQuestion": "各部队毁伤任务完成度饼图",
+            "displayTitle": "各部队毁伤任务完成度", "reason": "修改", "confidence": 0.8,
+        }
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call",
+                             return_value=lambda s, u: json.dumps(bad_id, ensure_ascii=False)):
+            intent = router_mod.route_topic_intent(
+                "换成饼图", database_id="db_1", previous_block=previous, cards=cards,
+            )
+        self.assertEqual(intent.block_id, "blk_3")
+        self.assertEqual(intent.block_no, 3)
+
+        bad_no = {
+            "intent": "followup_block", "tool": "topic_block_revise",
+            "blockNo": 9, "blockId": "blk_fake", "normalizedQuestion": "各部队毁伤任务完成度饼图",
+            "displayTitle": "各部队毁伤任务完成度", "reason": "修改", "confidence": 0.8,
+        }
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call",
+                             return_value=lambda s, u: json.dumps(bad_no, ensure_ascii=False)):
+            intent = router_mod.route_topic_intent(
+                "第9个图换成饼图", database_id="db_1", previous_block=previous, cards=cards,
+            )
+        self.assertEqual(intent.block_id, "blk_3")
+        self.assertEqual(intent.block_no, 3)
+
+    def test_candidates_support_cards_without_previous_block(self):
+        cards = self._cards()
+        names = {c.name for c in router_mod.build_topic_candidates(True, False, True)}
+        self.assertIn("topic_block_revise", names)
+        payload = {
+            "intent": "followup_block", "tool": "topic_block_revise",
+            "blockNo": 1, "normalizedQuestion": "各体系毁伤任务完成度横坐标使用中文",
+            "displayTitle": "各体系毁伤任务完成度", "reason": "按编号选择", "confidence": 0.9,
+        }
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call",
+                             return_value=lambda s, u: json.dumps(payload, ensure_ascii=False)):
+            intent = router_mod.route_topic_intent(
+                "第一个图横坐标使用中文", database_id="db_1", cards=cards,
+            )
+        self.assertEqual(intent.block_id, "blk_1")
+        self.assertEqual(intent.block_no, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,7 @@ import urllib.error
 
 logger = logging.getLogger("chat-client")
 
-ADMIN_SERVICE_URL = "http://localhost:10258"
+ADMIN_SERVICE_URL = "http://127.0.0.1:10258"
 DEFAULT_USER_ID = "default-user"
 
 # 允许模块加载后通过 qa-service 主模块的设置覆盖默认值

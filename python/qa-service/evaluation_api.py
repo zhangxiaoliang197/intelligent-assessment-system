@@ -605,7 +605,7 @@ def _open_llm_request(req, *, timeout: int, ssl_ctx):
     return opener.open(req, timeout=timeout)
 
 
-def _compute_safe_max_tokens(system_prompt: str, user_message: str) -> int:
+def _compute_safe_max_tokens(system_prompt: str, user_message: str, llm_config: dict | None = None) -> int:
     """每次调 LLM 前计算安全的 max_tokens。
 
     唯一目的：让 system + user + max_tokens 永远不超模型 context_window，
@@ -617,13 +617,18 @@ def _compute_safe_max_tokens(system_prompt: str, user_message: str) -> int:
 
     如果 admin 配的 maxTokens 本身就比可用输出 token 小（正常情况），
     直接用 admin 的值。只有 admin 配大了或者 prompt 特别长时才触发收缩。
+
+    Args:
+        system_prompt: system 提示词。
+        user_message: 用户消息文本。
+        llm_config: 已读取的大模型配置；传入时不再重复请求 admin-service。
     """
     from agents.token_budget import (
         calibrated_estimate,
         estimate_tokens,
         load_context_window_from_config,
     )
-    config = _get_llm_config()
+    config = llm_config if llm_config is not None else _get_llm_config()
     context_window = load_context_window_from_config(config)
     admin_max = int(config.get("maxTokens") or 4096)
     if admin_max <= 0:

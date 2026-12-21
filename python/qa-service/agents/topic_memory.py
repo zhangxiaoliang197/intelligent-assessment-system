@@ -594,6 +594,55 @@ async def compact_memory_async(
         logger.warning("专题异步记忆压缩异常: %s", exc)
 
 
+def remove_block_artifacts(session_id: str, block_id: str) -> None:
+    """从专题会话产物记忆中移除指定卡片的全部条目。
+
+    删除/隐藏卡片后调用，避免路由与 SQL 生成仍从记忆产物中看到已删除卡片。
+    清理失败仅记录告警，不影响主流程。
+    """
+    if not session_id or not block_id:
+        return
+    target_id = str(block_id).strip()
+    if not target_id:
+        return
+    try:
+        rounds = _read_artifact_rounds(session_id)
+        if not rounds:
+            return
+        cleaned_rounds: list[dict[str, Any]] = []
+        removed = 0
+        for round_item in rounds:
+            if not isinstance(round_item, dict):
+                continue
+            items = round_item.get("items")
+            if not isinstance(items, list):
+                continue
+            kept_items: list[Any] = []
+            for item in items:
+                if isinstance(item, dict) and str(item.get("blockId") or "") == target_id:
+                    removed += 1
+                    continue
+                kept_items.append(item)
+            if kept_items:
+                cleaned_rounds.append({**round_item, "items": kept_items})
+        if not removed:
+            return
+        merged_json = json.dumps(cleaned_rounds, ensure_ascii=False)
+        chat_client.update_context(
+            session_id,
+            content=merged_json,
+            context_type="artifact",
+            message_range=f"LATEST-{len(cleaned_rounds)}",
+            token_estimate=estimate_tokens(merged_json),
+        )
+        logger.info(
+            "专题记忆已移除卡片产物: sid=%s, block=%s, removed=%s",
+            session_id, target_id, removed,
+        )
+    except Exception as exc:
+        logger.warning("移除专题卡片记忆产物失败: sid=%s, block=%s, err=%s", session_id, target_id, exc)
+
+
 def save_turn_memory(
     session_id: str,
     artifacts: list[dict[str, Any]],

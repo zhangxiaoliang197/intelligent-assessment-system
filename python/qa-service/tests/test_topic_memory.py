@@ -125,6 +125,26 @@ class TopicMemoryTest(unittest.TestCase):
         self.assertEqual(sum(1 for item in all_items if item.get("blockId") == "blk_2"), 1)
         self.assertNotIn("SELECT old", json.dumps(data, ensure_ascii=False))
 
+    def test_remove_block_artifacts_cleans_deleted_card(self):
+        store = MemoryStore()
+        store.ctx[("sid5", "artifact")] = json.dumps([
+            {"round": 1, "items": [
+                {"type": "topic_block", "blockId": "blk_1", "title": "卡片1"},
+                {"type": "data_query", "blockId": "blk_1", "sql": "SELECT 1"},
+            ]},
+            {"round": 2, "items": [
+                {"type": "topic_block", "blockId": "blk_2", "title": "卡片2"},
+            ]},
+        ], ensure_ascii=False)
+        with patch.object(tm.chat_client, "get_context", side_effect=store.get_context), \
+                patch.object(tm.chat_client, "update_context", side_effect=store.update_context):
+            tm.remove_block_artifacts("sid5", "blk_1")
+        data = json.loads(store.ctx[("sid5", "artifact")])
+        items = [item for r in data for item in r["items"]]
+        self.assertTrue(all(item.get("blockId") != "blk_1" for item in items))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["blockId"], "blk_2")
+
     def test_compact_keeps_recent_two_rounds_and_writes_summary(self):
         store = MemoryStore()
         rounds = [
