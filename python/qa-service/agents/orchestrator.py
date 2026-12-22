@@ -68,7 +68,7 @@ ORCHESTRATOR_SYSTEM_PROMPT = f"""# 角色: {ORCHESTRATOR_AGENT['role']}
 
 1. **data_query** — 用户要求从数据库中读取具体数据。例："列出XX"、"统计XX的数量"、"查询XX表"、"XX数据是多少"。
 2. **combat_effectiveness** — 用户要求评估整个推演过程。例："评估本次推演的战损"、"分析整个作战过程"。
-3. **air_superiority** — 用户明确提到制空权/空域控制/空中力量对比。
+3. **air_superiority** — 仅在用户明确要求按预置模板逐项对比红蓝空中力量（不使用本体指标口径）时使用。
 4. **general_analysis** — 所有其他情况（含：分析评估结论、趋势判断、知识问答、与数据源无关的任何问题）。
 
 ## 是否需要结论（need_conclusion）

@@ -74,7 +74,7 @@ ORCHESTRATOR_AGENT = {
         "- 分析/评估/判断/解释类问题 → general_analysis（即使有数据源也不查库）\n"
         "- 地图/坐标/位置相关 → general_analysis\n"
         "- 用户明确提到整体评估/整个推演/作战过程 → combat_effectiveness\n"
-        "- 用户明确提到制空权/空域控制 → air_superiority\n"
+        "- 用户明确要求按预置模板逐项对比红蓝空中力量（非本体指标口径）→ air_superiority\n"
     ),
 }
 

@@ -319,7 +319,7 @@ def _candidate_specialized(ctx: RouteContext) -> list[Candidate]:
             name="air_superiority",
             display_name="制空权分析",
             description="按区域对比红蓝双方空中力量与制空权指数，生成制空权评估结论。",
-            scenario="用户明确提到制空权、空域控制或空中力量对比时使用。",
+            scenario="需要按预置分析模板逐项对比红蓝双方空中力量与制空权，且未命中本体指标口径或本体指标计算不可用时使用。",
             input_schema={
                 "type": "object",
                 "properties": {
@@ -1265,8 +1265,7 @@ def _build_system_prompt(ctx: RouteContext, candidates: list[Candidate]) -> str:
         "14. 用户说“用柱状图/折线图/饼图/表格展示以上数据”“只看红方”“按机型汇总”"
         "“前10条”等指导性指令，且候选里有 result_transform 时，必须选择 result_transform，"
         "不要重新查库；它的 input 只需要 question，不要生成 SQL。\n"
-        "15. 用户明确要求评估整场推演、作战过程或战损时，优先 combat_effectiveness；"
-        "明确提到制空权、空域控制或空中力量对比时，优先 air_superiority。\n"
+        "15. 用户明确要求评估整场推演、作战过程或战损时，优先 combat_effectiveness。\n"
         "16. 如果没有上一轮结果，不要选择 result_transform；应选择 data_query 或向用户澄清。\n"
         "17. 问题要求介绍或说明当前数据源本身（有哪些表、字段含义、数据粒度、"
         "已配置指标、适合开展哪些分析）时，必须选择 direct_answer；"
