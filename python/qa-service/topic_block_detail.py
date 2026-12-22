@@ -322,7 +322,10 @@ def save_custom_sql(
         )
 
     existing_type = str(block.get("type") or block.get("template") or "")
-    template_hint = existing_type if existing_type in ("map", "bar", "bar_h", "line", "pie", "table", "metric", "radar", "summary") else None
+    template_hint = existing_type if existing_type in (
+        "map", "bar", "bar_h", "bar_multi", "bar_stack", "combo", "line",
+        "pie", "scatter", "table", "metric", "radar", "summary",
+    ) else None
     question = str(normalized_block.get("title") or qs.get("question") or "分析结果")
     index: SchemaIndex | None = None
     try:
@@ -435,6 +438,10 @@ def save_custom_sql(
     updated["title"] = result["title"]
     if isinstance(normalized_block.get("layout"), dict):
         updated["layout"] = dict(normalized_block["layout"])
+    # apply_query_result 已按最终模板重建 config 与 resultMapping（含多指标扩展字段），回写到 new_qs
+    applied_mapping = (updated.get("querySpec") or {}).get("resultMapping")
+    if isinstance(applied_mapping, dict) and applied_mapping:
+        new_qs["resultMapping"] = dict(applied_mapping)
     updated["querySpec"] = new_qs
     updated["source"] = f"业务库 · {ctx.database_name} · 自定义 SQL"
     updated["query"] = str(normalized_block.get("query") or qs.get("question") or "")

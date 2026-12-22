@@ -15,10 +15,34 @@ import topic_config
 
 logger = logging.getLogger("topic.result_infer")
 
-TEMPLATES = {"map", "bar", "bar_h", "line", "pie", "table", "metric", "radar", "summary"}
+TEMPLATES = {
+    "map", "bar", "bar_h", "bar_multi", "bar_stack", "combo", "line",
+    "pie", "scatter", "table", "metric", "radar", "summary",
+}
+# 多指标图表模板：分类轴 + 至少两个数值指标列
+MULTI_SERIES_TEMPLATES = ("bar_multi", "bar_stack", "combo")
+# 本次新增的常用图表模板集合
+NEW_CHART_TEMPLATES = {"bar_multi", "bar_stack", "combo", "scatter"}
+# 模板中文名：用于降级提示、修订描述，避免向用户暴露内部代码
+CHART_TEMPLATE_LABELS = {
+    "bar": "柱状图",
+    "bar_h": "横向柱状图",
+    "bar_multi": "多柱柱状图",
+    "bar_stack": "堆叠柱状图",
+    "combo": "柱线组合图",
+    "line": "折线图",
+    "pie": "饼图",
+    "scatter": "散点图",
+    "table": "表格",
+    "metric": "指标卡",
+    "radar": "雷达图",
+    "map": "地图",
+    "summary": "文字总结",
+}
 # 雷达图维度数量下限与系列数量上限（可配置），防止"两维度雷达"或几十条系列把图挤成不可读
 RADAR_MIN_INDICATORS = max(2, int(topic_config.TOPIC_RADAR_MIN_INDICATORS))
 RADAR_MAX_SERIES = max(1, int(topic_config.TOPIC_RADAR_MAX_SERIES))
+SCATTER_MAX_SERIES = max(2, int(topic_config.TOPIC_SCATTER_MAX_SERIES))
 TITLE_MAX_CHARS = topic_config.TOPIC_TITLE_MAX_CHARS
 _TITLE_PUNCTUATIONS = "，。；;：:、,. ）)"
 # 地图板块缺经纬度时的统一提示文案，生成/自定义 SQL/刷新三处共用
@@ -64,6 +88,10 @@ def _sample_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 # 标题中需要剔除的可视化形式词：标题只说明分析主题，不说明展示形式；
 # 按长度倒序匹配，避免“横向柱状图”先被“柱状图”拆断留下残词
 _VIS_TITLE_WORDS = (
+    "多柱柱状图", "多柱柱形图", "多柱形图", "分组柱状图", "分组柱形图", "簇状柱状图", "簇状柱形图",
+    "并排柱状图", "多系列柱状图", "多指标柱状图", "多柱图",
+    "堆叠柱状图", "堆叠柱形图", "堆积柱状图", "堆积柱形图", "堆叠图", "堆积图",
+    "柱线组合图", "柱状折线图", "柱形折线图", "折线柱状图", "折线柱形图", "柱线图", "双轴图", "组合图",
     "横向柱状图", "横向条形图", "水平柱状图", "水平条形图", "竖向柱状图", "竖向条形图",
     "柱状图", "柱形图", "柱型图", "条形图", "柱图",
     "折线图", "曲线图", "趋势图", "面积图", "线形图",
@@ -164,6 +192,17 @@ def validate_template(template: str, result: dict[str, Any], max_pie: int | None
     if template == "summary":
         # 文字总结：有结果行即可展示；无结果时由下方空结果规则降级为 text，避免空白卡片
         return "summary" if rows else "text"
+    if template in MULTI_SERIES_TEMPLATES:
+        columns = _resolve_columns(rows, result.get("columns"))
+        if not _multi_series_available(rows, columns):
+            return "bar"
+        return template
+    if template == "scatter":
+        columns = _resolve_columns(rows, result.get("columns"))
+        numeric = _numeric_columns(rows, columns)
+        if len(numeric) < 2 or len(rows) < 2:
+            return "bar"
+        return "scatter"
     if not rows and kind not in ("geo", "list"):
         return "text"
     return template
@@ -195,7 +234,9 @@ def choose_template_with_hint(
         candidate = "bar"
     if kind == "status" and candidate == "metric":
         candidate = "pie"
-    if kind == "list" and candidate not in ("table", "bar", "bar_h", "line", "pie", "summary"):
+    if kind == "list" and candidate not in (
+        "table", "bar", "bar_h", "bar_multi", "bar_stack", "combo", "line", "pie", "scatter", "summary",
+    ):
         candidate = "table"
     # 用户显式要求饼图时允许更多分类；超过显式上限则降级柱状图并提示
     # 自动推断出的饼图仍按自动分类上限做可读性保护。
@@ -208,6 +249,10 @@ def choose_template_with_hint(
     else:
         max_pie = int(topic_config.TOPIC_AUTO_PIE_MAX_SLICES)
     template = validate_template(candidate, result, max_pie)
+    if template != candidate and not hint:
+        degrade_hint = new_chart_degrade_hint(candidate, rows, _resolve_columns(rows, result.get("columns")))
+        if degrade_hint:
+            hint = degrade_hint
     return template, hint
 
 
@@ -229,6 +274,176 @@ def _numeric_columns(rows: list[dict[str, Any]], columns: list[str]) -> list[str
         if vals and all(_is_number(v) for v in vals):
             numeric.append(col)
     return numeric
+
+
+def _resolve_columns(rows: list[dict[str, Any]], columns: list[str] | None = None) -> list[str]:
+    """解析结果列顺序：优先使用显式 columns，缺失时取首行键顺序。"""
+    if columns:
+        return [str(c) for c in columns]
+    if rows and isinstance(rows[0], dict):
+        return [str(k) for k in rows[0].keys()]
+    return []
+
+
+def _multi_series_available(rows: list[dict[str, Any]], columns: list[str]) -> bool:
+    """判断结果是否满足多指标图表要求：分类轴之外至少有两个数值指标列。"""
+    if not rows:
+        return False
+    numeric = _numeric_columns(rows, columns)
+    text_cols = [c for c in columns if c not in numeric]
+    # 有文本分类列时分类轴占用文本列，否则分类轴会占用一个数值列
+    need = 2 if text_cols else 3
+    return len(numeric) >= need
+
+
+def new_chart_degrade_hint(
+    template: str,
+    rows: list[dict[str, Any]],
+    columns: list[str],
+) -> str:
+    """返回新图表模板条件不满足时的中文降级提示；无需提示返回空串。"""
+    if template in ("bar_multi", "bar_stack", "combo"):
+        label = CHART_TEMPLATE_LABELS.get(template, template)
+        return f"{label}至少需要两个数值指标列，已改用柱状图展示"
+    if template == "scatter":
+        numeric = _numeric_columns(rows, columns)
+        if len(numeric) < 2:
+            return "散点图需要至少两个数值列（X 轴和 Y 轴），已改用柱状图展示"
+        if len(rows) < 2:
+            return "散点图至少需要两个数据点，已改用柱状图展示"
+    return ""
+
+
+def _category_field(
+    rows: list[dict[str, Any]],
+    columns: list[str],
+    numeric_cols: list[str],
+    preferred: str = "",
+) -> str:
+    """为新图表挑选分类轴列：优先沿用原配置，其次名称类文本列，再退化为首列。"""
+    if preferred and preferred in columns and preferred not in numeric_cols:
+        return preferred
+    text_cols = [c for c in columns if c not in numeric_cols]
+    if text_cols:
+        name_like = [
+            c for c in text_cols
+            if any(t in str(c).lower() for t in ("name", "名称", "地区", "区域", "体系", "部队", "作战区", "基地", "类型", "类别"))
+        ]
+        return name_like[0] if name_like else text_cols[0]
+    if preferred and preferred in columns:
+        return preferred
+    return columns[0] if columns else ""
+
+
+def _multi_series_fields(
+    rows: list[dict[str, Any]],
+    columns: list[str],
+    template: str,
+    existing_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """推导多柱/堆叠/柱线组合图的分类轴与多指标列配置。"""
+    cfg = existing_config or {}
+    numeric = _numeric_columns(rows, columns)
+    x_field = _category_field(rows, columns, numeric, str(cfg.get("xField") or ""))
+    y_fields = [c for c in numeric if c != x_field]
+    # 原配置中的指标列仍全部存在时沿用原顺序，避免刷新后图例顺序跳动
+    existing_y = [c for c in (cfg.get("yFields") or []) if c in y_fields]
+    if len(existing_y) == len(y_fields) and set(existing_y) == set(y_fields):
+        y_fields = existing_y
+    out: dict[str, Any] = {
+        "xField": x_field,
+        "yField": y_fields[0] if y_fields else "",
+        "yFields": y_fields,
+    }
+    if template == "combo":
+        bar_fields = [c for c in (cfg.get("barFields") or []) if c in y_fields]
+        line_fields = [c for c in (cfg.get("lineFields") or []) if c in y_fields and c not in bar_fields]
+        if not bar_fields and y_fields:
+            bar_fields = [y_fields[0]]
+        if not line_fields and len(y_fields) > 1:
+            line_fields = [c for c in y_fields if c not in bar_fields]
+        out["barFields"] = bar_fields
+        out["lineFields"] = line_fields
+    return out
+
+
+def _scatter_fields(
+    rows: list[dict[str, Any]],
+    columns: list[str],
+    existing_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """推导散点图配置：X/Y 数值列、可选分组列与点位名称列。"""
+    cfg = existing_config or {}
+    numeric = _numeric_columns(rows, columns)
+    text_cols = [c for c in columns if c not in numeric]
+    x_field = str(cfg.get("xField") or "")
+    if x_field not in numeric:
+        x_field = numeric[0] if numeric else (columns[0] if columns else "")
+    remaining = [c for c in numeric if c != x_field]
+    y_field = str(cfg.get("yField") or "")
+    if y_field not in remaining:
+        y_field = remaining[0] if remaining else ""
+    series_field = str(cfg.get("seriesField") or "")
+    if series_field not in text_cols:
+        series_field = ""
+    if not series_field:
+        for col in text_cols:
+            vals = {
+                str(r.get(col)) for r in _sample_rows(rows)
+                if r.get(col) not in (None, "")
+            }
+            if 2 <= len(vals) <= SCATTER_MAX_SERIES and len(vals) < len(rows):
+                series_field = col
+                break
+    name_field = str(cfg.get("nameField") or "")
+    if name_field not in text_cols:
+        name_field = next((c for c in text_cols if c != series_field), text_cols[0] if text_cols else "")
+    return {
+        "xField": x_field,
+        "yField": y_field,
+        "seriesField": series_field,
+        "nameField": name_field,
+    }
+
+
+def build_template_config(
+    template: str,
+    rows: list[dict[str, Any]],
+    columns: list[str] | None = None,
+    existing_config: dict[str, Any] | None = None,
+    *,
+    question: str = "",
+    unit: str = "",
+) -> dict[str, Any]:
+    """按图表模板生成统一的 config 字段，供生成、刷新、保存 SQL 与手动切换共用。"""
+    cols = _resolve_columns(rows, columns)
+    cfg = existing_config or {}
+    if template in MULTI_SERIES_TEMPLATES:
+        out = _multi_series_fields(rows, cols, template, cfg)
+        out["unit"] = unit
+        return out
+    if template == "scatter":
+        out = _scatter_fields(rows, cols, cfg)
+        # 散点图 X/Y 可能量纲不同，不统一追加百分比单位，单位由轴名称表达
+        out["unit"] = ""
+        return out
+    # 既有单指标/表格/雷达模板：尽量沿用原配置，缺失时按通用规则补齐
+    numeric = _numeric_columns(rows, cols)
+    x_field = str(cfg.get("xField") or "")
+    if x_field not in cols:
+        y_hint = str(cfg.get("yField") or "")
+        x_field = _pick_x_field(question, cols, numeric, y_hint) if cols else ""
+    y_field = str(cfg.get("yField") or "")
+    if y_field not in cols:
+        if numeric:
+            y_field, _is_rate = _pick_measure_field(question, numeric, None)
+        else:
+            y_field = cols[1] if len(cols) > 1 else (cols[0] if cols else "")
+    return {
+        "xField": x_field,
+        "yField": y_field,
+        "unit": unit if unit != "" else str(cfg.get("unit") or ""),
+    }
 
 
 def _looks_like_rate(text: Any) -> bool:
@@ -932,6 +1147,21 @@ def infer_generated_result(
         x_field = columns[0]
         y_field = columns[1] if len(columns) > 1 else columns[0]
         forced = template_hint or "table"
+    if forced in NEW_CHART_TEMPLATES:
+        chart_cfg = build_template_config(forced, rows, columns, question=question, unit="")
+        x_field = str(chart_cfg.get("xField") or x_field)
+        y_field = str(chart_cfg.get("yField") or y_field)
+        if forced in MULTI_SERIES_TEMPLATES:
+            y_fields = list(chart_cfg.get("yFields") or [])
+            meanings = column_meanings or {}
+            if y_fields and all(
+                _looks_like_rate(c) or _looks_like_rate(meanings.get(c, "")) for c in y_fields
+            ):
+                unit = "%"
+            else:
+                unit = ""
+        else:
+            unit = ""
     title = make_result_title(question)
     return {
         "ok": True,

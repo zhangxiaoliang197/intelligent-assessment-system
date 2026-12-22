@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -65,13 +66,19 @@ from topic_map_layers import (
 from topic_refresh import apply_query_result, compute_block_hash, refresh_block
 from topic_result_infer import MAP_DEGRADE_HINT
 from topic_result_infer import (
+    CHART_TEMPLATE_LABELS,
+    NEW_CHART_TEMPLATES,
     TRUNCATED_REASON_ROW_LIMIT,
     TRUNCATED_REASON_SOURCE,
+    build_radar_data,
+    build_template_config,
     choose_template as _choose_template,
     choose_template_with_hint as _choose_template_with_hint,
     infer_generated_result as _infer_generated_result,
     make_result_title as _make_result_title,
+    new_chart_degrade_hint,
     resolve_row_limit,
+    validate_template,
 )
 from topic_sql_generator import _load_llm_config as _load_sql_llm_config
 from topic_sql_generator import _post_llm, _query_tokens, generate_sql
@@ -88,15 +95,20 @@ router = APIRouter(prefix="/topic", tags=["专题定制"])
 CHART_KEYWORDS: list[tuple[str, list[str]]] = [
     # summary（文字总结）是「按用户提问把指标结果用文字展示」的显式展示方式，排最前避免被对比/表格等词抢走
     ("summary", ["文字总结", "文字汇总", "文字说明", "文字展示", "文字呈现", "文字描述", "文字形式", "文字版", "用文字", "总结一下", "汇总一下"]),
+    # 显式图表名称词表需排在"占比/构成/对比/排名"等结果意图词之前，避免用户点名的图表被数据意图词抢走
     ("map", ["地图", "态势图", "上图"]),
+    # radar 只用"雷达图/能力对比"完整词，不用裸"雷达"，避免"雷达站"等实体名误判
+    ("radar", ["雷达图", "雷达对比", "能力对比"]),
+    # 多柱/堆叠/柱线组合均含"柱"字，必须排在 bar_h 与 bar 之前
+    ("bar_multi", ["多柱柱状图", "多柱柱形图", "多柱形图", "多柱图", "分组柱状图", "分组柱形图", "簇状柱状图", "簇状柱形图", "并排柱状图", "并排柱形图", "多系列柱状图", "多指标柱状图"]),
+    ("bar_stack", ["堆叠柱状图", "堆叠柱形图", "堆叠条形图", "堆积柱状图", "堆积柱形图", "堆叠图", "堆积图"]),
+    ("combo", ["柱线组合图", "柱线组合", "柱线图", "柱状折线图", "柱形折线图", "折线柱状图", "折线柱形图", "双轴图"]),
+    ("scatter", ["散点图", "散点", "相关性分析", "相关关系图"]),
+    # 横向柱状图（条形图）需排在 bar 之前："条形"含"柱"类场景由 bar_h 优先承接
+    ("bar_h", ["横向柱", "横向条形", "水平柱", "横条", "条形图", "条形"]),
     ("pie", ["饼", "占比", "构成", "比例"]),
     ("line", ["折线", "趋势", "走势", "变化"]),
     ("table", ["表", "明细", "清单", "列表"]),
-    # radar 需排在 bar 之前："能力对比"含 bar 词表中的"对比"，先命中才不会被柱状图抢走；
-    # 只用"雷达图/能力对比"完整词，不用裸"雷达"，避免"雷达站"等实体名误判
-    ("radar", ["雷达图", "雷达对比", "能力对比"]),
-    # 横向柱状图（条形图）需排在 bar 之前："条形"含"柱"类场景由 bar_h 优先承接
-    ("bar_h", ["横向柱", "横向条形", "水平柱", "横条", "条形图", "条形"]),
     ("bar", ["柱", "对比", "排名"]),
     ("metric", ["指数", "数值", "多少", "得分"]),
 ]
@@ -1196,7 +1208,9 @@ def _generate_via_sql(
         # 修复重试后仍拿不到坐标：按表格展示明细并提示原因，不再静默退化成条形图
         template = "table"
         degrade_hint = MAP_DEGRADE_HINT
-    elif result.get("result_kind") == "list" and template not in ("table", "bar", "bar_h", "line", "pie", "summary"):
+    elif result.get("result_kind") == "list" and template not in (
+        "table", "bar", "bar_h", "bar_multi", "bar_stack", "combo", "line", "pie", "scatter", "summary",
+    ):
         template = "table"
     elif template_hint_note:
         degrade_hint = template_hint_note
@@ -1369,8 +1383,8 @@ def _revise_target_block(
     if expandable != prev_expand:
         modifications.append("支持展开查看子级" if expandable else "取消展开只展示父级")
     if template_hint and template_hint != prev_tpl:
-        # 模板描述使用中文名而非内部代码：文字总结是展示方式，横向柱状图即条形图
-        template_label = {"summary": "文字总结", "bar_h": "横向柱状图"}.get(template_hint)
+        # 模板描述统一使用中文名而非内部代码
+        template_label = CHART_TEMPLATE_LABELS.get(template_hint)
         if template_hint == "summary":
             modifications.append("用文字总结展示")
         elif template_label:
@@ -2980,10 +2994,22 @@ def _atomic_write(path: str, document: dict) -> None:
     os.replace(tmp_path, path)
 
 
+def _normalize_topic_saved_blocks(blocks: list[dict]) -> list[dict]:
+    """规范化待保存专题板块：地图块精简掉顶层重复平铺字段，仅保留 layers 结构。"""
+    saved: list[dict] = []
+    for block in blocks or []:
+        if isinstance(block, dict) and str(block.get("type") or "") == "map":
+            saved.append(slim_map_block(normalize_map_block(block)))
+        else:
+            saved.append(block)
+    return saved
+
+
 @router.post("/save")
 def save_topic(payload: TopicSaveRequest, request: Request):
     _ensure_dir()
     now = datetime.now().isoformat(timespec="seconds")
+    existing: dict | None = None
     if payload.id:
         topic_id = payload.id
         existing = _read_topic(topic_id)
@@ -2995,8 +3021,17 @@ def save_topic(payload: TopicSaveRequest, request: Request):
         created_at = now
         database_id = payload.databaseId
         database_name = payload.databaseName
+    saved_blocks = _normalize_topic_saved_blocks(payload.blocks)
+    # 兼容旧页面/旧客户端：提交中未携带地图块但原专题已有地图块时保留原地图图层，避免保存时丢失
+    has_map_block = any(
+        isinstance(b, dict) and str(b.get("type") or "") == "map" for b in saved_blocks
+    )
+    if not has_map_block and isinstance(existing, dict):
+        existing_map = _map_block_of(existing.get("blocks") or [])
+        if isinstance(existing_map, dict):
+            saved_blocks.append(slim_map_block(normalize_map_block(existing_map)))
     document = {
-        "id": topic_id, "title": payload.title, "blocks": payload.blocks,
+        "id": topic_id, "title": payload.title, "blocks": saved_blocks,
         "databaseId": database_id, "databaseName": database_name,
         "createdAt": created_at, "updatedAt": now,
     }
@@ -3014,9 +3049,14 @@ def list_topics():
         try:
             with open(os.path.join(TOPIC_DIR, name), encoding="utf-8") as fh:
                 doc = json.load(fh)
+            blocks = doc.get("blocks", [])
+            board_count = sum(
+                1 for b in blocks
+                if isinstance(b, dict) and str(b.get("type") or "") != "map"
+            )
             items.append({
                 "id": doc.get("id"), "title": doc.get("title"),
-                "blockCount": len(doc.get("blocks", [])),
+                "blockCount": board_count,
                 "databaseId": doc.get("databaseId", ""),
                 "databaseName": doc.get("databaseName", ""),
                 "createdAt": doc.get("createdAt"),
@@ -3069,6 +3109,84 @@ def _find_conversation_block(conv_id: str, block_id: str) -> dict[str, Any] | No
     return None
 
 
+class BlockTemplateRequest(BlockLocatorRequest):
+    template: str = Field(min_length=1, max_length=32)
+
+
+# 允许在卡片右上角手动切换的展示模板；summary/metric/map 有特殊结构，不通过该接口切换
+_SWITCHABLE_TEMPLATES = {
+    "bar", "bar_h", "bar_multi", "bar_stack", "combo",
+    "line", "pie", "scatter", "table", "radar",
+}
+
+
+def _apply_block_template_switch(block: dict[str, Any], template: str) -> tuple[dict[str, Any] | None, str]:
+    """把已有卡片切换为指定图表模板，不重新执行 SQL，仅重建展示配置与映射。"""
+    target = str(template or "").strip().lower()
+    if target not in _SWITCHABLE_TEMPLATES:
+        return None, f"不支持的图表类型：{template}"
+    rows = block.get("rows") if isinstance(block.get("rows"), list) else []
+    if not rows:
+        return None, "当前卡片没有可用于切换的明细数据，请重新生成卡片"
+    columns = [str(c) for c in (block.get("columns") or [])]
+    if not columns and rows and isinstance(rows[0], dict):
+        columns = [str(k) for k in rows[0].keys()]
+    qs = block.get("querySpec") if isinstance(block.get("querySpec"), dict) else {}
+    mapping = qs.get("resultMapping") if isinstance(qs.get("resultMapping"), dict) else {}
+    result_like = {
+        "rows": rows,
+        "columns": columns,
+        "result_kind": str(mapping.get("resultKind") or "numeric"),
+        "geo_points": [],
+        "geo_routes": [],
+    }
+    if target in NEW_CHART_TEMPLATES or target == "radar":
+        if validate_template(target, result_like) != target:
+            reason = new_chart_degrade_hint(target, rows, columns) or (
+                f"当前数据不满足{CHART_TEMPLATE_LABELS.get(target, target)}展示条件"
+            )
+            return None, reason
+    existing_cfg = block.get("config") if isinstance(block.get("config"), dict) else {}
+    unit = str(existing_cfg.get("unit") or block.get("unit") or "")
+    question = str(qs.get("question") or block.get("query") or block.get("title") or "")
+    cfg = build_template_config(
+        target, rows, columns, existing_cfg, question=question, unit=unit,
+    )
+    updated = copy.deepcopy(block)
+    updated["type"] = target
+    updated["template"] = target
+    updated["config"] = cfg
+    updated.pop("hint", None)
+    if target == "radar":
+        indicators, series = build_radar_data(rows, columns, str(cfg.get("xField") or ""))
+        if not (indicators and series):
+            return None, "当前数据不满足雷达图展示条件，请重新生成卡片"
+        updated["indicators"] = indicators
+        updated["series"] = series
+    else:
+        updated.pop("indicators", None)
+        updated.pop("series", None)
+    new_mapping = dict(mapping)
+    new_mapping.update({
+        "template": target,
+        "xField": cfg.get("xField", ""),
+        "yField": cfg.get("yField", ""),
+        "unit": cfg.get("unit", ""),
+    })
+    for key in ("yFields", "seriesField", "nameField", "barFields", "lineFields"):
+        if key in cfg:
+            new_mapping[key] = cfg[key]
+        else:
+            new_mapping.pop(key, None)
+    qs["resultMapping"] = new_mapping
+    qs["template"] = target
+    updated["querySpec"] = qs
+    updated["stale"] = False
+    updated["refreshError"] = ""
+    updated["dataHash"] = compute_block_hash(updated)
+    return updated, ""
+
+
 @router.post("/blocks/detail")
 def get_block_detail(payload: BlockLocatorRequest):
     """返回卡片涉及的数据表（结构 + 样本）与当前 SQL。"""
@@ -3084,6 +3202,38 @@ def get_block_detail(payload: BlockLocatorRequest):
     except TopicDataError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"success": True, "data": detail}
+
+
+@router.post("/blocks/template")
+def switch_block_template(payload: BlockTemplateRequest):
+    """切换已有卡片的图表类型并持久化到会话快照或专题 JSON。"""
+    block_id = payload.blockId.strip()
+    topic_id = payload.topicId.strip()
+    conv_id = payload.conversationId.strip()
+    topic_doc, topic_idx = _find_topic_block_entry(topic_id, block_id)
+    conv_block = _find_conversation_block(conv_id, block_id)
+    source_block = topic_doc["blocks"][topic_idx] if topic_doc is not None else conv_block
+    if not isinstance(source_block, dict):
+        raise HTTPException(status_code=404, detail="板块不存在或已删除")
+    updated, err = _apply_block_template_switch(source_block, payload.template)
+    if updated is None:
+        raise HTTPException(status_code=400, detail=err or "图表类型切换失败")
+    if topic_doc is not None:
+        blocks = list(topic_doc.get("blocks") or [])
+        blocks[topic_idx] = updated
+        topic_doc["blocks"] = blocks
+        topic_doc["updatedAt"] = _now_iso()
+        _ensure_dir()
+        _atomic_write(os.path.join(TOPIC_DIR, f"{topic_id}.json"), topic_doc)
+    if isinstance(conv_block, dict) and conv_id:
+        _save_conv_block_spec(
+            conv_id, block_id,
+            updated.get("querySpec") or {},
+            str(updated.get("refreshedAt") or _now_iso()),
+        )
+        _save_conv_snapshots(conv_id, {block_id: updated})
+    logger.info("专题板块图表类型已切换: block=%s, template=%s", block_id, payload.template)
+    return {"success": True, "message": "图表类型已切换", "data": {"block": updated}}
 
 
 @router.post("/blocks/sql")
@@ -3159,6 +3309,28 @@ def save_topic_layout(topic_id: str, payload: LayoutUpdateRequest):
     document["updatedAt"] = datetime.now().isoformat(timespec="seconds")
     _atomic_write(os.path.join(TOPIC_DIR, f"{topic_id}.json"), document)
     return {"success": True, "message": "画布布局已保存"}
+
+
+@router.get("/{topic_id}/map")
+def get_topic_map(topic_id: str):
+    """读取已保存专题的地图块（精简结构），供历史专题与分享页地图页恢复图层。"""
+    document = _read_topic(topic_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail="专题不存在")
+    map_block = _map_block_of(document.get("blocks") or [])
+    slim_block = None
+    if isinstance(map_block, dict):
+        slim_block = slim_map_block(normalize_map_block(map_block))
+    return {
+        "success": True,
+        "serverTime": _now_iso(),
+        "data": {
+            "topicId": topic_id,
+            "databaseId": str(document.get("databaseId") or ""),
+            "databaseName": str(document.get("databaseName") or ""),
+            "mapBlock": slim_block,
+        },
+    }
 
 
 @router.get("/{topic_id}")

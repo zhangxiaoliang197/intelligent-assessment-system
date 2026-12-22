@@ -3,22 +3,36 @@
     <div class="topic-view">
       <div class="view-head">
         <div class="view-title-wrap">
-          <el-button text :icon="ArrowLeft" @click="goBack">返回</el-button>
+          <el-button text :icon="ArrowLeft" class="view-back" @click="goBack">返回</el-button>
           <h2 class="view-title">{{ topic?.title || '专题' }}</h2>
-          <el-tag v-if="topic" size="small" effect="plain">{{ topic.blocks?.length || 0 }} 个板块</el-tag>
+          <!-- 地图入口：与专题定制页一致的地图符号，点击打开该历史专题的地图页并复用已打开页面 -->
+          <el-button
+            class="map-entry-btn"
+            size="small"
+            text
+            :disabled="!topic"
+            title="打开专题地图（新标签页）"
+            aria-label="打开专题地图"
+            @click="openTopicMap"
+          >
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2Z" />
+              <path d="M9 4v14" />
+              <path d="M15 6v14" />
+            </svg>
+          </el-button>
         </div>
         <div class="view-meta">
-          <span v-if="topic?.databaseName">数据来源：{{ topic.databaseName }}（实时自动刷新）</span>
-          <span v-else-if="topic">历史快照（未记录数据来源）</span>
-          <span v-if="lastUpdated">更新于 {{ lastUpdated }}</span>
-          <el-button size="small" :loading="refreshing" :disabled="!topic?.blocks?.length" @click="refreshNow">刷新</el-button>
-          <span v-if="topic?.createdAt">创建于 {{ topic.createdAt }}</span>
+          <span v-if="lastUpdated" class="view-meta-text">更新于 {{ lastUpdated }}</span>
+          <el-button size="small" :loading="refreshing" :disabled="!boardBlocks.length" @click="refreshNow">刷新</el-button>
+          <span class="view-meta-text">{{ boardBlocks.length }} 个板块</span>
         </div>
       </div>
       <div v-loading="loading" class="view-body">
         <TopicBoard
-          :blocks="topic?.blocks || []"
+          :blocks="boardBlocks"
           :theme="topic?.theme || 'light'"
+          :show-source="false"
           readonly
           @open-detail="openBlockDetail"
         />
@@ -36,7 +50,7 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowLeft } from '@element-plus/icons-vue'
@@ -45,6 +59,7 @@ import TopicBoard from '@/components/evaluation/TopicBoard.vue'
 import BlockDetailDialog from '@/components/evaluation/BlockDetailDialog.vue'
 import { useTopicAutoRefresh } from '@/composables/useTopicAutoRefresh'
 import api from '@/services/api'
+import { openTopicMapWindow } from '@/utils/topicMapWindow'
 
 const route = useRoute()
 const router = useRouter()
@@ -53,6 +68,21 @@ const topic = ref<any>(null)
 const loading = ref(true)
 const detailVisible = ref(false)
 const detailBlock = ref<any>(null)
+// 看板只统计与刷新非地图板块，地图块由专题地图页独立加载与刷新
+const boardBlocks = computed(() => (
+  (topic.value?.blocks || []).filter((b: any) => b && String(b.type || '') !== 'map')
+))
+
+/** 打开该历史专题的地图页（无地图块的旧专题显示默认底图），已打开时聚焦复用。 */
+function openTopicMap() {
+  const id = String(route.params.id || '').trim()
+  if (!id) return
+  const href = router.resolve({ name: 'TopicMap', query: { topicId: id } }).href
+  const opened = openTopicMapWindow(href, id)
+  if (!opened) {
+    ElMessage.warning('浏览器拦截了新窗口，请允许本站弹出窗口后重试')
+  }
+}
 
 /** 打开卡片数据表与 SQL 下钻弹窗。 */
 function openBlockDetail(block: any) {
@@ -102,7 +132,7 @@ const { refreshNow, lastUpdated, refreshing } = useTopicAutoRefresh({
   fetcher: (blockIds, knownHashes) =>
     // 板块刷新含 SQL 执行与可能的重试，放宽超时避免全局 30 秒限制误报
     api.post(`/topic/${route.params.id}/refresh`, { blockIds, knownHashes }, { timeout: 120000 }),
-  getBlocks: () => topic.value?.blocks || [],
+  getBlocks: () => boardBlocks.value,
   applyResult: applyRefreshResult
 })
 
@@ -124,10 +154,38 @@ const goBack = () => router.push('/topic-customize')
 </script>
 
 <style scoped>
-.topic-view { height: 100%; display: flex; flex-direction: column; padding: 16px 24px; }
-.view-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
-.view-title-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.view-title { margin: 0; font-size: 18px; font-weight: 600; color: #111827; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.view-meta { display: flex; align-items: center; gap: 10px; font-size: 12px; color: #94a3b8; }
+/* 与专题定制页保持一致：整页背景图 + 透明看板，分享页与历史专题原视图观感一致 */
+.topic-view {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  background: #E7EDFA url('/topic-customize-bg.png') center bottom / cover no-repeat;
+}
+.view-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.view-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.view-back { flex-shrink: 0; }
+.view-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: #24303C;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 标题前蓝色双箭头装饰，与专题定制页标题风格一致 */
+.view-title::before { content: '»'; color: #0C84F0; font-weight: 700; letter-spacing: -1px; }
+.map-entry-btn { flex-shrink: 0; width: 26px; height: 26px; padding: 0; color: #0C6CA8; border: 1px solid #CFE3FA; border-radius: 7px; background: #F7FBFF; }
+.map-entry-btn:hover:not(.is-disabled) { color: #0C84F0; border-color: #6CCCFC; background: #EEF7FF; }
+.map-entry-btn.is-disabled { color: #B7C3D2; border-color: #E2ECF7; background: #F7FAFF; cursor: not-allowed; }
+.view-meta { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #8C9AAE; }
+.view-meta-text { font-size: 12px; color: #8C9AAE; }
 .view-body { flex: 1; min-height: 0; }
+/* 看板去掉自带底色与网格，直接透出专题定制整页背景图 */
+.topic-view :deep(.topic-board.theme-light) { background: transparent; }
 </style>

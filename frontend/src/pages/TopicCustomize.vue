@@ -136,6 +136,7 @@
           :show-source="false"
           :normalize-half-width="hasHiddenMapBlock"
           @remove="removeBlock"
+          @update="onBlockUpdate"
           @layout-change="onLayoutChange"
           @open-detail="openBlockDetail"
           @filter-change="onBlockFilterChange"
@@ -183,6 +184,7 @@ import BlockDetailDialog from '@/components/evaluation/BlockDetailDialog.vue'
 import { useTopicAutoRefresh } from '@/composables/useTopicAutoRefresh'
 import api from '@/services/api'
 import { publishTopicMapMessage, subscribeTopicMapMessages, type TopicMapMessage } from '@/utils/topicMapChannel'
+import { openTopicMapWindow } from '@/utils/topicMapWindow'
 
 const route = useRoute()
 const router = useRouter()
@@ -222,9 +224,12 @@ const selectedDataSourceName = ref('')
 // 右侧看板只展示非地图卡片；地图块独立到全新标签页地图页展示，仍保留在 blocks 中用于同步与恢复
 const boardBlocks = computed(() => blocks.value.filter((b: any) => b && String(b.type || '') !== 'map'))
 const hasHiddenMapBlock = computed(() => blocks.value.some((b: any) => b && String(b.type || '') === 'map'))
-const canOpenMap = computed(() => !viewingTopic.value && !!currentConvId.value)
+const canOpenMap = computed(() => {
+  if (viewingTopic.value) return !!currentTopicId.value
+  return !!currentConvId.value
+})
 const mapEntryTitle = computed(() => {
-  if (viewingTopic.value) return '历史专题暂不支持地图页'
+  if (viewingTopic.value) return currentTopicId.value ? '打开专题地图（新标签页）' : '请先打开一个历史专题'
   if (!currentConvId.value) return '请先进入一个对话'
   return '打开专题地图（新标签页）'
 })
@@ -244,14 +249,17 @@ function flashUpdatedBlock(blockId: string, scroll = true) {
   })
 }
 
-/** 打开独立全屏地图页（全新浏览器标签页），按当前会话 id 绑定并自动恢复已有图层。 */
+/** 打开独立全屏地图页（全新浏览器标签页），按当前会话或历史专题 id 绑定并自动恢复已有图层。 */
 function openTopicMap() {
   if (!canOpenMap.value) {
     ElMessage.warning(mapEntryTitle.value)
     return
   }
-  const href = router.resolve({ name: 'TopicMap', query: { convId: currentConvId.value } }).href
-  const opened = window.open(href, '_blank')
+  const query = viewingTopic.value && currentTopicId.value
+    ? { topicId: currentTopicId.value }
+    : { convId: currentConvId.value }
+  const href = router.resolve({ name: 'TopicMap', query }).href
+  const opened = openTopicMapWindow(href, String(query.topicId || query.convId || ''))
   if (!opened) {
     ElMessage.warning('浏览器拦截了新窗口，请允许本站弹出窗口后重试')
   }
@@ -347,6 +355,37 @@ function onBlockDetailSaved(updated: any) {
     ))
 }
 
+/** 卡片右上角切换图表类型：由后端校验数据兼容性并持久化，成功后替换同 id 卡片。 */
+async function onBlockUpdate(payload: { id: string; patch: Record<string, any> }) {
+    const template = String(payload?.patch?.type || '').trim()
+    if (!payload?.id || !template) return
+    const locator: Record<string, any> = { blockId: payload.id, template }
+    if (viewingTopic.value && currentTopicId.value) {
+        locator.topicId = currentTopicId.value
+    } else if (currentConvId.value) {
+        locator.conversationId = currentConvId.value
+    } else {
+        ElMessage.warning('当前页面无法保存图表类型')
+        return
+    }
+    try {
+        const res: any = await api.post('/topic/blocks/template', locator, { timeout: TOPIC_API_TIMEOUT_MS })
+        const updated = res?.data?.block
+        if (!updated?.id) {
+            ElMessage.warning('图表类型切换失败')
+            return
+        }
+        blocks.value = blocks.value.map((b: any) => (
+            String(b.id) === String(updated.id)
+                ? { ...updated, layout: updated.layout || b.layout }
+                : b
+        ))
+        flashUpdatedBlock(String(updated.id), String(updated.type || '') !== 'map')
+    } catch (e: any) {
+        ElMessage.warning(e?.serverMessage || e?.message || '图表类型切换失败')
+    }
+}
+
 let layoutSaveTimer: ReturnType<typeof setTimeout> | null = null
 
 /** 保存最新画布布局：会话写入 extraData，已保存专题写入专题 JSON，页面刷新后不回弹。 */
@@ -386,8 +425,12 @@ let mapChannelUnsubscribe: (() => void) | null = null
 /** 接收地图页刷新/保存 SQL 后回传的最新地图块，保持主页面隐藏地图块与专题保存内容一致。 */
 function onMapChannelMessage(message: TopicMapMessage) {
     if (!message || message.source !== 'map') return
-    if (!currentConvId.value || String(message.convId || '') !== currentConvId.value) return
     if (message.type !== 'map-state' || !message.mapBlock) return
+    const matchesConv = !!currentConvId.value && String(message.convId || '') === currentConvId.value
+    const matchesTopic = viewingTopic.value
+        && !!currentTopicId.value
+        && String(message.topicId || '') === currentTopicId.value
+    if (!matchesConv && !matchesTopic) return
     const nextBlock = message.mapBlock
     const idx = blocks.value.findIndex((b: any) => b && String(b.type || '') === 'map')
     if (idx >= 0) {
@@ -690,7 +733,7 @@ async function removeBlock(id: string) {
 }
 
 async function saveTopic() {
-  // 保存专题不包含独立地图页的地图块（旧地图卡片记录已删除，TopicView 不再展示地图卡片）
+  // 保存专题携带非文本板块（含独立地图页的隐藏地图块），保证历史专题与分享页可恢复地图图层
   if (!boardBlocks.value.length || savingTopic.value) return
   // 保存前让用户自定义专题名称，取消则不保存
   let customTitle = ''
@@ -714,12 +757,24 @@ async function saveTopic() {
   if (!customTitle) return
   savingTopic.value = true
   try {
+    let blocksToSave = blocks.value.filter((b: any) => b && String(b.type || '') !== 'text')
+    // 历史专题再次保存：取回专题最新地图块合并，避免覆盖地图页刚完成的刷新或 SQL 修改
+    if (viewingTopic.value && currentTopicId.value) {
+      try {
+        const mapRes: any = await api.get(`/topic/${currentTopicId.value}/map`)
+        const latestMap = mapRes?.data?.mapBlock
+        if (latestMap) {
+          blocksToSave = blocksToSave.filter((b: any) => String(b.type || '') !== 'map')
+          blocksToSave.push(latestMap)
+        }
+      } catch { /* 取最新地图失败时沿用本地地图块，不阻塞专题保存 */ }
+    }
     const res: any = await api.post('/topic/save', {
       id: currentTopicId.value || '',
       title: customTitle,
       databaseId: selectedDataSourceId.value,
       databaseName: selectedDataSourceName.value,
-      blocks: boardBlocks.value
+      blocks: blocksToSave
     })
     const id = res?.id
     if (id) {

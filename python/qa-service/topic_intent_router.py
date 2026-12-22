@@ -41,7 +41,10 @@ TOOL_INTENT_MAP = {
 
 _ALLOWED_TOOLS = set(TOOL_INTENT_MAP)
 _ALLOWED_SIDES = {"red", "blue", "both"}
-_ALLOWED_TEMPLATES = {"bar", "bar_h", "line", "pie", "table", "metric", "map", "radar", "summary"}
+_ALLOWED_TEMPLATES = {
+    "bar", "bar_h", "bar_multi", "bar_stack", "combo", "line",
+    "pie", "scatter", "table", "metric", "map", "radar", "summary",
+}
 
 
 @dataclass
@@ -296,7 +299,7 @@ def build_topic_candidates(
                             "type": "string",
                             "description": "用户希望展开的子级或维度描述，未说明填空字符串",
                         },
-                        "templateHint": {"type": "string", "enum": ["bar", "bar_h", "line", "pie", "table", "metric", "map", "radar", "summary"]},
+                        "templateHint": {"type": "string", "enum": ["bar", "bar_h", "bar_multi", "bar_stack", "combo", "line", "pie", "scatter", "table", "metric", "map", "radar", "summary"]},
                         "topN": {"type": "integer", "minimum": 1, "maximum": top_n_max},
                         "order": {"type": "string", "enum": ["asc", "desc"]},
                     },
@@ -361,14 +364,14 @@ def _build_system_prompt(candidates: list[Candidate], has_database: bool) -> str
         '  "filterOptions": ["能确定的候选筛选取值数组，不确定填空数组"],\n'
         '  "expandable": "用户明确要求卡片可展开查看子级/展开子类/支持下钻时填 true，否则填 null",\n'
         '  "expandHint": "用户希望展开的子级或维度描述（如“体系子类”“部队”），未说明填空字符串",\n'
-        '  "templateHint": "bar/bar_h/line/pie/table/metric/map/radar/summary 或 null",\n'
+        '  "templateHint": "bar/bar_h/bar_multi/bar_stack/combo/line/pie/scatter/table/metric/map/radar/summary 或 null",\n'
         '  "topN": 数字或 null,\n'
         '  "order": "asc/desc 或 null",\n'
         '  "blockNo": "修订目标卡片在【本会话已有卡片（按编号）】中的编号（1 起），未指定填 null",\n'
         '  "blockId": "修订目标卡片的 id（从【本会话已有卡片（按编号）】选择），未指定填空字符串",\n'
         '  "layerId": "修订地图图层时的目标图层 id（从【本会话地图图层（按编号）】选择），未指定填空字符串",\n'
         '  "normalizedQuestion": "结合上下文补全后的自包含中文问题",\n'
-        '  "displayTitle": "不超过20字的中文卡片标题：纠正用户错别字与口误，准确概括分析主题，不带内部推理，也不包含柱状图/柱形图/饼图/折线图/雷达图/表格/地图等可视化形式词",\n'
+        '  "displayTitle": "不超过20字的中文卡片标题：纠正用户错别字与口误，准确概括分析主题，不带内部推理，也不包含柱状图/柱形图/多柱柱状图/堆叠柱状图/柱线组合图/散点图/饼图/折线图/雷达图/表格/地图等可视化形式词",\n'
         '  "reason": "选择依据（内部推理说明，不展示给用户）",\n'
         '  "reply": "面向用户的中文回复，仅 direct_answer 与 clarify 必填，其余意图填空字符串；直接、自然、可执行，不超过300字，不要复述内部判断过程",\n'
         '  "clarifyQuestion": "仅 clarify 必填：面向用户的一个具体澄清问题，缺失信息无法生成有效 SQL 时提出",\n'
@@ -387,7 +390,7 @@ def _build_system_prompt(candidates: list[Candidate], has_database: bool) -> str
         "   dimension 与 filter 从问题本身和数据集语义中提取，不要套用固定业务词；\n"
         "   并输出 displayTitle 作为卡片标题：用规范简洁的中文概括本轮分析主题，纠正用户提问中的错别字、同音字与口误\n"
         "   （例如「商品前是种品类的占比饼图」应纠正为「商品品类前10种占比」），不超过20字，\n"
-        "   标题中不要包含“柱状图/柱形图/饼图/折线图/雷达图/表格/地图/文字总结”等可视化形式词，\n"
+        "   标题中不要包含“柱状图/柱形图/多柱柱状图/堆叠柱状图/柱线组合图/散点图/饼图/折线图/雷达图/表格/地图/文字总结”等可视化形式词，\n"
         "   不要复述内部推理过程，不要带“以下是/根据要求”等套话；非看板类意图填空字符串。\n"
         "3. 模型必须遵守：候选工具只能从给定列表中选择，不能编造；没有可修订卡片时不能选择 topic_block_revise；\n"
         "   修订目标必须来自【本会话已有卡片（按编号）】：用户说「第 N 个图 / 第 N 张卡片 / 第 N 个板块 / 编号 N」时，\n"
@@ -417,7 +420,12 @@ def _build_system_prompt(candidates: list[Candidate], has_database: bool) -> str
         "15. 地图图层修订：【本会话地图图层（按编号）】列出地图页已有图层（按编号）。用户说「修改地图第 N 个图层」"
         "「第 N 个图层只看某类」「把地图图层改成…」等要求时，必须选择 topic_block_revise，并从地图图层目录选择对应 layerId；"
         "只修订该图层，不得把地图图层当作普通看板卡片（【本会话已有卡片】不包含地图块），也不要填写不存在的 layerId；"
-        "用户只是新增一个位置类主题时仍选择 topic_sql_query。\n\n"
+        "用户只是新增一个位置类主题时仍选择 topic_sql_query。\n"
+        "16. 多柱柱状图：用户要求「多柱柱状图」「多柱柱形图」「多柱形图」「分组柱状图」「簇状柱状图」「并排柱状图」「多系列柱状图」「多指标柱状图」时，"
+        "templateHint 填 bar_multi；普通「柱状图」仍填 bar。\n"
+        "17. 堆叠柱状图：用户要求「堆叠柱状图」「堆叠柱形图」「堆积柱状图」「堆叠条形图」时，templateHint 填 bar_stack。\n"
+        "18. 柱线组合图：用户要求「柱线组合图」「柱线图」「柱状折线图」「折线柱状图」「双轴图」时，templateHint 填 combo。\n"
+        "19. 散点图：用户要求「散点图」「散点」「相关性分析」「相关关系图」时，templateHint 填 scatter。\n\n"
         f"候选能力：\n{catalog}"
     )
 

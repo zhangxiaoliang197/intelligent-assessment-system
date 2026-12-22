@@ -128,9 +128,13 @@
               >
                 <el-option v-if="hasRadarData(blockById(item.i))" label="雷达图" value="radar" />
                 <el-option label="柱状图" value="bar" />
+                <el-option v-if="hasMultiSeriesData(blockById(item.i))" label="多柱柱状图" value="bar_multi" />
+                <el-option v-if="hasMultiSeriesData(blockById(item.i))" label="堆叠柱状图" value="bar_stack" />
+                <el-option v-if="hasMultiSeriesData(blockById(item.i))" label="柱线组合图" value="combo" />
                 <el-option label="横向柱状图" value="bar_h" />
                 <el-option label="折线图" value="line" />
                 <el-option label="饼图" value="pie" />
+                <el-option v-if="hasScatterData(blockById(item.i))" label="散点图" value="scatter" />
                 <el-option label="表格" value="table" />
               </el-select>
               <el-button
@@ -219,7 +223,7 @@
 
             <!-- ECharts 图表（柱 / 折线 / 环形图 / 雷达 / 仪表盘） -->
             <div
-              v-else-if="['bar', 'line', 'pie', 'radar', 'gauge'].includes(blockById(item.i).type)"
+              v-else-if="CHART_RENDER_TYPES.has(blockById(item.i).type)"
               class="block-chart"
               :ref="el => setChartRef(item.i, el)"
             ></div>
@@ -250,7 +254,7 @@ import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, ref
 import { GridLayout, GridItem } from 'grid-layout-plus'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
-import { BarChart, PieChart, LineChart, RadarChart, GaugeChart } from 'echarts/charts'
+import { BarChart, PieChart, LineChart, RadarChart, GaugeChart, ScatterChart } from 'echarts/charts'
 import {
   GridComponent,
   TooltipComponent,
@@ -268,6 +272,7 @@ use([
   LineChart,
   RadarChart,
   GaugeChart,
+  ScatterChart,
   GridComponent,
   TooltipComponent,
   LegendComponent,
@@ -309,6 +314,11 @@ const canInspectBlock = !!boardListeners?.onInspect
 const boardRef = ref<HTMLElement | null>(null)
 const chartInstances = new Map<string, echarts.ECharts>()
 const chartEls = new Map<string, HTMLElement>()
+// 统一图表渲染类型集合，避免模板判断与重绘遍历维护两份列表
+const CHART_RENDER_TYPES = new Set([
+  'bar', 'bar_h', 'bar_multi', 'bar_stack', 'combo', 'line',
+  'pie', 'radar', 'scatter', 'gauge'
+])
 let resizeObserver: ResizeObserver | null = null
 
 const isDark = computed(() => props.theme === 'command')
@@ -614,6 +624,35 @@ function hasRadarData(block: any): boolean {
   return radarDataFromRows(block).indicators.length >= 2
 }
 
+/** 从结果行中识别全为数值的列名，用于判断多柱/堆叠/组合/散点是否可切换。 */
+function numericFieldsOf(block: any): string[] {
+  const rows = Array.isArray(block?.rows) ? block.rows : []
+  if (!rows.length || typeof rows[0] !== 'object') return []
+  const cols = resolveColumns(block)
+  if (!cols.length) return []
+  const sample = rows.slice(0, 200)
+  return cols.filter((c: string) => {
+    const vals = sample
+      .map((r: any) => r?.[c])
+      .filter((v: any) => v !== null && v !== undefined && v !== '')
+    return vals.length > 0 && vals.every((v: any) => isNumericValue(v))
+  })
+}
+
+/** 多柱/堆叠/柱线组合图条件：分类轴之外至少两个数值指标列（全数值列时首列作分类轴）。 */
+function hasMultiSeriesData(block: any): boolean {
+  if (!Array.isArray(block?.rows) || !block.rows.length) return false
+  const cols = resolveColumns(block)
+  const numeric = numericFieldsOf(block)
+  const hasTextCategory = cols.some((c: string) => !numeric.includes(c))
+  return numeric.length >= (hasTextCategory ? 2 : 3)
+}
+
+/** 散点图条件：至少两个数值列且至少两个数据点。 */
+function hasScatterData(block: any): boolean {
+  return Array.isArray(block?.rows) && block.rows.length >= 2 && numericFieldsOf(block).length >= 2
+}
+
 function canSwitchChart(block: any): boolean {
   return Array.isArray(block?.rows) && block.rows.length > 0 && !['kpi_group', 'summary', 'metric'].includes(block.type)
 }
@@ -769,6 +808,98 @@ function buildChartOption(block: any): any {
 
   if (!rows.length) return null
   const cols = resolveColumns(block)
+
+  // 散点图：X/Y 均为数值轴，按 seriesField 分组着色，nameField 作为点位名称展示
+  if (block.type === 'scatter') {
+    if (rows.length < 2) return null
+    const numeric = numericFieldsOf(block)
+    if (numeric.length < 2) return null
+    const sx = config.xField && numeric.includes(config.xField) ? config.xField : numeric[0]
+    const sy = config.yField && numeric.includes(config.yField) && config.yField !== sx
+      ? config.yField
+      : numeric.find((c: string) => c !== sx)
+    if (!sy) return null
+    const seriesField = config.seriesField && cols.includes(config.seriesField) ? config.seriesField : ''
+    const nameField = config.nameField && cols.includes(config.nameField) ? config.nameField : ''
+    const pointOf = (row: any) => {
+      const point: any[] = [Number(row?.[sx] ?? 0), Number(row?.[sy] ?? 0)]
+      if (nameField) point.push(String(row?.[nameField] ?? ''))
+      return point
+    }
+    const palette = PALETTE.value
+    const scatterSeries: any[] = []
+    if (seriesField) {
+      const groups = new Map<string, any[]>()
+      rows.forEach((row: any) => {
+        const key = String(row?.[seriesField] ?? '')
+        if (!groups.has(key)) groups.set(key, [])
+        groups.get(key)!.push(row)
+      })
+      Array.from(groups.entries()).forEach(([name, items], idx) => {
+        scatterSeries.push({
+          name,
+          type: 'scatter',
+          data: items.map(pointOf),
+          symbolSize: 10,
+          itemStyle: {
+            color: palette[idx % palette.length],
+            borderColor: isDark.value ? '#0f172a' : '#FFFFFF',
+            borderWidth: 1
+          },
+          emphasis: { focus: 'series' }
+        })
+      })
+    } else {
+      scatterSeries.push({
+        name: `${sx} / ${sy}`,
+        type: 'scatter',
+        data: rows.map(pointOf),
+        symbolSize: 10,
+        itemStyle: {
+          color: palette[0],
+          borderColor: isDark.value ? '#0f172a' : '#FFFFFF',
+          borderWidth: 1
+        }
+      })
+    }
+    return {
+      color: palette,
+      tooltip: {
+        ...tooltipBase,
+        trigger: 'item',
+        formatter: (p: any) => {
+          const arr = Array.isArray(p.value) ? p.value : [p.value]
+          const pointName = arr.length > 2 && arr[2] ? String(arr[2]) : ''
+          const title = seriesField
+            ? `${p.seriesName || ''}${pointName && pointName !== p.seriesName ? ` · ${pointName}` : ''}`
+            : pointName
+          const head = title ? `${title}<br/>` : ''
+          return `${head}${sx}：${arr[0]}<br/>${sy}：${arr[1]}`
+        }
+      },
+      legend: seriesField ? { ...legendCommon } : undefined,
+      grid: { left: 56, right: 24, top: 28, bottom: seriesField ? 42 : 30, containLabel: true },
+      xAxis: {
+        type: 'value',
+        name: sx,
+        nameTextStyle: { color: textColor, fontSize: 11 },
+        axisLabel: { color: textColor, fontSize: 11 },
+        axisLine: { lineStyle: { color: axisLineColor } },
+        splitLine: { lineStyle: { color: splitColor } }
+      },
+      yAxis: {
+        type: 'value',
+        name: sy,
+        nameTextStyle: { color: textColor, fontSize: 11 },
+        axisLabel: { color: textColor, fontSize: 11 },
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitLine: { lineStyle: { color: splitColor } }
+      },
+      series: scatterSeries
+    }
+  }
+
   const xField = config.xField && cols.includes(config.xField) ? config.xField : cols[0]
   const yFields: string[] = Array.isArray(config.yFields) && config.yFields.length
     ? config.yFields.filter((f: string) => cols.includes(f))
@@ -845,8 +976,104 @@ function buildChartOption(block: any): any {
     }
   }
 
-  const chartType = block.type === 'line' ? 'line' : 'bar'
   const xData = rows.map((r: any) => chartCategoryLabel(r, xField))
+
+  // 柱线组合图：柱状指标左轴、折线指标右轴，支持多个柱与多条折线
+  if (block.type === 'combo') {
+    const cfgBar = Array.isArray(config.barFields)
+      ? config.barFields.filter((f: string) => yFields.includes(f))
+      : []
+    const cfgLine = Array.isArray(config.lineFields)
+      ? config.lineFields.filter((f: string) => yFields.includes(f))
+      : []
+    let barFields = cfgBar
+    let lineFields = cfgLine
+    if (!barFields.length && !lineFields.length) {
+      barFields = [yFields[0]]
+      lineFields = yFields.slice(1)
+    } else if (!barFields.length) {
+      barFields = yFields.filter((f: string) => !lineFields.includes(f))
+    } else if (!lineFields.length) {
+      lineFields = yFields.filter((f: string) => !barFields.includes(f))
+    }
+    const hasLineAxis = lineFields.length > 0
+    return {
+      color: PALETTE.value,
+      tooltip: { ...tooltipBase, trigger: 'axis', axisPointer: { type: 'shadow' } },
+      legend: { ...legendCommon },
+      grid: { left: 48, right: hasLineAxis ? 54 : 16, top: 24, bottom: 42, containLabel: true },
+      xAxis: {
+        type: 'category',
+        data: xData,
+        axisLabel: {
+          interval: xData.length <= 12 ? 0 : 'auto',
+          rotate: xData.length > 5 ? 22 : 0,
+          fontSize: 11,
+          color: textColor
+        },
+        axisLine: { lineStyle: { color: axisLineColor } },
+        axisTick: { show: false }
+      },
+      yAxis: hasLineAxis
+        ? [
+            {
+              type: 'value',
+              axisLabel: {
+                color: textColor,
+                fontSize: 11,
+                formatter: unit === '%' ? '{value}%' : undefined
+              },
+              axisLine: { show: false },
+              axisTick: { show: false },
+              splitLine: { lineStyle: { color: splitColor } }
+            },
+            {
+              type: 'value',
+              axisLabel: { color: textColor, fontSize: 11 },
+              axisLine: { lineStyle: { color: axisLineColor } },
+              axisTick: { show: false },
+              splitLine: { show: false }
+            }
+          ]
+        : {
+            type: 'value',
+            axisLabel: {
+              color: textColor,
+              fontSize: 11,
+              formatter: unit === '%' ? '{value}%' : undefined
+            },
+            axisLine: { show: false },
+            axisTick: { show: false },
+            splitLine: { lineStyle: { color: splitColor } }
+          },
+      series: yFields.map((yf, idx) => {
+        const isLine = lineFields.includes(yf)
+        const color = lineColors[idx % lineColors.length]
+        return {
+          name: yf,
+          type: isLine ? 'line' : 'bar',
+          yAxisIndex: isLine ? 1 : 0,
+          data: rows.map((r: any) => Number(r[yf] ?? 0)),
+          barMaxWidth: isLine ? undefined : 18,
+          smooth: isLine,
+          symbol: isLine ? 'circle' : undefined,
+          symbolSize: isLine ? 7 : undefined,
+          lineStyle: isLine ? { width: 2, color } : undefined,
+          itemStyle: isLine
+            ? {
+                color: isDark.value ? '#0f172a' : '#FFFFFF',
+                borderColor: color,
+                borderWidth: 2
+              }
+            : { borderRadius: [6, 6, 0, 0], color: barGradient(idx, false) }
+        }
+      })
+    }
+  }
+
+  const chartType = block.type === 'line' ? 'line' : 'bar'
+  const isStack = block.type === 'bar_stack'
+  const isMultiBar = block.type === 'bar_multi'
   return {
     color: PALETTE.value,
     tooltip: { ...tooltipBase, trigger: 'axis' },
@@ -881,7 +1108,9 @@ function buildChartOption(block: any): any {
       name: yf,
       type: chartType,
       data: rows.map((r: any) => Number(r[yf] ?? 0)),
-      barMaxWidth: chartType === 'bar' ? 18 : undefined,
+      ...(isStack ? { stack: 'total' } : {}),
+      barMaxWidth: chartType === 'bar' ? (isStack ? 24 : (isMultiBar ? 14 : 18)) : undefined,
+      barGap: chartType === 'bar' && isMultiBar ? '12%' : undefined,
       smooth: chartType === 'line',
       symbol: chartType === 'line' ? 'circle' : undefined,
       symbolSize: chartType === 'line' ? 7 : undefined,
@@ -890,7 +1119,12 @@ function buildChartOption(block: any): any {
         : undefined,
       areaStyle: chartType === 'line' ? { opacity: isDark.value ? 0.16 : 0.1 } : undefined,
       itemStyle: chartType === 'bar'
-        ? { borderRadius: [6, 6, 0, 0], color: barGradient(idx, false) }
+        ? {
+            borderRadius: isStack
+              ? (idx === yFields.length - 1 ? [6, 6, 0, 0] : [0, 0, 0, 0])
+              : [6, 6, 0, 0],
+            color: barGradient(idx, false)
+          }
         : (chartType === 'line'
           ? {
               color: isDark.value ? '#0f172a' : '#FFFFFF',
@@ -968,7 +1202,7 @@ const renderAll = () => {
       }
     }
     props.blocks.forEach(block => {
-      if (!['bar', 'line', 'pie', 'radar', 'gauge'].includes(block.type)) return
+      if (!CHART_RENDER_TYPES.has(String(block?.type || ''))) return
       const el = chartEls.get(String(block.id))
       if (el) setChartRef(block.id, el)
     })

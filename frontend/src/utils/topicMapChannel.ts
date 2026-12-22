@@ -12,6 +12,8 @@ export interface TopicMapMessage {
   type: TopicMapMessageType
   source: 'main' | 'map'
   convId: string
+  /** 历史专题/分享页地图页绑定专题 id 时使用；与 convId 二选一，用于区分会话与专题作用域 */
+  topicId?: string
   seq: number
   ts: number
   /** 合并后的地图块（已去除顶层平铺要素，只保留 layers 等结构） */
@@ -59,7 +61,7 @@ function writeLocalMessage(message: TopicMapMessage) {
 
 /** 发布跨标签消息；BroadcastChannel 不可用或发送失败时降级写入 localStorage 触发 storage 事件。 */
 export function publishTopicMapMessage(
-  payload: Pick<TopicMapMessage, 'type' | 'source' | 'convId' | 'mapBlock'>
+  payload: Pick<TopicMapMessage, 'type' | 'source' | 'convId' | 'mapBlock' | 'topicId'>
 ): TopicMapMessage {
   const message: TopicMapMessage = {
     ...payload,
@@ -87,7 +89,7 @@ export function subscribeTopicMapMessages(handler: MessageHandler): () => void {
     const channel = new BroadcastChannel(TOPIC_MAP_CHANNEL)
     channel.onmessage = (event: MessageEvent) => {
       const data = event.data
-      if (data && typeof data === 'object' && data.convId) handler(data as TopicMapMessage)
+      if (data && typeof data === 'object' && (data.convId || data.topicId)) handler(data as TopicMapMessage)
     }
     return () => channel.close()
   }
@@ -95,7 +97,7 @@ export function subscribeTopicMapMessages(handler: MessageHandler): () => void {
     if (!event.key || !event.key.startsWith(`${TOPIC_MAP_CHANNEL}-`) || !event.newValue) return
     try {
       const data = JSON.parse(event.newValue)
-      if (data && typeof data === 'object' && data.convId) handler(data as TopicMapMessage)
+      if (data && typeof data === 'object' && (data.convId || data.topicId)) handler(data as TopicMapMessage)
     } catch {
       // 非法消息忽略
     }

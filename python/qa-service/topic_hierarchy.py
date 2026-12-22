@@ -202,6 +202,22 @@ def strip_expand_helpers(raw_rows: list[dict[str, Any]]) -> list[dict[str, Any]]
     return out
 
 
+CHART_TEMPLATE_LABELS = {
+    "bar": "柱状图",
+    "bar_h": "横向柱状图",
+    "bar_multi": "多柱柱状图",
+    "bar_stack": "堆叠柱状图",
+    "combo": "柱线组合图",
+    "line": "折线图",
+    "pie": "饼图",
+    "radar": "雷达图",
+    "scatter": "散点图",
+    "metric": "指标卡",
+    "map": "地图",
+    "summary": "文字总结",
+}
+
+
 def coerce_supported_template(template: str) -> tuple[str, str]:
     """把不支持展开的图表模板降级为支持展开的模板。
 
@@ -210,10 +226,14 @@ def coerce_supported_template(template: str) -> tuple[str, str]:
     """
     if template in SUPPORTED_EXPAND_TEMPLATES:
         return template, ""
-    target = "bar_h" if template in ("bar", "line", "pie", "radar", "metric", "summary") else "table"
+    target = "bar_h" if template in (
+        "bar", "line", "pie", "radar", "metric", "summary",
+        "bar_multi", "bar_stack", "combo", "scatter",
+    ) else "table"
     if template == "map":
         target = "table"
-    return target, f"当前图表类型（{template or '未知'}）不支持层级展开，已改用{('横向柱状图' if target == 'bar_h' else '表格')}展示"
+    label = CHART_TEMPLATE_LABELS.get(template, template or "未知")
+    return target, f"当前图表类型（{label}）不支持层级展开，已改用{('横向柱状图' if target == 'bar_h' else '表格')}展示"
 
 
 def expand_row_limit(base_limit: int) -> int:

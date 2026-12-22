@@ -41,7 +41,8 @@
     <BlockDetailDialog
       v-model="detailVisible"
       :block="traceBlock"
-      :conversation-id="convId"
+      :conversation-id="isTopicMode ? '' : convId"
+      :topic-id="isTopicMode ? topicId : ''"
       :initial-layer-id="traceLayerId"
       @saved="onTraceSaved"
     />
@@ -50,8 +51,8 @@
 
 <script setup lang="ts">
 /**
- * 文件定位：专题定制独立全屏地图页面（/topic/map?convId=xxx）。
- * 作用：全屏展示默认底图并自动恢复当前会话已有地图图层；通过跨标签通道接收主页面地图提问/修订更新；
+ * 文件定位：专题定制独立全屏地图页面（/topic/map?convId=xxx 或 /topic/map?topicId=xxx）。
+ * 作用：全屏展示默认底图并自动恢复当前会话或历史专题已有地图图层；通过跨标签通道接收主页面地图提问/修订更新；
  *       每个图层独立显隐、独立图例与数据库溯源符号，右上角提供全图数据可溯源标志；
  *       自身负责地图块定时刷新并回传主页面，页面固定铺满且不出现滚动条。
  */
@@ -70,6 +71,10 @@ import {
 
 const route = useRoute()
 const convId = String(route.query.convId || '').trim()
+const topicId = String(route.query.topicId || '').trim()
+// 历史专题/分享页模式以 topicId 绑定；会话模式沿用 convId
+const isTopicMode = !!topicId
+const bindId = isTopicMode ? topicId : convId
 
 const mapBlock = ref<any>(null)
 const databaseName = ref('')
@@ -205,6 +210,13 @@ function applyRefreshResult(res: any) {
 
 useTopicAutoRefresh({
   fetcher: (blockIds, knownHashes) => {
+    if (isTopicMode) {
+      return api.post(
+        `/topic/${topicId}/refresh`,
+        { blockIds, knownHashes },
+        { timeout: 120000 }
+      )
+    }
     if (!convId) return Promise.resolve({ blocks: [], errors: [] })
     return api.post(
       `/topic/conversations/${convId}/refresh`,
@@ -217,7 +229,17 @@ useTopicAutoRefresh({
 })
 
 function publishMapState() {
-  if (!convId || !mapBlock.value) return
+  if (!bindId || !mapBlock.value) return
+  if (isTopicMode) {
+    publishTopicMapMessage({
+      type: 'map-state',
+      source: 'map',
+      convId: '',
+      topicId,
+      mapBlock: mapBlock.value,
+    })
+    return
+  }
   publishTopicMapMessage({
     type: 'map-state',
     source: 'map',
@@ -226,9 +248,14 @@ function publishMapState() {
   })
 }
 
-/** 处理通道消息：校验会话、丢弃乱序消息，按类型更新或清空图层。 */
+/** 处理通道消息：校验会话/专题作用域、丢弃乱序消息，按类型更新或清空图层。 */
 function applyChannelMessage(message: TopicMapMessage) {
-  if (!message || String(message.convId || '') !== convId) return
+  if (!message) return
+  if (isTopicMode) {
+    if (String(message.topicId || '') !== topicId) return
+  } else if (String(message.convId || '') !== convId) {
+    return
+  }
   const seq = Number(message.seq || 0)
   if (seq && seq < lastSeq.value) return
   if (seq) lastSeq.value = seq
@@ -242,11 +269,14 @@ function applyChannelMessage(message: TopicMapMessage) {
   }
 }
 
-/** 打开时读取当前会话已有地图块，实现自动恢复；通道已先到达实时状态时以实时状态为准。 */
+/** 打开时读取当前会话或历史专题已有地图块，实现自动恢复；通道已先到达实时状态时以实时状态为准。 */
 async function loadInitialMap() {
-  if (!convId) return
+  if (!bindId) return
   try {
-    const res: any = await api.get(`/topic/conversations/${convId}/map`)
+    const url = isTopicMode
+      ? `/topic/${topicId}/map`
+      : `/topic/conversations/${convId}/map`
+    const res: any = await api.get(url)
     const data = res?.data || {}
     if (data.databaseName) databaseName.value = String(data.databaseName || '')
     if (!receivedLiveState) {
@@ -254,8 +284,8 @@ async function loadInitialMap() {
     }
   } catch (e: any) {
     if (!receivedLiveState) {
-      // 会话不存在或网络异常时仍保留默认底图，不阻塞页面展示
-      console.warn('[专题地图] 恢复会话地图失败:', e?.serverMessage || e?.message || e)
+      // 会话/专题不存在或网络异常时仍保留默认底图，不阻塞页面展示
+      console.warn('[专题地图] 恢复地图图层失败:', e?.serverMessage || e?.message || e)
     }
   }
 }

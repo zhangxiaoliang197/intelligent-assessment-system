@@ -489,15 +489,19 @@ def extract_topic_artifacts(block: dict[str, Any], intent: dict[str, Any] | None
             "rowCount": int(block.get("rowCount") or len(rows)),
         })
 
-    if block_type in ("bar", "bar_h", "line", "pie", "radar", "gauge"):
+    if block_type in (
+        "bar", "bar_h", "bar_multi", "bar_stack", "combo", "line",
+        "pie", "scatter", "radar", "gauge",
+    ):
         cfg = block.get("config") or {}
+        y_fields = cfg.get("yFields") or ([cfg.get("yField")] if cfg.get("yField") else [])
         artifacts.append({
             "type": "chart",
             "blockId": block_id,
             "title": block.get("title", ""),
             "kind": block_type,
             "xAxis": cfg.get("xField", ""),
-            "yAxis": cfg.get("yField", ""),
+            "yAxis": "、".join(str(f) for f in y_fields) if y_fields else "",
         })
 
     if block_type == "summary":

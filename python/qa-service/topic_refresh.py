@@ -29,14 +29,19 @@ import topic_config
 import topic_hierarchy
 import topic_sql_harness
 from topic_result_infer import (
+    CHART_TEMPLATE_LABELS,
     MAP_DEGRADE_HINT,
+    NEW_CHART_TEMPLATES,
     TRUNCATED_REASON_ROW_LIMIT,
     TRUNCATED_REASON_SOURCE,
     build_geo_result,
     build_radar_data,
+    build_template_config,
     detect_geo_columns,
     make_result_title,
+    new_chart_degrade_hint,
     resolve_row_limit,
+    validate_template,
 )
 from topic_sql_generator import generate_sql
 from topic_summary import generate_summary_text
@@ -274,10 +279,28 @@ def apply_query_result(
             target_type = forced_template or "pie"
         elif forced_template:
             target_type = forced_template
-        elif existing_type in ("bar", "bar_h", "line", "pie", "table", "metric", "map", "radar", "summary"):
+        elif existing_type in (
+            "bar", "bar_h", "bar_multi", "bar_stack", "combo", "line", "pie",
+            "scatter", "table", "metric", "map", "radar", "summary",
+        ):
             target_type = existing_type
         else:
             target_type = "bar"
+        degrade_hint = ""
+        # 新图表模板刷新时按最新结果重新校验，条件不满足则降级柱状图并给出中文提示
+        if target_type in NEW_CHART_TEMPLATES:
+            check_columns = list(
+                result.get("columns") or (list(rows[0].keys()) if rows and isinstance(rows[0], dict) else [])
+            )
+            check_result = {
+                "rows": rows, "columns": check_columns, "result_kind": result_kind,
+                "geo_points": [], "geo_routes": [],
+            }
+            if validate_template(target_type, check_result) != target_type:
+                degrade_hint = new_chart_degrade_hint(target_type, rows, check_columns) or (
+                    f"当前数据不满足{CHART_TEMPLATE_LABELS.get(target_type, target_type)}展示条件，已改用柱状图展示"
+                )
+                target_type = "bar"
         # 指标卡类：单行结果
         if target_type == "metric":
             out["type"] = "metric"
@@ -305,11 +328,26 @@ def apply_query_result(
             out["columns"] = columns
             x_field = result.get("x_field") or (columns[0] if columns else "项目")
             y_field = result.get("y_field") or (columns[1] if len(columns) > 1 else "数值")
-            out["config"] = {
-                "xField": x_field,
-                "yField": y_field,
-                "unit": result.get("unit", ""),
-            }
+            existing_cfg = out.get("config") if isinstance(out.get("config"), dict) else {}
+            question = str(
+                (out.get("querySpec") or {}).get("question") or out.get("query") or title or ""
+            )
+            if target_type in NEW_CHART_TEMPLATES:
+                cfg = build_template_config(
+                    target_type, rows, columns, existing_cfg,
+                    question=question, unit=str(result.get("unit", "") or ""),
+                )
+                out["config"] = cfg
+                x_field = str(cfg.get("xField") or x_field)
+                y_field = str(cfg.get("yField") or y_field)
+            else:
+                out["config"] = {
+                    "xField": x_field,
+                    "yField": y_field,
+                    "unit": result.get("unit", ""),
+                }
+            if degrade_hint:
+                out["hint"] = degrade_hint
             # 雷达板块：从最新 rows 推导维度与系列（indicators/series）供前端渲染；
             # rows/columns 保留，保证刷新后可切回柱状图且 dataHash 仍由数据变化驱动
             if target_type == "radar":
@@ -353,15 +391,19 @@ def apply_query_result(
 
     query_spec = out.get("querySpec")
     if isinstance(query_spec, dict):
+        out_cfg = out.get("config") if isinstance(out.get("config"), dict) else {}
         mapping = {
             "columns": out.get("columns") or [],
-            "xField": (out.get("config") or {}).get("xField", result.get("x_field", "")),
-            "yField": (out.get("config") or {}).get("yField", result.get("y_field", "")),
+            "xField": out_cfg.get("xField", result.get("x_field", "")),
+            "yField": out_cfg.get("yField", result.get("y_field", "")),
             "unit": result.get("unit", ""),
             "template": out.get("template") or out.get("type"),
             "resultKind": result_kind if result_kind != "list" else "list",
             "title": out.get("title", ""),
         }
+        for extra_key in ("yFields", "seriesField", "nameField", "barFields", "lineFields"):
+            if extra_key in out_cfg:
+                mapping[extra_key] = out_cfg[extra_key]
         if result.get("result_kind") == "geo":
             mapping["columns"] = []
         query_spec["resultMapping"] = {**(query_spec.get("resultMapping") or {}), **mapping}

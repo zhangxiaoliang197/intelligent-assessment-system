@@ -490,6 +490,26 @@ def generate_sql(
             "（按用户提问返回分组、明细或多指标结果，可多行），不要返回与问题无关的冗余字段。"
             + limit_hint
         )
+    elif chart_hint in ("bar_multi", "bar_stack"):
+        style_label = "多柱柱状图（分组柱状图）" if chart_hint == "bar_multi" else "堆叠柱状图"
+        chart_context = (
+            f"用户希望以{style_label}形式展示：SQL 第一列为分类维度，后续必须返回至少两个数值指标列"
+            "（每个指标一列，列名即图例名称），按分类分组聚合返回多行结果；"
+            "不要把多个指标合并成一列或把所有指标聚合成单行，必要时用条件聚合把不同系列拆成多列。"
+            + limit_hint
+        )
+    elif chart_hint == "combo":
+        chart_context = (
+            "用户希望以柱线组合图形式展示：SQL 第一列为分类或时间维度，第二列为柱状指标（数量、规模等），"
+            "第三列及以后为折线指标（比率、趋势等），至少返回两列数值指标；按用户要求的顺序返回多行分组结果，"
+            "不要把所有指标聚合成单行。" + limit_hint
+        )
+    elif chart_hint == "scatter":
+        chart_context = (
+            "用户希望以散点图形式展示：SQL 必须返回两个数值列分别作为 X 轴与 Y 轴（例如两个指标或变量），"
+            "每行一个数据点，保留原始明细或按对象粒度返回，不要聚合成单行，也不要只返回一个数值列；"
+            "可以附带一个分类或分组文本列用于图例着色（分组数量不宜过多）。" + limit_hint
+        )
     elif chart_hint == "bar_h":
         chart_context = (
             "用户希望以横向柱状图（条形图）形式展示：SQL 应返回多行分组结果"

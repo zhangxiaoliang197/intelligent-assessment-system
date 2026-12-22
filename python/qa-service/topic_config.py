@@ -184,6 +184,8 @@ TOPIC_TABLE_MIN_COLUMNS = _read_int("TOPIC_TABLE_MIN_COLUMNS", 5, minimum=2, max
 # 雷达图可读性阈值：维度（数值列）最少数量与系列（行数）最多数量，超出时模板降级柱状图
 TOPIC_RADAR_MIN_INDICATORS = _read_int("TOPIC_RADAR_MIN_INDICATORS", 2, minimum=2, maximum=50)
 TOPIC_RADAR_MAX_SERIES = _read_int("TOPIC_RADAR_MAX_SERIES", 8, minimum=1, maximum=100)
+# 散点图自动分组着色阈值：文本列取值种类在 2~该值之间且少于行数时才启用分组图例
+TOPIC_SCATTER_MAX_SERIES = _read_int("TOPIC_SCATTER_MAX_SERIES", 8, minimum=2, maximum=100)
 TOPIC_TITLE_MAX_CHARS = _read_int("TOPIC_TITLE_MAX_CHARS", 32, minimum=4, maximum=200)
 TOPIC_FIRST_TITLE_MAX_CHARS = _read_int("TOPIC_FIRST_TITLE_MAX_CHARS", 30, minimum=4, maximum=200)
 TOPIC_METADATA_MAX_BLOCKS = _read_int("TOPIC_METADATA_MAX_BLOCKS", 300, minimum=1, maximum=10000)
