@@ -19,29 +19,90 @@
       </div>
     </div>
     <div ref="mapContainer" class="geo-map-content">
-      <!-- 多图层模式：按图层显隐，替代按名称分组图例 -->
-      <div v-if="hasLayers && layerList.length > 1" class="geo-route-sidebar geo-layer-sidebar" :class="{ 'is-collapsed': !legendExpanded }">
-        <div class="geo-route-sidebar-toggle" :title="legendExpanded ? '收起图层' : '图层'" @click="legendExpanded = !legendExpanded">
+      <!-- 多图层模式：每个图层独立卡片，包含显隐开关、独立图例与数据溯源数据库符号 -->
+      <div v-if="hasLayers" class="geo-route-sidebar geo-layer-sidebar" :class="{ 'is-collapsed': !legendExpanded }">
+        <div class="geo-route-sidebar-toggle" :title="legendExpanded ? '收起图层与图例' : '图层与图例'" @click="legendExpanded = !legendExpanded">
           <svg class="geo-route-sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
             <polyline points="2 17 12 22 22 17"></polyline>
             <polyline points="2 12 12 17 22 12"></polyline>
           </svg>
         </div>
-        <div v-show="legendExpanded" class="geo-route-sidebar-body">
+        <div v-show="legendExpanded" class="geo-route-sidebar-body geo-layer-panel">
           <div class="geo-route-sidebar-header">
-            <span class="geo-route-sidebar-title">图层 ({{ visibleLayerCount }}/{{ layerList.length }})</span>
+            <span class="geo-route-sidebar-title">图层与图例 ({{ visibleLayerCount }}/{{ layerList.length }})</span>
             <div class="geo-route-sidebar-actions">
-              <span class="geo-route-sidebar-action" @click="showAllLayers">全选</span>
-              <span class="geo-route-sidebar-action" @click="hideAllLayers">隐藏</span>
+              <span class="geo-route-sidebar-action" @click="showAllLayers">全显</span>
+              <span class="geo-route-sidebar-action" @click="hideAllLayers">全隐</span>
             </div>
           </div>
-          <div class="geo-route-sidebar-list">
-            <label v-for="layer in layerList" :key="layer.id" class="geo-route-sidebar-item">
-              <input type="checkbox" :checked="layer.visible" @change="toggleLayer(layer.id)" />
-              <span class="geo-route-sidebar-color" :style="{ background: layer.color || getColorByName(layer.name) }"></span>
-              <span class="geo-route-sidebar-name" :title="layer.name">{{ layer.name }}</span>
-            </label>
+          <div class="geo-layer-list">
+            <div
+              v-for="layer in layerCards"
+              :key="layer.id"
+              class="geo-layer-card"
+              :class="{ 'is-hidden-layer': !layer.visible }"
+              :data-layer-id="layer.id"
+            >
+              <div class="geo-layer-head">
+                <label class="geo-layer-check" :title="layer.visible ? '隐藏该图层' : '显示该图层'">
+                  <input type="checkbox" :checked="layer.visible" @change="toggleLayer(layer.id)" />
+                </label>
+                <span class="geo-route-sidebar-color" :style="{ background: layer.color }"></span>
+                <span class="geo-layer-name" :title="layer.name">{{ layer.name }}</span>
+                <span
+                  v-if="layer.stale"
+                  class="geo-layer-badge is-warn"
+                  :title="layer.refreshError || '数据刷新失败，展示上次数据'"
+                >过期</span>
+                <span
+                  v-if="layer.truncated"
+                  class="geo-layer-badge is-truncate"
+                  :title="`已展示前 ${layer.rowCount || layer.points.length} 条点位，数据已截断`"
+                >截断</span>
+                <button
+                  type="button"
+                  class="geo-layer-db-btn"
+                  title="数据溯源：查看该图层数据表与 SQL"
+                  aria-label="数据溯源"
+                  @click.stop="emitLayerTrace(layer.id)"
+                >
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <ellipse cx="12" cy="5" rx="7.5" ry="3" />
+                    <path d="M4.5 5v6c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3V5" />
+                    <path d="M4.5 11v6c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-6" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="geo-layer-collapse-btn"
+                  :title="layerLegendCollapsed[layer.id] ? '展开该层图例' : '收起该层图例'"
+                  @click.stop="toggleLayerLegend(layer.id)"
+                >
+                  {{ layerLegendCollapsed[layer.id] ? '▸' : '▾' }}
+                </button>
+              </div>
+              <div v-show="!layerLegendCollapsed[layer.id]" class="geo-layer-legend">
+                <div
+                  v-for="item in layer.legend.items"
+                  :key="`${item.kind}-${item.label}`"
+                  class="geo-layer-legend-item"
+                  :title="item.label"
+                >
+                  <span
+                    class="geo-legend-icon"
+                    :class="`is-${item.kind}`"
+                    :style="legendIconStyle(layer.color, item.kind)"
+                  ></span>
+                  <span class="geo-layer-legend-label">{{ item.label }}</span>
+                  <span class="geo-layer-legend-count">{{ item.count }}</span>
+                </div>
+                <div v-if="layer.legend.overflowCount" class="geo-layer-legend-more">
+                  其余 {{ layer.legend.overflowCount }} 项
+                </div>
+                <div v-if="!layer.legend.items.length" class="geo-layer-legend-empty">暂无图例要素</div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -121,6 +182,7 @@ import { type GeoRoute, type GeoArea } from '@/utils/geoAnnotation'
 import { type CircleArea } from '@/utils/mapAnnotationParser'
 import { cnLabel } from '@/utils/mapAnnotationParser'
 import { type MapLayerConfig, loadMapLayersConfig } from '@/utils/mapTileConfig'
+import { buildLayerLegend } from '@/utils/mapLayerLegend'
 
 interface GeoMapLayer {
   id?: string
@@ -130,6 +192,11 @@ interface GeoMapLayer {
   routes?: GeoRoute[]
   areas?: GeoArea[]
   circles?: CircleArea[]
+  stale?: boolean
+  truncated?: boolean
+  refreshError?: string
+  rowCount?: number
+  refreshedAt?: string
 }
 
 const props = withDefaults(defineProps<{
@@ -147,9 +214,18 @@ const props = withDefaults(defineProps<{
   showTable?: boolean    // 隐藏坐标点表格
   /** 后端密度分级标（sparse/normal/cluster/heavy）；cluster/heavy 时标点启用聚合 */
   density?: string
+  /** 用户未手动操作地图时，图层数据到达自动适配到全部可见层范围（专题地图页使用） */
+  autoFit?: boolean
+  /** 只读展示模式：不初始化手绘/编辑控件（专题地图页使用） */
+  readonly?: boolean
+  /** 图层与图例面板默认展开（专题地图页使用） */
+  legendDefaultExpanded?: boolean
 }>(), {
   showHeader: true,
   showTable: true,
+  autoFit: false,
+  readonly: false,
+  legendDefaultExpanded: false,
 })
 
 const emit = defineEmits<{
@@ -157,6 +233,8 @@ const emit = defineEmits<{
   (e: 'region-select', payload: { regionId: string; name: string; geometry?: any }): void
   (e: 'draw-end', payload: { type: string; geojson: any; name?: string }): void
   (e: 'viewport-change', vp: { center: [number, number]; zoom: number }): void
+  /** 点击图层数据库符号：请求打开该图层的数据表与 SQL 溯源弹窗 */
+  (e: 'layer-trace', layerId: string): void
 }>()
 
 const mapContainer = ref<HTMLElement | null>(null)
@@ -181,10 +259,11 @@ const tableExpanded = ref(false)
 
 // ── 图层控制：按分组(路线名/站名)捆绑显隐，路线与对应点联动 ──
 const hiddenGroups = ref<Set<string>>(new Set())
-const legendExpanded = ref(false)
+const legendExpanded = ref(props.legendDefaultExpanded)
 
 // ── 专题多图层控制：按图层显隐各层点位/路线/区域/圆 ──
 const hiddenLayers = ref<Set<string>>(new Set())
+const layerLegendCollapsed = ref<Record<string, boolean>>({})
 const LAYER_FALLBACK_COLORS = ['#2563eb', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4']
 
 const hasLayers = computed(() => Array.isArray(props.layers) && props.layers.length > 0)
@@ -198,6 +277,10 @@ interface ResolvedLayer {
   routes: GeoRoute[]
   areas: GeoArea[]
   circles: CircleArea[]
+  stale: boolean
+  truncated: boolean
+  refreshError: string
+  rowCount: number
 }
 
 const layerList = computed<ResolvedLayer[]>(() => {
@@ -213,6 +296,10 @@ const layerList = computed<ResolvedLayer[]>(() => {
         routes: layer.routes || [],
         areas: layer.areas || [],
         circles: layer.circles || [],
+        stale: !!layer.stale,
+        truncated: !!layer.truncated,
+        refreshError: String(layer.refreshError || ''),
+        rowCount: Number(layer.rowCount || 0),
       }
     })
   }
@@ -225,10 +312,37 @@ const layerList = computed<ResolvedLayer[]>(() => {
     routes: props.routes || [],
     areas: props.areas || [],
     circles: props.circles || [],
+    stale: false,
+    truncated: false,
+    refreshError: '',
+    rowCount: 0,
   }]
 })
 
 const visibleLayerCount = computed(() => layerList.value.filter(l => l.visible).length)
+
+/** 每个图层独立卡片：图层信息 + 该层自己的图例（仅由本层数据生成） */
+const layerCards = computed(() => layerList.value.map(layer => ({
+  ...layer,
+  legend: buildLayerLegend(layer),
+})))
+
+function toggleLayerLegend(layerId: string) {
+  layerLegendCollapsed.value = {
+    ...layerLegendCollapsed.value,
+    [layerId]: !layerLegendCollapsed.value[layerId]
+  }
+}
+
+function legendIconStyle(color: string, kind: string) {
+  const safe = safeColor(color, LAYER_FALLBACK_COLORS[0])
+  if (kind === 'point') return { backgroundColor: safe, borderColor: safe }
+  return { borderColor: safe, color: safe, backgroundColor: 'transparent' }
+}
+
+function emitLayerTrace(layerId: string) {
+  emit('layer-trace', layerId)
+}
 
 const mapPoints = computed<GeoPoint[]>(() => {
   const out: GeoPoint[] = []
@@ -677,8 +791,8 @@ async function initMap() {
   addTileLayers()
   watchTileErrors(layersConfig.fallback)
 
-  // ── 初始化绘制控件（在瓦片层之上，AI标注层之下） ──
-  initDrawControl()
+  // ── 初始化绘制控件（在瓦片层之上，AI标注层之下）；只读全屏地图模式不加载绘制工具 ──
+  if (!props.readonly) initDrawControl()
 
   map.on('zoomend', updateLayerOpacity)
   map.on('moveend', onViewportChange)
@@ -1134,14 +1248,21 @@ watch(() => props.circles, () => {
 }, { deep: true })
 
 watch(() => props.layers, () => {
-  // 数据刷新会重新生成 layers 数组，这里只清理已不存在的图层显隐状态，保留用户当前开关选择
+  // 数据刷新会重新生成 layers 数组，这里只清理已不存在的图层显隐/折叠状态，保留用户当前开关选择
   const ids = new Set((props.layers || []).map((layer, idx) => String(layer.id || layer.name || `layer-${idx}`)))
   const kept = new Set([...hiddenLayers.value].filter(id => ids.has(id)))
   if (kept.size !== hiddenLayers.value.size) hiddenLayers.value = kept
+  const nextCollapsed: Record<string, boolean> = {}
+  Object.keys(layerLegendCollapsed.value).forEach(id => {
+    if (ids.has(id)) nextCollapsed[id] = layerLegendCollapsed.value[id]
+  })
+  if (Object.keys(nextCollapsed).length !== Object.keys(layerLegendCollapsed.value).length) {
+    layerLegendCollapsed.value = nextCollapsed
+  }
   if (!map) return
   nextTick(() => {
     map!.invalidateSize()
-    addMarkers(false)
+    addMarkers(props.autoFit && !mapUserInteracted)
     addRoutes()
     addAreas()
     addCircles()
@@ -1349,6 +1470,136 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: #606266;
+}
+
+/* ── 专题地图图层与图例面板：每个图层独立卡片 + 独立图例 + 数据库符号 ── */
+.geo-layer-panel {
+  width: 246px;
+}
+.geo-layer-list {
+  overflow-y: auto;
+  padding: 4px 0;
+  max-height: calc(100vh - 170px);
+}
+.geo-layer-card {
+  padding: 6px 8px;
+  border-bottom: 1px solid #f0f4fa;
+}
+.geo-layer-card:last-child { border-bottom: none; }
+.geo-layer-card.is-hidden-layer { opacity: 0.62; }
+.geo-layer-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.geo-layer-check { display: inline-flex; align-items: center; flex-shrink: 0; }
+.geo-layer-check input[type='checkbox'] { cursor: pointer; margin: 0; }
+.geo-layer-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: #303133;
+  font-size: 12px;
+}
+.geo-layer-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 1.4;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #eef4fb;
+  color: #5b6b7f;
+}
+.geo-layer-badge.is-warn { background: #fff3df; color: #b86a00; }
+.geo-layer-badge.is-truncate { background: #eef4fb; color: #0c6ca8; }
+.geo-layer-db-btn,
+.geo-layer-collapse-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid #dbe7f5;
+  border-radius: 5px;
+  background: #f7fbff;
+  color: #0c6ca8;
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1;
+}
+.geo-layer-db-btn:hover,
+.geo-layer-collapse-btn:hover {
+  background: #e8f3ff;
+  border-color: #6cccfc;
+}
+.geo-layer-legend {
+  margin-top: 5px;
+  padding: 4px 6px 4px 20px;
+  border-left: 2px solid #e8f0fa;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.geo-layer-legend-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: #5b6b7f;
+}
+.geo-layer-legend-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.geo-layer-legend-count {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: #8c9aae;
+}
+.geo-legend-icon {
+  flex-shrink: 0;
+  display: inline-block;
+  width: 12px;
+  height: 10px;
+  box-sizing: border-box;
+}
+.geo-legend-icon.is-point {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1.5px solid #fff;
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.08);
+}
+.geo-legend-icon.is-route {
+  height: 0;
+  border-top: 2px dashed currentColor;
+  margin-top: 4px;
+}
+.geo-legend-icon.is-area {
+  border: 2px solid currentColor;
+  clip-path: polygon(50% 0, 100% 32%, 84% 100%, 16% 100%, 0 32%);
+}
+.geo-legend-icon.is-circle {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+}
+.geo-layer-legend-more,
+.geo-layer-legend-empty {
+  font-size: 10.5px;
+  color: #8c9aae;
+  padding-left: 17px;
 }
 
 .geo-point-table {

@@ -122,10 +122,13 @@ const props = withDefaults(defineProps<{
   block?: any
   conversationId?: string
   topicId?: string
+  /** 地图多图层场景：打开时直接定位的图层 id（每层数据库符号/溯源标志使用） */
+  initialLayerId?: string
 }>(), {
   block: null,
   conversationId: '',
-  topicId: ''
+  topicId: '',
+  initialLayerId: ''
 })
 
 const emit = defineEmits<{
@@ -179,7 +182,7 @@ async function loadDetail() {
       blockId: props.block.id,
       conversationId: props.conversationId || '',
       topicId: props.topicId || '',
-      layerId: selectedLayerId.value || ''
+      layerId: selectedLayerId.value || props.initialLayerId || ''
     })
     const data = res?.data || {}
     tables.value = Array.isArray(data.tables) ? data.tables : []
@@ -256,11 +259,11 @@ async function postSave(sql: string, allowEmpty: boolean) {
 }
 
 watch(
-  () => [props.modelValue, props.block?.id] as const,
+  () => [props.modelValue, props.block?.id, props.initialLayerId] as const,
   ([visible, blockId]) => {
     if (visible && blockId) {
       layers.value = []
-      selectedLayerId.value = ''
+      selectedLayerId.value = props.initialLayerId || ''
       loadDetail()
     }
   },

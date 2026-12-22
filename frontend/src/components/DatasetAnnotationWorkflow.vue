@@ -43,29 +43,6 @@
                 <el-option v-for="s in g.options" :key="s.value" :label="s.label" :value="s.value" />
               </el-option-group>
             </el-select>
-            <label class="ds-meta-label">事件时间列</label>
-            <el-select v-model="dsSemantic.eventTimeColumn" size="small" clearable filterable placeholder="自动识别">
-              <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
-            </el-select>
-          </div>
-          <div class="ds-meta-row ds-meta-grid">
-            <label class="ds-meta-label">航迹拆分键</label>
-            <el-select v-model="dsSemantic.trackGroupKey" size="small" multiple collapse-tags clearable
-                       placeholder="实体ID + 任务列">
-              <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
-            </el-select>
-            <label class="ds-meta-label">主经度</label>
-            <el-select v-model="dsSemantic.geometry.lngColumn" size="small" clearable filterable placeholder="主坐标（其余按角色配对）">
-              <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
-            </el-select>
-            <label class="ds-meta-label">主纬度</label>
-            <el-select v-model="dsSemantic.geometry.latColumn" size="small" clearable filterable placeholder="主坐标（其余按角色配对）">
-              <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
-            </el-select>
-            <label class="ds-meta-label">半径</label>
-            <el-select v-model="dsSemantic.geometry.radiusColumn" size="small" clearable filterable placeholder="可选">
-              <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
-            </el-select>
           </div>
           <div class="ds-meta-row ds-meta-grid">
             <label class="ds-meta-label">轨迹几何</label>
@@ -106,9 +83,10 @@
           <el-switch v-model="showAdvancedMapping" size="small" active-text="高级：值映射"
                      style="margin-left:auto" />
           <span v-if="meaningSuggesting" class="wf-hint">AI 正在根据字段名、现有含义与真实取值补充缺失含义/角色…</span>
+          <span v-else-if="profileLoading" class="wf-hint">正在采样取值范围与数据示例…</span>
         </div>
         <el-table :data="visibleColumns" row-key="columnName" size="small" stripe max-height="470" class="wf-table">
-          <el-table-column label="字段名称" width="160">
+          <el-table-column label="原始字段" width="160">
             <template #default="{ row }">
               <div style="display:flex;align-items:center;gap:4px">
                 <span>{{ row.columnName }}</span>
@@ -119,54 +97,38 @@
               <div class="wf-hint">{{ row.comment }}</div>
             </template>
           </el-table-column>
-          <el-table-column prop="dataType" label="数据类型" width="120" />
-          <el-table-column label="字段含义" min-width="240">
+          <el-table-column prop="dataType" label="数据类型" width="110" />
+          <el-table-column label="取值范围" width="170">
             <template #default="{ row }">
-              <el-input v-model="row.businessMeaning" size="small" placeholder="AI / Excel / 人工填写"
-                        @input="onMeaningInput(row)" />
+              <el-input v-model="row.valueRange" size="small" placeholder="采样取值/可修改"
+                        @input="onRangeInput(row)" />
             </template>
           </el-table-column>
-          <el-table-column label="AI 猜角色" width="190">
+          <el-table-column label="数据示例" width="170">
             <template #default="{ row }">
-              <div style="display:flex;align-items:center;gap:4px">
-                <el-tooltip :content="roleDesc(row.role)" placement="top">
-                  <el-select v-model="row.role" size="small" clearable placeholder="未设置" style="flex:1"
-                             @change="onRoleChange(row)">
-                    <el-option v-for="r in ROLE_OPTIONS" :key="r.value" :label="r.label" :value="r.value">
-                      <span :title="r.desc">{{ r.label }}</span>
-                    </el-option>
+              <el-input v-model="row.dataSample" size="small" placeholder="采样示例/可修改"
+                        @input="onSampleInput(row)" />
+            </template>
+          </el-table-column>
+          <el-table-column label="备注（字段解释、适用符号等）" min-width="270">
+            <template #default="{ row }">
+              <div class="wf-note-cell">
+                <el-input v-model="row.businessMeaning" size="small" placeholder="字段解释（AI / Excel / 人工）"
+                          @input="onMeaningInput(row)" />
+                <div class="wf-note-line">
+                  <el-select v-model="row.symbol" size="small" clearable placeholder="适用符号"
+                             style="width:128px" @change="onSymbolChange(row)">
+                    <el-option-group v-for="g in SYMBOL_GROUPS" :key="g.key" :label="g.label">
+                      <el-option v-for="s in g.options" :key="s.value" :label="s.label" :value="s.value" />
+                    </el-option-group>
                   </el-select>
-                </el-tooltip>
-                <el-tag v-if="row.roleSource === 'ai'" size="small" type="warning" effect="plain"
-                        :title="row.aiReason || 'AI 推断'">AI</el-tag>
+                  <el-input v-model="row.annotation" size="small" placeholder="补充备注（可选）"
+                            @input="onRemarkInput(row)" />
+                </div>
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="圈类型" width="130">
-            <template #default="{ row }">
-              <el-select v-if="row.role === 'radius'" v-model="row.radiusKind" size="small"
-                         clearable placeholder="未指定" @change="markDirty(row)">
-                <el-option label="打击范围" value="strike" />
-                <el-option label="侦察范围" value="recon" />
-              </el-select>
-              <span v-else class="wf-hint">—</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="来源" width="86">
-            <template #default="{ row }">
-              <el-tag size="small" effect="plain" :type="sourceTagType(row.meaningSource)"
-                      :title="row.meaningSource === 'ai' ? (row.aiReason || 'AI 依据未记录') : ''">
-                {{ sourceLabel(row.meaningSource) }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="备注" min-width="160">
-            <template #default="{ row }">
-              <el-input v-model="row.annotation" size="small" placeholder="可写来源说明"
-                        @input="onRemarkInput(row)" />
-            </template>
-          </el-table-column>
-          <el-table-column v-if="showMappingColumn" label="值映射" width="96">
+          <el-table-column v-if="showMappingColumn" label="值映射" width="90">
             <template #default="{ row }">
               <el-button v-if="isMappingCandidate(row)" size="small" text type="primary" @click="openMapping(row)">
                 编辑<template v-if="Object.keys(row.values).length">（{{ Object.keys(row.values).length }}）</template>
@@ -174,14 +136,32 @@
               <span v-else class="wf-hint">不适用</span>
             </template>
           </el-table-column>
-          <el-table-column label="符号" width="120">
+          <el-table-column label="身份" width="250">
             <template #default="{ row }">
-              <el-select v-model="row.symbol" size="small" clearable placeholder="默认" style="width:100%"
-                         @change="markDirty(row)">
-                <el-option-group v-for="g in SYMBOL_GROUPS" :key="g.key" :label="g.label">
-                  <el-option v-for="s in g.options" :key="s.value" :label="s.label" :value="s.value" />
-                </el-option-group>
-              </el-select>
+              <div class="wf-identity-cell" :title="roleDesc(row.role)">
+                <el-select v-model="row.identity" size="small" clearable placeholder="未设置"
+                           style="width:92px" @change="onIdentityChange(row)">
+                  <el-option v-for="i in IDENTITY_OPTIONS" :key="i.value" :label="i.label" :value="i.value" />
+                </el-select>
+                <el-select v-if="identitySubtypes(row.identity).length" v-model="row.roleSubtype" size="small"
+                           placeholder="细分" style="width:92px" @change="onRoleSubtypeChange(row)">
+                  <el-option v-for="s in identitySubtypes(row.identity)" :key="s.role || 'none'"
+                             :label="s.label" :value="s.role" />
+                </el-select>
+                <el-select v-if="row.role === 'radius'" v-model="row.radiusKind" size="small"
+                           clearable placeholder="圈类型" style="width:84px" @change="onRoleChange(row)">
+                  <el-option label="打击范围" value="strike" />
+                  <el-option label="侦察范围" value="recon" />
+                </el-select>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="来源" width="86">
+            <template #default="{ row }">
+              <el-tag size="small" effect="plain" :type="sourceTagType(rowSource(row))"
+                      :title="rowSource(row) === 'ai' ? (row.aiReason || 'AI 依据未记录') : ''">
+                {{ sourceLabel(rowSource(row)) }}
+              </el-tag>
             </template>
           </el-table-column>
         </el-table>
@@ -273,6 +253,63 @@ const ROLE_OPTIONS = [
   { label: '轨迹几何', value: 'path', desc: '轨迹几何列：JSON 点数组 / WKT / GeoJSON 线，一行一条轨迹' },
 ]
 
+/**
+ * 界面「身份」主选项（严格 7 项）及细分映射。
+ * 底层 semanticJson.role 仍写旧 15 个机器角色，保证既有校验与下游取数逻辑不变。
+ */
+interface IdentitySubtype { label: string; role: string }
+interface IdentityOption { label: string; value: string; role?: string; subtypes?: IdentitySubtype[] }
+
+const IDENTITY_OPTIONS: IdentityOption[] = [
+  { label: '主键', value: 'id', role: 'id' },
+  { label: '名称', value: 'name', role: 'name' },
+  {
+    label: '度量', value: 'measure',
+    subtypes: [
+      { label: '度量', role: 'measure' },
+      { label: '高度', role: 'altitude' },
+      { label: '速度', role: 'speed' },
+      { label: '航向', role: 'heading' },
+    ],
+  },
+  {
+    label: '位置', value: 'location',
+    subtypes: [
+      { label: '经度', role: 'lng' },
+      { label: '纬度', role: 'lat' },
+      { label: '半径', role: 'radius' },
+      { label: '轨迹几何', role: 'path' },
+    ],
+  },
+  { label: '时间', value: 'time', role: 'time' },
+  {
+    label: '类型', value: 'type',
+    subtypes: [
+      { label: '维度', role: 'dimension' },
+      { label: '阵营', role: 'faction' },
+      { label: '状态', role: 'status' },
+    ],
+  },
+  {
+    label: '其它', value: 'other',
+    subtypes: [
+      { label: '无', role: 'none' },
+      { label: '序号', role: 'seq' },
+    ],
+  },
+]
+
+/** 旧机器角色 → 界面身份（空角色不设置身份）。 */
+const ROLE_TO_IDENTITY: Record<string, string> = {
+  id: 'id',
+  name: 'name',
+  measure: 'measure', altitude: 'measure', speed: 'measure', heading: 'measure',
+  lng: 'location', lat: 'location', radius: 'location', path: 'location',
+  time: 'time',
+  dimension: 'type', faction: 'type', status: 'type',
+  seq: 'other',
+}
+
 const MAPPING_PRESETS = ['红方', '蓝方', '我方', '敌方', '中立', '未知']
 
 /** 数据集级「轨迹几何」解析方式（一行一条轨迹） */
@@ -292,16 +329,30 @@ interface ColumnRow {
   isNullable: boolean
   annotation: string
   businessMeaning: string
-  /** 含义来源：manual / excel / ai / 空 */
+  /** 持久化来源：manual / excel / ai / 空 */
   meaningSource: string
+  /** 各单元格来源（用于汇总行级来源）：ai / manual / 空 */
+  meaningOrigin: string
+  roleOrigin: string
+  symbolOrigin: string
+  remarkOrigin: string
+  mappingOrigin: string
+  rangeOrigin: string
+  sampleOrigin: string
   /** AI 补充时的依据（展示用，不落库） */
   aiReason: string
   dataCategory: string
+  /** 取值范围 / 数据示例（未人工修改时展示实时采样值） */
+  valueRange: string
+  dataSample: string
+  rangeCustom: boolean
+  sampleCustom: boolean
+  /** 界面身份（7 值）与细分，均由 role 反推 */
+  identity: string
+  roleSubtype: string
   role: string
   /** 半径类型（仅 role=radius）：strike / recon / 空 */
   radiusKind: string
-  /** 角色来源：ai / manual / 空 */
-  roleSource: string
   symbol: string
   values: Record<string, string>
   synonyms: Record<string, string>
@@ -349,6 +400,8 @@ const fieldKeyword = ref('')
 /** AI 含义补充进行中（不阻塞表格渲染） */
 const meaningSuggesting = ref(false)
 const autoSuggested = ref(false)
+/** 列画像采样（取值范围/数据示例）进行中，不阻塞注解与保存 */
+const profileLoading = ref(false)
 /** AI 无法补充时的轻提示（如未配置大模型） */
 const meaningHint = ref('')
 /** 高级项：值映射默认隐藏，仅枚举候选列或已配置过时展示 */
@@ -391,6 +444,7 @@ function reset() {
   mappingColumn.value = null
   mappingRows.value = []
   dsAiSuggesting.value = false
+  profileLoading.value = false
 }
 
 // ── 数据集级：描述 + 语义注解 ──
@@ -561,8 +615,42 @@ async function loadStructure() {
     // Excel 翻译兜底展示（只填空，不覆盖人工注解）
     await loadExcelTranslations()
     loading.value = false
-    // 后台补充缺失含义：不 await，避免宽表打开被 AI 卡住
+    // 后台补充列画像（取值范围/数据示例）与缺失含义：不 await，避免宽表打开被卡住
+    void loadColumnProfiles()
     void autoSuggestMeanings(false)
+  }
+}
+
+/** 加载列画像：只填空白的取值范围/数据示例，不覆盖人工已修改的值。 */
+async function loadColumnProfiles() {
+  const id = props.dataset?.id
+  if (!id) return
+  profileLoading.value = true
+  try {
+    const res: any = await api.get(`/admin/dataset/${id}/column-profile`, { timeout: 120000 })
+    if (res?.success && res.profiles && typeof res.profiles === 'object') {
+      const profiles = res.profiles as Record<string, any>
+      const lowerMap = new Map<string, any>()
+      Object.keys(profiles).forEach((key) => lowerMap.set(key.toLowerCase(), profiles[key]))
+      columns.value.forEach((col) => {
+        const p = profiles[col.columnName] || lowerMap.get(col.columnName.toLowerCase())
+        if (!p) return
+        const samples = Array.isArray(p.samples) ? p.samples.map((v: any) => String(v)) : []
+        col.sampled = samples
+        if (!col.rangeCustom) {
+          col.valueRange = String(p.range || '')
+          col.rangeOrigin = ''
+        }
+        if (!col.sampleCustom) {
+          col.dataSample = samples.join('、')
+          col.sampleOrigin = ''
+        }
+      })
+    }
+  } catch {
+    // 列画像采样失败不阻断注解流程
+  } finally {
+    profileLoading.value = false
   }
 }
 
@@ -586,6 +674,7 @@ async function loadExcelTranslations() {
       if (text && !col.businessMeaning.trim()) {
         col.businessMeaning = text
         col.meaningSource = 'excel'
+        col.meaningOrigin = 'manual'
       }
     })
   } catch {
@@ -624,13 +713,15 @@ async function autoSuggestMeanings(force = false) {
         if (!col.businessMeaning.trim() && item.meaning) {
           col.businessMeaning = String(item.meaning || '')
           col.meaningSource = 'ai'
+          col.meaningOrigin = 'ai'
           col.aiReason = String(item.reason || '')
           col.dirty = true
         }
         // 角色只补空值：人工/已保存的角色优先级更高
         if (item.role && !col.role) {
           col.role = String(item.role)
-          col.roleSource = 'ai'
+          col.roleOrigin = 'ai'
+          applyRoleToIdentity(col)
           // 已有含义的列由含义辅助判断角色，记录依据便于人工审核
           if (!col.aiReason && item.reason) col.aiReason = String(item.reason)
           col.dirty = true
@@ -661,20 +752,104 @@ async function refreshMeanings() {
 }
 
 function onMeaningInput(row: any) {
-  row.meaningSource = String(row.businessMeaning || '').trim() ? 'manual' : ''
+  row.meaningOrigin = String(row.businessMeaning || '').trim() ? 'manual' : ''
   row.dirty = true
 }
 
 function onRemarkInput(row: any) {
+  row.remarkOrigin = String(row.annotation || '').trim() ? 'manual' : ''
   row.dirty = true
 }
 
-/** 人工修改角色：来源标记为人工，避免被下次 AI 补充覆盖。 */
+function onSymbolChange(row: any) {
+  row.symbolOrigin = row.symbol ? 'manual' : ''
+  row.dirty = true
+}
+
+function onRangeInput(row: any) {
+  row.rangeCustom = true
+  row.rangeOrigin = String(row.valueRange || '').trim() ? 'manual' : ''
+  row.dirty = true
+}
+
+function onSampleInput(row: any) {
+  row.sampleCustom = true
+  row.sampleOrigin = String(row.dataSample || '').trim() ? 'manual' : ''
+  row.dirty = true
+}
+
+/** 人工修改角色/圈类型：来源标记为人工，避免被下次 AI 补充覆盖。 */
 function onRoleChange(row: any) {
-  row.roleSource = row.role ? 'manual' : ''
+  row.roleOrigin = row.role ? 'manual' : ''
   // 半径类型只对 role=radius 有意义，切走时清空，避免残留脏数据
   if (row.role !== 'radius') row.radiusKind = ''
   row.dirty = true
+}
+
+/** 身份主选项变更：映射为旧机器角色，未选细分时给默认细分。 */
+function onIdentityChange(row: any) {
+  const option = IDENTITY_OPTIONS.find((item) => item.value === row.identity)
+  if (!option) {
+    row.identity = ''
+    row.roleSubtype = ''
+    row.role = ''
+    row.radiusKind = ''
+    row.roleOrigin = 'manual'
+    row.dirty = true
+    return
+  }
+  if (option.subtypes && option.subtypes.length) {
+    row.roleSubtype = option.subtypes[0].role
+    row.role = row.roleSubtype === 'none' ? '' : row.roleSubtype
+  } else {
+    row.roleSubtype = ''
+    row.role = option.role || ''
+  }
+  if (row.role !== 'radius') row.radiusKind = ''
+  row.roleOrigin = 'manual'
+  row.dirty = true
+}
+
+/** 细分变更：同步回旧机器角色。 */
+function onRoleSubtypeChange(row: any) {
+  row.role = row.roleSubtype === 'none' ? '' : String(row.roleSubtype || '')
+  if (row.role !== 'radius') row.radiusKind = ''
+  row.roleOrigin = row.identity ? 'manual' : ''
+  row.dirty = true
+}
+
+/** 取某身份的可选细分。 */
+function identitySubtypes(identity: string): IdentitySubtype[] {
+  return IDENTITY_OPTIONS.find((item) => item.value === identity)?.subtypes || []
+}
+
+/** 由旧机器角色反推界面身份与细分（无角色时保留持久化的“其它”等展示身份）。 */
+function applyRoleToIdentity(row: any, persistedIdentity = '') {
+  const role = String(row.role || '')
+  row.identity = role ? (ROLE_TO_IDENTITY[role] || '') : String(persistedIdentity || '')
+  const subtypes = identitySubtypes(row.identity)
+  if (subtypes.length) {
+    if (role) {
+      row.roleSubtype = role
+    } else if (row.identity === 'other') {
+      row.roleSubtype = 'none'
+    } else {
+      row.roleSubtype = subtypes[0]?.role || ''
+    }
+  } else {
+    row.roleSubtype = ''
+  }
+}
+
+/** 汇总字段行来源：任一单元格 AI → ai；存在人工/Excel→人工；否则未标注。 */
+function rowSource(row: any): string {
+  const origins = [row.meaningOrigin, row.roleOrigin, row.symbolOrigin, row.remarkOrigin,
+    row.mappingOrigin, row.rangeOrigin, row.sampleOrigin]
+  if (origins.includes('ai')) return 'ai'
+  if (origins.includes('manual')) return 'manual'
+  if (row.meaningSource === 'ai') return 'ai'
+  if (row.meaningSource === 'manual' || row.meaningSource === 'excel') return 'manual'
+  return ''
 }
 
 /** 角色悬停说明。 */
@@ -685,15 +860,13 @@ function roleDesc(role: string): string {
 
 function sourceLabel(source: string): string {
   if (source === 'ai') return 'AI'
-  if (source === 'excel') return 'Excel'
-  if (source === 'manual') return '人工'
+  if (source === 'manual' || source === 'excel') return '人工'
   return '未标注'
 }
 
 function sourceTagType(source: string): 'primary' | 'success' | 'info' | 'warning' | 'danger' {
   if (source === 'ai') return 'warning'
-  if (source === 'excel') return 'success'
-  if (source === 'manual') return 'primary'
+  if (source === 'manual' || source === 'excel') return 'primary'
   return 'info'
 }
 
@@ -707,11 +880,23 @@ function toColumnRow(c: any): ColumnRow {
     annotation: '',
     businessMeaning: '',
     meaningSource: '',
+    meaningOrigin: '',
+    roleOrigin: '',
+    symbolOrigin: '',
+    remarkOrigin: '',
+    mappingOrigin: '',
+    rangeOrigin: '',
+    sampleOrigin: '',
     aiReason: '',
     dataCategory: '',
+    valueRange: '',
+    dataSample: '',
+    rangeCustom: false,
+    sampleCustom: false,
+    identity: '',
+    roleSubtype: '',
     role: '',
     radiusKind: '',
-    roleSource: '',
     symbol: '',
     values: {},
     synonyms: {},
@@ -729,14 +914,27 @@ function applyFields(fields: any[]) {
     if (!col) return
     col.annotation = fa.annotation || ''
     col.businessMeaning = fa.businessMeaning || ''
-    col.meaningSource = fa.meaningSource || (col.businessMeaning ? 'manual' : '')
+    col.meaningSource = fa.meaningSource || ''
+    // 历史来源为空时保持“未标注”，不因字段已有内容而误显示为人工
+    col.meaningOrigin = col.meaningSource === 'ai' ? 'ai'
+      : (col.meaningSource === 'manual' || col.meaningSource === 'excel' ? 'manual' : '')
+    col.roleOrigin = ''
+    col.symbolOrigin = ''
+    col.remarkOrigin = ''
+    col.mappingOrigin = ''
     col.dataCategory = fa.dataCategory || ''
+    col.valueRange = String(fa.valueRange || '')
+    col.dataSample = String(fa.dataSample || '')
+    col.rangeCustom = !!col.valueRange.trim()
+    col.sampleCustom = !!col.dataSample.trim()
+    col.rangeOrigin = col.rangeCustom ? 'manual' : ''
+    col.sampleOrigin = col.sampleCustom ? 'manual' : ''
     const parsed = safeParse(fa.semanticJson)
     col.rawSemantic = parsed
     col.rawSemanticText = fa.semanticJson || ''
     col.role = String(parsed.role || '')
     col.radiusKind = String(parsed.radiusKind || '')
-    col.roleSource = col.role ? 'manual' : ''
+    applyRoleToIdentity(col, String(parsed.identity || ''))
     col.symbol = String(parsed.symbol || '')
     // 单位不再单独维护：历史注解里的单位迁移进备注（单位不是每个字段都有）
     const unitText = String(parsed.unit || '').trim()
@@ -753,10 +951,6 @@ function applyFields(fields: any[]) {
 
 
 // ── 字段与按能力裁剪 ──
-function markDirty(row: any) {
-  row.dirty = true
-}
-
 /** 判断字段是否为「值映射候选列」：枚举/状态列，或已配置过映射。
  *  普通数值、时间、ID、自由文本列不需要值映射，因此不展示编辑入口。 */
 function isMappingCandidate(row: any): boolean {
@@ -770,7 +964,7 @@ const visibleColumns = computed(() => {
   const keyword = fieldKeyword.value.trim().toLowerCase()
   return columns.value.filter((c) => {
     if (keyword) {
-      const hay = `${c.columnName} ${c.dataType} ${c.comment} ${c.businessMeaning} ${c.annotation}`
+      const hay = `${c.columnName} ${c.dataType} ${c.comment} ${c.businessMeaning} ${c.annotation} ${c.valueRange} ${c.dataSample}`
         .toLowerCase()
       if (!hay.includes(keyword)) return false
     }
@@ -837,15 +1031,17 @@ function applyMapping() {
     if (raw && label) values[raw] = label
   })
   mappingColumn.value.values = values
+  mappingColumn.value.mappingOrigin = Object.keys(values).length ? 'manual' : ''
   mappingColumn.value.dirty = true
   mappingVisible.value = false
 }
 
 // ── 语义组装与差异 ──
 function buildFieldSemanticSnapshot(row: ColumnRow): string {
-  const known = ['role', 'radiusKind', 'symbol', 'unit', 'values', 'synonyms']
+  const known = ['role', 'identity', 'radiusKind', 'symbol', 'unit', 'values', 'synonyms']
   const out: Record<string, any> = { ...row.rawSemantic }
   known.forEach((key) => delete out[key])
+  if (row.identity) out.identity = row.identity
   if (row.role) out.role = row.role
   if (row.role === 'radius' && row.radiusKind) out.radiusKind = row.radiusKind
   if (row.symbol) out.symbol = row.symbol
@@ -868,8 +1064,10 @@ async function saveAll() {
         columnComment: row.comment,
         annotation: row.annotation || '',
         businessMeaning: row.businessMeaning || '',
-        meaningSource: row.meaningSource || '',
+        meaningSource: rowSource(row),
         dataCategory: row.dataCategory || '',
+        valueRange: row.rangeCustom ? String(row.valueRange || '') : '',
+        dataSample: row.sampleCustom ? String(row.dataSample || '') : '',
         semanticJson: buildFieldSemanticSnapshot(row),
       }))
       await api.post(`/admin/dataset/${props.dataset.id}/fields`, payload)
@@ -967,6 +1165,25 @@ watch(() => props.modelValue, (value) => {
 }
 .wf-table {
   width: 100%;
+}
+.wf-note-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wf-note-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.wf-note-line > :deep(.el-input) {
+  flex: 1;
+}
+.wf-identity-cell {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
 }
 .wf-card {
   border: 1px solid #e2e8f0;

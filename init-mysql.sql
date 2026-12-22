@@ -78,6 +78,8 @@ CREATE TABLE IF NOT EXISTS `ass_field_annotation` (
     `annotation`       TEXT          DEFAULT NULL,
     `business_meaning` TEXT          DEFAULT NULL,
     `data_category`    VARCHAR(100)  DEFAULT NULL,
+    `value_range`      TEXT          DEFAULT NULL,
+    `data_sample`      TEXT          DEFAULT NULL,
     `semantic_json`    TEXT          DEFAULT NULL,
     `create_time`      DATETIME      DEFAULT NULL,
     `update_time`      DATETIME      DEFAULT NULL,

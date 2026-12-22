@@ -19,6 +19,7 @@ import topic_api  # noqa: E402
 from topic_datasource import TopicDataContext  # noqa: E402
 from topic_intent_router import TopicIntent  # noqa: E402
 from agents.router_core import RouterPlanningError  # noqa: E402
+from agents.session_context import project_topic_cards  # noqa: E402
 
 
 class FakeCtx(TopicDataContext):
@@ -1143,9 +1144,149 @@ class TopicApiTest(unittest.TestCase):
         self.assertEqual(len(res["block"]["layers"]), 1)
         self.assertEqual(res["block"]["layers"][0]["geoPoints"][0]["name"], "B")
         self.assertEqual(res["block"]["layers"][0]["id"], "lyr_a")
-        self.assertIn("已更新地图卡片图层", res["reply"])
+        self.assertIn("已更新地图图层", res["reply"])
         mock_clear.assert_called_once_with("c1", "blk_map")
         mock_snap.assert_called_once()
+
+    def test_project_topic_cards_excludes_map_block_from_numbering(self):
+        blocks = [
+            {"id": "blk_chart", "type": "bar", "template": "bar", "title": "图表",
+             "querySpec": {"question": "各区域数量"}},
+            {"id": "blk_map", "type": "map", "template": "map", "title": "地图图层集合",
+             "querySpec": {"question": "基地位置"}},
+            {"id": "blk_table", "type": "table", "template": "table", "title": "明细",
+             "querySpec": {"question": "明细列表"}},
+        ]
+        cards = project_topic_cards(blocks)
+        self.assertEqual([c["no"] for c in cards], [1, 2])
+        self.assertEqual([c["blockId"] for c in cards], ["blk_chart", "blk_table"])
+
+    def test_parse_map_layer_no_and_card_no_do_not_conflict(self):
+        self.assertEqual(topic_api._parse_map_layer_no("修改地图第2个图层，只看蓝方"), 2)
+        self.assertEqual(topic_api._parse_map_layer_no("图2改成只看红方"), None)
+        self.assertIsNone(topic_api._parse_target_block_no("修改地图第2个图层，只看蓝方"))
+        self.assertEqual(topic_api._parse_target_block_no("修改第2张卡片"), 2)
+
+    def test_generate_map_layer_revision_uses_target_layer_as_baseline(self):
+        map_block = {
+            "id": "blk_map", "type": "map", "template": "map", "title": "地图",
+            "layers": [
+                {
+                    "id": "lyr_a", "name": "第一图层", "query": "红方基地位置",
+                    "querySpec": {"question": "红方基地位置", "sql": "SELECT 1"},
+                    "geoPoints": [{"name": "A", "lng": 1, "lat": 2}],
+                },
+                {
+                    "id": "lyr_b", "name": "第二图层", "query": "蓝方舰船分布",
+                    "querySpec": {"question": "蓝方舰船分布", "sql": "SELECT 2"},
+                    "geoPoints": [{"name": "B", "lng": 3, "lat": 4}],
+                },
+            ],
+        }
+        revise_intent = make_intent(
+            tool="topic_block_revise", intent_type="followup_block",
+            block_id="blk_map", layer_id="lyr_a", normalized_question="红方基地位置只看红方",
+        )
+        captured: dict = {}
+
+        def fake_revise(**kwargs):
+            captured["target_block"] = kwargs["target_block"]
+            return {
+                "id": kwargs["target_block"]["id"], "type": "map", "template": "map",
+                "title": "蓝方舰船分布", "querySpec": {"question": "蓝方舰船分布"},
+                "geoPoints": [{"name": "B2", "lng": 5, "lat": 6}],
+                "intent": {"intentType": "followup_block"},
+            }, ""
+
+        with patch.object(topic_api, "resolve_context", return_value=FakeCtx()), \
+                patch.object(topic_api, "route_topic_intent", return_value=revise_intent) as mock_route, \
+                patch.object(topic_api, "_revise_target_block", side_effect=fake_revise):
+            block, intent = topic_api._generate(
+                "修改地图第2个图层，只看蓝方", database_id="db_test", database_name="测试库",
+                session_id="s1", previous_block=map_block,
+                conversation_blocks=[map_block, {"id": "blk_bar", "type": "bar", "title": "图表"}],
+            )
+        # 路由上下文的地图图层目录包含两层且不把地图块当普通卡片
+        self.assertEqual(len(mock_route.call_args.kwargs.get("map_layers")), 2)
+        self.assertEqual([c["blockId"] for c in mock_route.call_args.kwargs.get("cards")], ["blk_bar"])
+        # 修订基线取目标图层（第 2 层）自身 querySpec，而非合并块顶层首层 querySpec
+        target = captured["target_block"]
+        self.assertEqual(target["querySpec"]["question"], "蓝方舰船分布")
+        self.assertEqual(target["name"], "第二图层")
+        self.assertEqual(intent["targetLayerId"], "lyr_b")
+        self.assertEqual(intent["targetLayerNo"], 2)
+        self.assertEqual(block["id"], "blk_map")
+
+    def test_ask_chart_to_map_keeps_chart_and_appends_map_layer(self):
+        session = {"id": "c1", "title": "t", "extraData": ""}
+        chart_block = {
+            "id": "blk_chart", "type": "bar", "template": "bar", "title": "图表",
+            "querySpec": {"question": "各区域数量", "sql": "SELECT 1"},
+        }
+        existing_map = {
+            "id": "blk_map", "type": "map", "template": "map", "title": "地图",
+            "layers": [{
+                "id": "lyr_a", "name": "首层", "query": "红方基地位置",
+                "geoPoints": [{"name": "A", "lng": 1, "lat": 2}],
+                "querySpec": {"question": "红方基地位置"},
+            }],
+        }
+        new_map = {
+            "id": "blk_chart", "type": "map", "template": "map", "title": "改成地图",
+            "geoPoints": [{"name": "B", "lng": 3, "lat": 4}],
+            "querySpec": {"question": "各区域数量"},
+        }
+        intent = {
+            "intentType": "followup_block", "targetBlockId": "blk_chart",
+            "inheritedFromBlockId": "blk_chart",
+        }
+        with patch.object(topic_api.chat_client, "get_session", return_value={"success": True, "data": session}), \
+                patch.object(topic_api.chat_client, "get_last_seq", return_value=1), \
+                patch.object(topic_api, "_load_memory_for_session"), \
+                patch.object(topic_api, "_load_conversation_context", return_value={
+                    "blocks": [chart_block, existing_map], "last_touched": "blk_chart",
+                    "previous_block": chart_block, "previous_question": "各区域数量",
+                }), \
+                patch.object(topic_api, "_generate", return_value=(new_map, intent)), \
+                patch.object(topic_api, "_clear_conv_block_overrides") as mock_clear, \
+                patch.object(topic_api, "_save_conv_snapshots") as mock_snap, \
+                patch.object(topic_api.chat_client, "add_message_batch",
+                             return_value={"success": True, "data": {"messages": [{"sequenceNum": 3}]}}):
+            topic_api._load_memory_for_session.return_value = topic_api.topic_memory.MemoryBundle()
+            res = asyncio.run(topic_api.ask_in_conversation("c1", topic_api.AskRequest(query="改成地图")))
+        self.assertEqual(res["block"]["id"], "blk_map")
+        self.assertEqual(len(res["block"]["layers"]), 2)
+        self.assertEqual(res["block"]["layers"][1]["geoPoints"][0]["name"], "B")
+        self.assertIn("已在地图页面添加图层", res["reply"])
+        self.assertIn("原卡片保持不变", res["reply"])
+        mock_clear.assert_not_called()
+        mock_snap.assert_called_once()
+
+    def test_get_conversation_map_returns_slim_block_or_null(self):
+        map_block = {
+            "id": "blk_map", "type": "map", "template": "map", "title": "地图",
+            "layers": [{
+                "id": "lyr_a", "name": "首层", "query": "红方基地位置",
+                "geoPoints": [{"name": "A", "lng": 1, "lat": 2}],
+                "querySpec": {"question": "红方基地位置"},
+            }],
+        }
+        conv = {
+            "id": "c1", "databaseId": "db1", "databaseName": "测试库",
+            "blocks": [{"id": "blk_bar", "type": "bar", "title": "图表"}, map_block],
+        }
+        with patch.object(topic_api, "_load_conversation", return_value=conv):
+            res = topic_api.get_conversation_map("c1")
+        data = res["data"]
+        self.assertEqual(data["databaseName"], "测试库")
+        self.assertEqual(data["mapBlock"]["id"], "blk_map")
+        self.assertEqual(len(data["mapBlock"]["layers"]), 1)
+        self.assertNotIn("geoPoints", data["mapBlock"])
+
+        empty_conv = {"id": "c2", "databaseId": "", "databaseName": "", "blocks": []}
+        with patch.object(topic_api, "_load_conversation", return_value=empty_conv):
+            res2 = topic_api.get_conversation_map("c2")
+        self.assertIsNone(res2["data"]["mapBlock"])
 
     # ── 按编号修改卡片与修订目标解析 ──
 

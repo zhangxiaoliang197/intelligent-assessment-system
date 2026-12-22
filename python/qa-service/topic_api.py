@@ -52,6 +52,8 @@ from topic_block_detail import build_block_detail, extract_sql_tables, save_cust
 from topic_intent_router import TopicIntent, route_topic_intent
 from topic_map_layers import (
     append_layer_to_map,
+    find_layer_by_id,
+    layer_as_revision_block,
     make_layer_from_block,
     make_map_layer_delta,
     make_map_layer_update_delta,
@@ -116,8 +118,17 @@ TOP_N_RANK_RE = re.compile(r"([0-9]+|[零一二三四五六七八九十百千两
 _CARD_ORDINAL_CN = r"([0-9]+|[零一二两三四五六七八九十百千]+)"
 CARD_ORDINAL_RE = re.compile(
     r"第\s*" + _CARD_ORDINAL_CN +
-    r"\s*(?:个|张|幅|块)?\s*(?:柱状|折线|饼|条形|雷达|曲线|趋势|数据)?\s*(?:图|卡片|板块|图表)"
+    r"\s*(?:个|张|幅|块)?\s*(?:柱状|折线|饼|条形|雷达|曲线|趋势|数据)?\s*(?:图(?!层)|卡片|板块|图表)"
 )
+# 地图图层编号引用：地图第N个图层/第N个图层/图层N/地图图层N（支持中文数字与阿拉伯数字）
+MAP_LAYER_ORDINAL_RE = re.compile(
+    r"(?:(?:地图|地图页|地图上)\s*)?第\s*" + _CARD_ORDINAL_CN +
+    r"\s*(?:个)?\s*(?:地图)?\s*图层"
+)
+MAP_LAYER_PREFIX_RE = re.compile(
+    r"(?:地图\s*)?图层\s*" + _CARD_ORDINAL_CN
+)
+
 # 前缀式编号引用：图2/卡片2/编号3/图表 2/板块2（排除后接量词单位的普通计数）
 CARD_PREFIX_RE = re.compile(
     r"(?:图|卡片|板块|图表|编号)\s*" + _CARD_ORDINAL_CN +
@@ -268,6 +279,55 @@ def _parse_target_block_no(query: str) -> int | None:
         if value >= 1:
             return value
     return None
+
+
+def _parse_map_layer_no(query: str) -> int | None:
+    """解析用户问题中的显式地图图层编号（地图第N个图层/图层N），未指定返回 None。"""
+    text = str(query or "")
+    for pattern in (MAP_LAYER_ORDINAL_RE, MAP_LAYER_PREFIX_RE):
+        match = pattern.search(text)
+        if not match:
+            continue
+        value = _parse_count_token(match.group(1))
+        if value >= 1:
+            return value
+    return None
+
+
+def _visible_session_blocks(blocks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """主看板可见卡片：排除已独立到地图页的地图块，编号与前端 boardBlocks 同源。"""
+    return [
+        b for b in (blocks or [])
+        if isinstance(b, dict) and str(b.get("type") or "") != "map"
+    ]
+
+
+def _map_block_of(blocks: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """取会话当前地图块（正常情况下最多一个）。"""
+    existing = [b for b in (blocks or []) if isinstance(b, dict) and str(b.get("type") or "") == "map"]
+    return existing[-1] if existing else None
+
+
+def _build_map_layer_catalog(map_block: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """构造路由用的地图图层目录（带稳定编号），供按编号/标题修订指定图层。"""
+    if not isinstance(map_block, dict):
+        return []
+    normalized = normalize_map_block(map_block)
+    layers = [item for item in (normalized.get("layers") or []) if isinstance(item, dict)]
+    catalog: list[dict[str, Any]] = []
+    marker = topic_config.TRUNCATION_MARKER
+    for idx, layer in enumerate(layers):
+        question = str(layer.get("query") or "")
+        if len(question) > 60:
+            question = question[:60].rstrip() + marker
+        catalog.append({
+            "no": idx + 1,
+            "layerId": str(layer.get("id") or ""),
+            "blockId": str(normalized.get("id") or ""),
+            "name": str(layer.get("name") or layer.get("title") or f"图层{idx + 1}"),
+            "question": question,
+        })
+    return catalog
 
 
 def _unsupported_notes(query: str, intent: dict[str, Any]) -> list[str]:
@@ -1424,11 +1484,14 @@ def _generate(
         block = _make_text_block("请输入问题", "请输入要展示的分析内容。", query)
         return block, block.get("intent") or {}
 
-    # 会话可见卡片目录：用于路由按编号/标题选卡，以及后端确定性编号绑定
+    # 会话可见卡片目录：地图块已独立到地图页，不参与主看板卡片编号
     block_list = [b for b in (conversation_blocks or []) if isinstance(b, dict)]
+    visible_list = _visible_session_blocks(block_list)
+    session_map_block = _map_block_of(block_list)
     if previous_block is None and block_list:
         previous_block = block_list[-1]
-    cards = project_topic_cards(block_list) if block_list else []
+    cards = project_topic_cards(visible_list) if visible_list else []
+    map_layer_catalog = _build_map_layer_catalog(session_map_block)
 
     # 数据源上下文仅做解析，不产生返回分支；未选择/不可用由路由结果与后续分支处理
     ctx: TopicDataContext | None = None
@@ -1455,6 +1518,7 @@ def _generate(
             previous_question=previous_question,
             rule_evidence=rule_evidence,
             cards=cards,
+            map_layers=map_layer_catalog,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("专题意图识别失败，返回失败提示: session=%s, err=%s", session_id, exc)
@@ -1496,6 +1560,19 @@ def _generate(
         query_for_sql, router_intent.reason or "",
     )
 
+    # 显式「修改地图第 N 个图层」确定性归类为地图图层修订，避免路由误判为新增图层
+    if (
+        session_map_block is not None
+        and router_intent.tool != "topic_block_revise"
+        and _parse_map_layer_no(query) is not None
+    ):
+        logger.info(
+            "专题显式地图图层编号纠正路由工具: session=%s, from=%s, to=topic_block_revise, query=%s",
+            session_id, router_intent.tool, query[:100],
+        )
+        router_intent.tool = "topic_block_revise"
+        router_intent.intent_type = "followup_block"
+
     # ── 3. 按路由结果执行：说明 / 澄清（正文使用面向用户的 reply，不暴露内部 reason） ──
     if router_intent.tool == "topic_direct_answer" or router_intent.intent_type == "direct_answer":
         intent = {**base_intent, "intentType": "direct_answer", "routePlan": rt_plan}
@@ -1535,9 +1612,156 @@ def _generate(
         target_no = 0
         # 目标绑定层：显式“第 N 个图/编号 N”由后端确定性绑定，不依赖大模型稳定性
         explicit_no = _parse_target_block_no(query)
-        if explicit_no is not None and block_list:
-            if 1 <= explicit_no <= len(block_list):
-                target_block = block_list[explicit_no - 1]
+        explicit_layer_no = _parse_map_layer_no(query)
+        map_block_for_revise = _map_block_of(block_list)
+        map_revision = False
+        target_layer: dict[str, Any] | None = None
+        target_layer_no = 0
+        if map_block_for_revise is not None:
+            normalized_map = normalize_map_block(map_block_for_revise)
+            map_layers = [item for item in (normalized_map.get("layers") or []) if isinstance(item, dict)]
+            if explicit_layer_no is not None:
+                if 1 <= explicit_layer_no <= len(map_layers):
+                    map_revision = True
+                    target_layer_no = explicit_layer_no
+                    target_layer = map_layers[explicit_layer_no - 1]
+                else:
+                    intent = {
+                        **base_intent,
+                        "intentType": "clarify",
+                        "targetLayerNo": explicit_layer_no,
+                        "routePlan": rt_plan,
+                    }
+                    logger.info(
+                        "专题地图图层编号越界，不执行查询: session=%s, layerNo=%s, layerCount=%s",
+                        session_id, explicit_layer_no, len(map_layers),
+                    )
+                    text = f"当前地图只有 {len(map_layers)} 个图层，没有第 {explicit_layer_no} 个图层。请核对图层编号后再试。"
+                    block = _make_text_block("地图图层编号不存在", text, query, intent)
+                    return block, intent
+            else:
+                router_layer_id = str(router_intent.layer_id or "").strip()
+                router_block_id = str(router_intent.block_id or "").strip()
+                map_block_id = str(normalized_map.get("id") or "")
+                picked_visible = next(
+                    (b for b in visible_list if str(b.get("id") or "") == router_block_id),
+                    None,
+                ) if router_block_id else None
+                if router_layer_id:
+                    _, matched_layer = find_layer_by_id(normalized_map, router_layer_id)
+                    if matched_layer is not None and str(matched_layer.get("id") or "") == router_layer_id:
+                        map_revision = True
+                        target_layer = matched_layer
+                if not map_revision and explicit_no is None and picked_visible is None:
+                    prev_is_map = (
+                        isinstance(previous_block, dict)
+                        and str(previous_block.get("id") or "") == map_block_id
+                    )
+                    if (
+                        (router_block_id and router_block_id == map_block_id)
+                        or prev_is_map
+                        or ("图层" in str(query or ""))
+                    ):
+                        map_revision = True
+                if map_revision and target_layer is None:
+                    target_layer = map_layers[-1] if map_layers else None
+                    if target_layer is not None:
+                        if previous_question:
+                            matched = next(
+                                (item for item in map_layers
+                                 if str(item.get("query") or "").strip() == str(previous_question).strip()),
+                                None,
+                            )
+                            if matched is not None:
+                                target_layer = matched
+                        target_layer_no = map_layers.index(target_layer) + 1 if target_layer in map_layers else len(map_layers)
+        if map_revision and isinstance(target_layer, dict):
+            target_id = str(map_block_for_revise.get("id") or "")
+            target_layer_id = str(target_layer.get("id") or "")
+            pseudo_block = layer_as_revision_block(
+                map_block_for_revise, target_layer_id, layer=target_layer,
+            )
+            if pseudo_block is None or not isinstance(pseudo_block.get("querySpec"), dict) or not pseudo_block.get("querySpec"):
+                intent = {
+                    **base_intent,
+                    "intentType": "followup_failed",
+                    "targetBlockId": target_id,
+                    "targetLayerId": target_layer_id,
+                    "error": "目标图层是旧版快照，无法自动修订",
+                    "routePlan": rt_plan,
+                }
+                block = _make_text_block(
+                    "修改失败",
+                    "目标地图图层是旧版快照，无法自动修订，请重新提问生成该图层。",
+                    query,
+                    intent,
+                )
+                return block, intent
+            logger.info(
+                "专题地图图层修订目标定位: session=%s, layerNo=%s, layerId=%s, name=%s, explicitNo=%s, routerLayerId=%s",
+                session_id, target_layer_no, target_layer_id,
+                target_layer.get("name") or "", explicit_layer_no if explicit_layer_no is not None else "",
+                router_intent.layer_id or "",
+            )
+            revise_intent = {
+                **base_intent,
+                "intentType": "followup_block",
+                "targetBlockId": target_id,
+                "inheritedFromBlockId": target_id,
+                "targetLayerId": target_layer_id,
+                "targetLayerNo": target_layer_no,
+                "routePlan": rt_plan,
+            }
+            block, err = _revise_target_block(
+                target_block=pseudo_block,
+                query=query,
+                ctx=ctx,
+                router_intent=router_intent,
+                memory_bundle=memory_bundle,
+                previous_question=previous_question,
+                target_block_no=0,
+            )
+            if block:
+                if str(block.get("type") or "") != "map":
+                    fail_intent = {
+                        **revise_intent,
+                        "intentType": "followup_failed",
+                        "error": "地图图层仅支持地图展示",
+                    }
+                    fail_block = _make_text_block(
+                        "修改失败",
+                        "地图图层仅支持以地图方式展示，原图层保持不变。请换一种地图展示要求再试。",
+                        query,
+                        fail_intent,
+                    )
+                    return fail_block, fail_intent
+                block_intent = dict(block.get("intent") or revise_intent)
+                block_intent.update({
+                    "intentType": "followup_block",
+                    "targetBlockId": target_id,
+                    "inheritedFromBlockId": target_id,
+                    "targetLayerId": target_layer_id,
+                    "targetLayerNo": target_layer_no,
+                })
+                block["intent"] = block_intent
+                logger.info(
+                    "专题地图图层修订成功: session=%s, blockId=%s, layerId=%s, layerNo=%s",
+                    session_id, target_id, target_layer_id, target_layer_no,
+                )
+                return block, block_intent
+            fail_intent = {**revise_intent, "intentType": "followup_failed", "error": err or ""}
+            fail_block = _make_text_block(
+                "修改失败",
+                f"修改地图图层失败：{err or '未能根据当前提问重新生成查询'}。原图层保持不变，可换种说法再试。",
+                query,
+                fail_intent,
+            )
+            return fail_block, fail_intent
+
+        # 普通看板卡片修订：只允许落在主看板可见卡片上
+        if explicit_no is not None:
+            if 1 <= explicit_no <= len(visible_list):
+                target_block = visible_list[explicit_no - 1]
                 target_no = explicit_no
                 router_pick = str(router_intent.block_id or "")
                 if router_pick and router_pick != str(target_block.get("id") or ""):
@@ -1554,36 +1778,36 @@ def _generate(
                 }
                 logger.info(
                     "专题修订编号越界，不执行查询: session=%s, blockNo=%s, cardCount=%s",
-                    session_id, explicit_no, len(block_list),
+                    session_id, explicit_no, len(visible_list),
                 )
-                text = f"当前会话只有 {len(block_list)} 张卡片，没有第 {explicit_no} 张。请核对卡片编号后再试。"
+                text = f"当前会话只有 {len(visible_list)} 张卡片，没有第 {explicit_no} 张。请核对卡片编号后再试。"
                 block = _make_text_block("卡片编号不存在", text, query, intent)
                 return block, intent
         if target_block is None:
             pick_id = str(router_intent.block_id or "").strip()
             if pick_id:
                 matched_idx = next(
-                    (idx for idx, b in enumerate(block_list) if str(b.get("id") or "") == pick_id),
+                    (idx for idx, b in enumerate(visible_list) if str(b.get("id") or "") == pick_id),
                     None,
                 )
                 if matched_idx is not None:
-                    target_block = block_list[matched_idx]
+                    target_block = visible_list[matched_idx]
                     target_no = matched_idx + 1
                 elif previous_block is not None and pick_id != str(previous_block.get("id") or ""):
                     logger.warning(
-                        "专题修订 blockId 不在会话卡片中，回落上一板块: session=%s, modelBlockId=%s",
+                        "专题修订 blockId 不在会话可见卡片中，回落上一板块: session=%s, modelBlockId=%s",
                         session_id, pick_id,
                     )
-            if target_block is None and previous_block is not None:
+            if target_block is None and previous_block is not None and str(previous_block.get("type") or "") != "map":
                 target_block = previous_block
                 fallback_id = str(previous_block.get("id") or "")
-                for idx, b in enumerate(block_list):
+                for idx, b in enumerate(visible_list):
                     if str(b.get("id") or "") == fallback_id:
                         target_no = idx + 1
                         break
-            if target_block is None and block_list:
-                target_block = block_list[-1]
-                target_no = len(block_list)
+            if target_block is None and visible_list:
+                target_block = visible_list[-1]
+                target_no = len(visible_list)
         if target_block is None:
             intent = {**base_intent, "intentType": "clarify", "routePlan": rt_plan}
             block = _make_text_block("没有可修订的板块", "当前会话还没有可修改的板块，请先提问生成一个板块。", query, intent)
@@ -2198,6 +2422,26 @@ def get_conversation(conv_id: str):
     return {"success": True, "data": _load_conversation(conv_id)}
 
 
+@router.get("/conversations/{conv_id}/map")
+def get_conversation_map(conv_id: str):
+    """读取会话当前地图块（精简结构），供独立地图页打开时自动恢复已有图层。"""
+    conv = _load_conversation(conv_id)
+    map_block = _map_block_of(conv.get("blocks") or [])
+    slim_block = None
+    if isinstance(map_block, dict):
+        slim_block = slim_map_block(normalize_map_block(map_block))
+    return {
+        "success": True,
+        "serverTime": _now_iso(),
+        "data": {
+            "convId": conv_id,
+            "databaseId": str(conv.get("databaseId") or ""),
+            "databaseName": str(conv.get("databaseName") or ""),
+            "mapBlock": slim_block,
+        },
+    }
+
+
 @router.put("/conversations/{conv_id}")
 def rename_conversation(conv_id: str, payload: ConversationRename):
     if not chat_client.update_session(conv_id, title=payload.title).get("success"):
@@ -2331,11 +2575,13 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
             None,
         )
         if block.get("type") == "map":
+            existing_map = _map_block_of(conv_blocks)
             if target_card is not None and target_card.get("type") == "map":
-                # 地图卡片修订：替换上一轮对应图层（按 query 匹配，否则最后一层），不新增图层
-                layers = [item for item in (target_card.get("layers") or []) if isinstance(item, dict)]
-                target_layer_id = ""
-                if layers:
+                # 地图图层修订：按目标图层 id 精确替换，其他图层保持不变
+                normalized_target = normalize_map_block(target_card)
+                layers = [item for item in (normalized_target.get("layers") or []) if isinstance(item, dict)]
+                target_layer_id = str(intent.get("targetLayerId") or "").strip()
+                if not target_layer_id and layers:
                     matched = next(
                         (item for item in layers
                          if previous_question
@@ -2352,43 +2598,15 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
                 merged_snapshot = merged_map
                 merged_snapshot_id = revision_target_id
                 revision_applied = True
-                reply = f"已更新地图卡片图层：{layer.get('name') or '地图图层'}"
+                reply = f"已更新地图图层：{layer.get('name') or '地图图层'}"
                 logger.info(
                     "专题地图图层修订: session=%s, target=%s, layerId=%s, totalLayers=%s",
                     conv_id, revision_target_id, target_layer_id, len(merged_map.get("layers") or []),
                 )
-            elif target_card is not None:
-                # 非地图卡片修订为地图：会话已有其他地图卡片时不允许出现第二张地图卡片
-                other_map = next(
-                    (b for b in conv_blocks
-                     if b.get("type") == "map" and str(b.get("id") or "") != revision_target_id),
-                    None,
-                )
-                if other_map is not None:
-                    fail_intent = {**intent, "intentType": "clarify"}
-                    block = _make_text_block(
-                        "无法切换为地图",
-                        "当前会话已存在地图卡片，请改用新提问在该地图卡片上叠加图层。",
-                        payload.query,
-                        fail_intent,
-                    )
-                    intent = fail_intent
-                    stored_block = block
-                    response_block = block
-                    reply = str(block.get("text") or "")
-                    revision_applied = False
-                    is_revision_intent = False
-                else:
-                    block["id"] = revision_target_id
-                    stored_block = block
-                    response_block = block
-                    revision_applied = True
-                    reply = f"已更新卡片：{block.get('title') or '分析卡片'}"
             else:
-                # 目标卡片已被删除：按新建地图处理，有地图则叠层，否则保留当前地图卡片
-                existing_map = next((b for b in conv_blocks if b.get("type") == "map"), None)
-                if existing_map:
-                    layer = make_layer_from_block(block, name=str(block.get("title") or ""))
+                # 非地图卡片改为地图：原图表保持不变，结果追加为地图页新图层
+                layer = make_layer_from_block(block, name=str(block.get("title") or ""))
+                if existing_map is not None:
                     merged_map = append_layer_to_map(existing_map, layer)
                     stored_block = make_map_layer_delta(
                         str(existing_map.get("id") or ""), layer, title=str(block.get("title") or ""),
@@ -2396,7 +2614,28 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
                     response_block = merged_map
                     merged_snapshot = merged_map
                     merged_snapshot_id = str(existing_map.get("id") or "")
-                    reply = f"已在地图卡片上叠加图层：{layer.get('name') or '地图图层'}"
+                    reply = f"已在地图页面添加图层：{layer.get('name') or '地图图层'}（原卡片保持不变）"
+                else:
+                    new_map_block = map_block_from_layer(
+                        layer,
+                        block_id=f"blk_{uuid.uuid4().hex[:8]}",
+                        title=str(block.get("title") or "地图"),
+                    )
+                    stored_block = new_map_block
+                    response_block = new_map_block
+                    reply = f"已在地图页面添加图层：{layer.get('name') or '地图图层'}（原卡片保持不变）"
+                # 原卡片未被修改：不清空其覆盖，不标记 revision_applied
+                revision_applied = False
+                is_revision_intent = False
+                intent = {
+                    **intent,
+                    "intentType": "new_block",
+                    "originalRevisionTargetId": revision_target_id,
+                }
+                logger.info(
+                    "非地图卡片改地图已转为地图图层: session=%s, originalTarget=%s, layer=%s",
+                    conv_id, revision_target_id, layer.get("name"),
+                )
         else:
             # 普通看板卡片修订：沿用目标卡片 id 原地替换
             if block.get("id") != revision_target_id:
@@ -2406,8 +2645,8 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
             revision_applied = True
             reply = f"已更新卡片：{block.get('title') or '分析卡片'}"
     elif isinstance(block, dict) and block.get("type") == "map":
-        # 新地图提问：已有地图卡片则只追加图层，不再新增地图卡片
-        existing_map = next((b for b in conv_blocks if b.get("type") == "map"), None)
+        # 新地图提问：一个问题对应一个图层，已有地图块则追加新图层
+        existing_map = _map_block_of(conv_blocks)
         if existing_map:
             layer = make_layer_from_block(block, name=str(block.get("title") or ""))
             merged_map = append_layer_to_map(existing_map, layer)
@@ -2417,12 +2656,19 @@ async def ask_in_conversation(conv_id: str, payload: AskRequest):
             response_block = merged_map
             merged_snapshot = merged_map
             merged_snapshot_id = str(existing_map.get("id") or "")
-            reply = f"已在地图卡片上叠加图层：{layer.get('name') or '地图图层'}"
+            reply = f"已在地图页面添加图层：{layer.get('name') or '地图图层'}"
             logger.info(
                 "专题地图图层合并: session=%s, target=%s, layer=%s, totalLayers=%s",
                 conv_id, existing_map.get("id"), layer.get("name"),
                 len(merged_map.get("layers") or []),
             )
+        else:
+            normalized_block = normalize_map_block(block)
+            response_block = normalized_block
+            stored_block = normalized_block
+            first_layers = [item for item in (normalized_block.get("layers") or []) if isinstance(item, dict)]
+            first_layer_name = str((first_layers[0] if first_layers else {}).get("name") or normalized_block.get("title") or "地图图层")
+            reply = f"已在地图页面添加图层：{first_layer_name}"
 
     meta_payload = {
         # 地图板块落库前去掉顶层重复平铺要素，加载时按图层重建，避免 metadata 双份存储

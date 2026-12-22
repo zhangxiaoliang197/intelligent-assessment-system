@@ -161,7 +161,7 @@ def normalize_generated_result(
                 geo["title"] = title or geo.get("title") or ""
                 geo.update(truncation_meta)
                 return geo
-        # 拿不到坐标时降级为表格明细，避免地图卡片刷新后空白
+        # 拿不到坐标时降级为表格明细，避免地图图层刷新后空白
         return {
             "ok": True,
             "rows": normalized_rows,

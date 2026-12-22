@@ -27,7 +27,7 @@
               />
             </el-select>
             <el-button size="small" @click="openHistory">历史专题</el-button>
-            <el-button size="small" type="primary" :loading="savingTopic" :disabled="!blocks.length" @click="saveTopic">保存专题</el-button>
+            <el-button size="small" type="primary" :loading="savingTopic" :disabled="!boardBlocks.length" @click="saveTopic">保存专题</el-button>
           </div>
         </div>
 
@@ -105,17 +105,36 @@
       <!-- 右侧：实时预览 dashboard -->
       <main class="topic-main">
         <div class="main-head">
-          <span class="main-title">{{ topicTitle || '可视化预览' }}</span>
+          <div class="main-title-wrap">
+            <span class="main-title">{{ topicTitle || '可视化预览' }}</span>
+            <!-- 地图入口：标题（新建会话时显示「新对话」）右侧紧邻地图符号，点击打开全新全屏地图页 -->
+            <el-button
+              class="map-entry-btn"
+              size="small"
+              text
+              :disabled="!canOpenMap"
+              :title="mapEntryTitle"
+              aria-label="打开专题地图"
+              @click="openTopicMap"
+            >
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2Z" />
+                <path d="M9 4v14" />
+                <path d="M15 6v14" />
+              </svg>
+            </el-button>
+          </div>
           <div class="main-head-right">
             <span v-if="lastUpdated" class="main-meta">更新于 {{ lastUpdated }}</span>
-            <el-button size="small" :loading="refreshing" :disabled="!blocks.length" @click="refreshNow">刷新</el-button>
-            <span class="main-meta">{{ blocks.length }} 个板块</span>
+            <el-button size="small" :loading="refreshing" :disabled="!boardBlocks.length" @click="refreshNow">刷新</el-button>
+            <span class="main-meta">{{ boardBlocks.length }} 个板块</span>
           </div>
         </div>
         <TopicBoard
-          :blocks="blocks"
+          :blocks="boardBlocks"
           :highlight-id="highlightBlockId"
           :show-source="false"
+          :normalize-half-width="hasHiddenMapBlock"
           @remove="removeBlock"
           @layout-change="onLayoutChange"
           @open-detail="openBlockDetail"
@@ -153,8 +172,8 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { DataAnalysis } from '@element-plus/icons-vue'
 import Layout from '@/components/Layout.vue'
@@ -163,8 +182,10 @@ import TopicBoard from '@/components/evaluation/TopicBoard.vue'
 import BlockDetailDialog from '@/components/evaluation/BlockDetailDialog.vue'
 import { useTopicAutoRefresh } from '@/composables/useTopicAutoRefresh'
 import api from '@/services/api'
+import { publishTopicMapMessage, subscribeTopicMapMessages, type TopicMapMessage } from '@/utils/topicMapChannel'
 
 const route = useRoute()
+const router = useRouter()
 
 const input = ref('')
 const generating = ref(false)
@@ -198,6 +219,15 @@ const currentConvId = ref('')
 const dataSources = ref<Array<any>>([])
 const selectedDataSourceId = ref('')
 const selectedDataSourceName = ref('')
+// 右侧看板只展示非地图卡片；地图块独立到全新标签页地图页展示，仍保留在 blocks 中用于同步与恢复
+const boardBlocks = computed(() => blocks.value.filter((b: any) => b && String(b.type || '') !== 'map'))
+const hasHiddenMapBlock = computed(() => blocks.value.some((b: any) => b && String(b.type || '') === 'map'))
+const canOpenMap = computed(() => !viewingTopic.value && !!currentConvId.value)
+const mapEntryTitle = computed(() => {
+  if (viewingTopic.value) return '历史专题暂不支持地图页'
+  if (!currentConvId.value) return '请先进入一个对话'
+  return '打开专题地图（新标签页）'
+})
 // 本轮被原地更新的卡片 id：用于触发高亮与滚动定位反馈
 const highlightBlockId = ref('')
 let highlightTimer: ReturnType<typeof setTimeout> | null = null
@@ -212,6 +242,37 @@ function flashUpdatedBlock(blockId: string, scroll = true) {
     const el = document.querySelector(`.topic-block[data-block-id="${blockId}"]`) as HTMLElement | null
     el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   })
+}
+
+/** 打开独立全屏地图页（全新浏览器标签页），按当前会话 id 绑定并自动恢复已有图层。 */
+function openTopicMap() {
+  if (!canOpenMap.value) {
+    ElMessage.warning(mapEntryTitle.value)
+    return
+  }
+  const href = router.resolve({ name: 'TopicMap', query: { convId: currentConvId.value } }).href
+  const opened = window.open(href, '_blank')
+  if (!opened) {
+    ElMessage.warning('浏览器拦截了新窗口，请允许本站弹出窗口后重试')
+  }
+}
+
+/** 把当前会话地图块（或空状态）推送到同源地图标签页。 */
+function publishCurrentMapState() {
+  if (!currentConvId.value) return
+  const mapBlock = blocks.value.find((b: any) => b && String(b.type || '') === 'map') || null
+  publishTopicMapMessage({
+    type: 'map-state',
+    source: 'main',
+    convId: currentConvId.value,
+    mapBlock,
+  })
+}
+
+/** 通知指定会话的地图页清空图层回到默认地图。 */
+function publishMapClear(convId: string) {
+  if (!convId) return
+  publishTopicMapMessage({ type: 'map-clear', source: 'main', convId })
 }
 
 /** 当前查看范围：历史专题模式或会话模式；用于给刷新请求打标并丢弃过期响应。 */
@@ -261,7 +322,8 @@ const { refreshNow, lastUpdated, refreshing } = useTopicAutoRefresh({
         return api.post(`/topic/conversations/${currentConvId.value}/refresh`, { blockIds, knownHashes }, { timeout: TOPIC_API_TIMEOUT_MS })
             .then((res: any) => ({ ...(res || {}), __scope: scope }))
     },
-    getBlocks: () => blocks.value,
+    // 地图块刷新由独立地图页负责，主页面只刷新右侧看板非地图卡片
+    getBlocks: () => boardBlocks.value,
     applyResult: applyRefreshResult,
 })
 
@@ -319,9 +381,33 @@ function onLayoutChange(layout: Array<{ i: string; x: number; y: number; w: numb
     layoutSaveTimer = setTimeout(() => { persistLayout(layouts) }, 400)
 }
 
+let mapChannelUnsubscribe: (() => void) | null = null
+
+/** 接收地图页刷新/保存 SQL 后回传的最新地图块，保持主页面隐藏地图块与专题保存内容一致。 */
+function onMapChannelMessage(message: TopicMapMessage) {
+    if (!message || message.source !== 'map') return
+    if (!currentConvId.value || String(message.convId || '') !== currentConvId.value) return
+    if (message.type !== 'map-state' || !message.mapBlock) return
+    const nextBlock = message.mapBlock
+    const idx = blocks.value.findIndex((b: any) => b && String(b.type || '') === 'map')
+    if (idx >= 0) {
+        blocks.value.splice(idx, 1, { ...nextBlock, layout: nextBlock.layout || blocks.value[idx].layout })
+    } else {
+        blocks.value.push(nextBlock)
+    }
+}
+
+onMounted(() => {
+    mapChannelUnsubscribe = subscribeTopicMapMessages(onMapChannelMessage)
+})
+
 onBeforeUnmount(() => {
     if (layoutSaveTimer) clearTimeout(layoutSaveTimer)
     if (highlightTimer) clearTimeout(highlightTimer)
+    if (mapChannelUnsubscribe) {
+        mapChannelUnsubscribe()
+        mapChannelUnsubscribe = null
+    }
 })
 
 async function loadDataSources() {
@@ -411,10 +497,14 @@ async function sendQuestion(q: string) {
         if (existIdx >= 0) {
           const oldBlock = blocks.value[existIdx]
           blocks.value.splice(existIdx, 1, { ...block, layout: block.layout || oldBlock.layout })
-          // 原地更新已有卡片后高亮提示，地图卡片固定在右半屏无需滚动
+          // 原地更新已有卡片后高亮提示，地图块不在主看板内无需滚动定位
           flashUpdatedBlock(String(block.id), oldBlock.type !== 'map' && block.type !== 'map')
         } else {
           blocks.value.push(block)
+        }
+        // 地图提问/修订：更新隐藏地图块后立即推送到独立地图页
+        if (String(block.type || '') === 'map') {
+          publishCurrentMapState()
         }
         if (!topicTitle.value) {
           // 优先使用后端路由纠正后的标题或卡片标题，其次原始问题，按配置长度截断
@@ -545,6 +635,8 @@ async function switchConversation(id: string) {
       selectedDataSourceName.value = data.databaseName || ''
     }
     scrollChat()
+    // 已打开的同会话地图页同步当前已有图层（新开地图页由接口自行恢复）
+    if (hasHiddenMapBlock.value) publishCurrentMapState()
     nextTick(() => refreshNow())
   } catch {
     ElMessage.warning('对话加载失败')
@@ -558,8 +650,10 @@ async function removeConversation() {
   } catch (e) {
     return // 用户取消
   }
+  const removedConvId = currentConvId.value
   try {
-    await api.delete(`/topic/conversations/${currentConvId.value}`)
+    await api.delete(`/topic/conversations/${removedConvId}`)
+    publishMapClear(removedConvId)
     ElMessage.success('对话已删除')
     currentConvId.value = ''
     messages.value = []
@@ -596,7 +690,8 @@ async function removeBlock(id: string) {
 }
 
 async function saveTopic() {
-  if (!blocks.value.length || savingTopic.value) return
+  // 保存专题不包含独立地图页的地图块（旧地图卡片记录已删除，TopicView 不再展示地图卡片）
+  if (!boardBlocks.value.length || savingTopic.value) return
   // 保存前让用户自定义专题名称，取消则不保存
   let customTitle = ''
   try {
@@ -624,7 +719,7 @@ async function saveTopic() {
       title: customTitle,
       databaseId: selectedDataSourceId.value,
       databaseName: selectedDataSourceName.value,
-      blocks: blocks.value
+      blocks: boardBlocks.value
     })
     const id = res?.id
     if (id) {
@@ -780,7 +875,11 @@ onMounted(async () => {
 /* 右侧看板去掉自带底色与网格，直接透出专题定制整页背景图 */
 .topic-main :deep(.topic-board.theme-light) { background: transparent; }
 .main-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
-.main-title { display: flex; align-items: center; gap: 6px; font-size: 15px; font-weight: 600; color: #24303C; }
+.main-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.main-title { display: flex; align-items: center; gap: 6px; font-size: 15px; font-weight: 600; color: #24303C; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.map-entry-btn { width: 26px; height: 26px; padding: 0; color: #0C6CA8; border: 1px solid #CFE3FA; border-radius: 7px; background: #F7FBFF; }
+.map-entry-btn:hover:not(.is-disabled) { color: #0C84F0; border-color: #6CCCFC; background: #EEF7FF; }
+.map-entry-btn.is-disabled { color: #B7C3D2; border-color: #E2ECF7; background: #F7FAFF; cursor: not-allowed; }
 /* 标题前蓝色双箭头装饰，对齐参考图卡片标题风格 */
 .main-title::before { content: '»'; color: #0C84F0; font-weight: 700; letter-spacing: -1px; }
 .main-meta { font-size: 12px; color: #8C9AAE; }

@@ -215,6 +215,10 @@
           "enum": ["id", "name", "time", "lng", "lat", "radius", "seq", "measure", "dimension",
                    "faction", "status", "altitude", "speed", "heading", "path"]
         },
+        "identity": {
+          "description": "界面身份（人工标注展示用，不参与机器语义判定；机器语义仍以 role 为准）",
+          "enum": ["id", "name", "measure", "location", "time", "type", "other"]
+        },
         "radiusKind": {
           "description": "半径类型：strike=打击范围，recon=侦察/探测范围（仅 role=radius 时有意义）",
           "enum": ["strike", "recon"]

@@ -310,7 +310,7 @@ def project_topic_cards(
 ) -> list[dict[str, Any]]:
     """把会话可见卡片投影为带稳定编号的紧凑目录，供路由按编号/标题选择修订目标。
 
-    编号按卡片列表顺序从 1 开始（含地图卡片），与前端徽标同源；
+    编号只覆盖主看板可见卡片（地图块已独立到地图页，不参与卡片编号），与前端徽标同源；
     超出数量上限的卡片被裁剪并记录日志，不改变已保留卡片的编号。
     """
     try:
@@ -322,7 +322,10 @@ def project_topic_cards(
         max_count = 60 if max_count is None else max_count
         marker = "…（已截断）"
     max_count = max(1, int(max_count))
-    items = [b for b in (blocks or []) if isinstance(b, dict)]
+    items = [
+        b for b in (blocks or [])
+        if isinstance(b, dict) and str(b.get("type") or "") != "map"
+    ]
     if len(items) > max_count:
         logger.info("专题路由卡片目录已截断: 总数=%s, 上限=%s", len(items), max_count)
     catalog: list[dict[str, Any]] = []

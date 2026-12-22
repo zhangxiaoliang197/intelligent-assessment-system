@@ -48,6 +48,14 @@ public class FieldAnnotation {
     @Column(name = "data_category", length = 100)
     private String dataCategory;
 
+    /** 取值范围（人工覆盖值；为空表示使用实时采样结果展示）。 */
+    @Column(name = "value_range", columnDefinition = "text")
+    private String valueRange;
+
+    /** 数据示例（人工覆盖值；为空表示使用实时采样结果展示）。 */
+    @Column(name = "data_sample", columnDefinition = "text")
+    private String dataSample;
+
     /**
      * 字段级领域语义（JSON 文本）。
      *
@@ -100,6 +108,10 @@ public class FieldAnnotation {
     public void setMeaningSource(String meaningSource) { this.meaningSource = meaningSource; }
     public String getDataCategory() { return dataCategory; }
     public void setDataCategory(String dataCategory) { this.dataCategory = dataCategory; }
+    public String getValueRange() { return valueRange; }
+    public void setValueRange(String valueRange) { this.valueRange = valueRange; }
+    public String getDataSample() { return dataSample; }
+    public void setDataSample(String dataSample) { this.dataSample = dataSample; }
     public String getSemanticJson() { return semanticJson; }
     public void setSemanticJson(String semanticJson) { this.semanticJson = semanticJson; }
     public LocalDateTime getCreateTime() { return createTime; }

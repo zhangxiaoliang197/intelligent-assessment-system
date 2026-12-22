@@ -89,6 +89,10 @@ public class AdminController {
     @Autowired
     private com.assessment.admin.service.AnnotationDraftService annotationDraftService;
 
+    /** 注解界面的列画像采样（取值范围/数据示例，只读展示）。 */
+    @Autowired
+    private com.assessment.admin.service.ColumnProfileService columnProfileService;
+
     /** Excel 导入的字段翻译：仅用于 LLM 元数据兜底，不覆盖人工注解。 */
     @Autowired
     private com.assessment.admin.repository.TextTranslationRepository textTranslationRepo;
@@ -1030,6 +1034,22 @@ public class AdminController {
         return readTableColumns(optDb.get(), ds.getTableName());
     }
 
+    /**
+     * 读取数据集的列画像（取值范围 + 数据示例），用于注解界面展示。
+     *
+     * <p>只读采样，不落库；读不到或单列失败时返回空画像，不阻断注解流程。</p>
+     */
+    @GetMapping("/dataset/{datasetId}/column-profile")
+    public ResponseEntity<Map<String, Object>> getColumnProfile(@PathVariable String datasetId) {
+        Optional<Dataset> optDs = datasetRepo.findById(datasetId);
+        if (optDs.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "数据集不存在"));
+        }
+        Dataset ds = optDs.get();
+        List<Map<String, Object>> columns = readStructureColumns(ds);
+        return ResponseEntity.ok(columnProfileService.profile(datasetId, columns));
+    }
+
     private ResponseEntity<Map<String, Object>> readTableColumns(DatabaseConfig dbConfig, String tableName) {
         if (!isSafeMetadataTableName(tableName)) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", "数据集表名为空或包含不支持的字符"));
@@ -1426,8 +1446,10 @@ public class AdminController {
             fa.setAnnotation((String) item.get("annotation"));
             fa.setBusinessMeaning((String) item.get("businessMeaning"));
             fa.setMeaningSource(normalizeMeaningSource(item.get("meaningSource"),
-                    (String) item.get("businessMeaning")));
+                    (String) item.get("businessMeaning"), item.containsKey("meaningSource")));
             fa.setDataCategory((String) item.get("dataCategory"));
+            fa.setValueRange(Objects.toString(item.get("valueRange"), ""));
+            fa.setDataSample(Objects.toString(item.get("dataSample"), ""));
             fa.setSemanticJson(Objects.toString(item.get("semanticJson"), null));
             fieldAnnotationRepo.save(fa);
         }
@@ -1502,6 +1524,9 @@ public class AdminController {
         }
 
         ds.setSemanticJson(semantic == null || semantic.isBlank() ? null : semantic);
+        // 前端保存数据集语义后，按最新字段身份同步派生键（时间列/主坐标/拆分键），
+        // 避免隐藏项残留旧值覆盖字段身份修改。
+        autoFillDatasetSemantic(ds, fieldAnnotationRepo.findByDatasetId(datasetId));
         if (check.isStructureChecked()) {
             ds.setAnnotationValidatedAt(java.time.LocalDateTime.now());
             ds.setAnnotationStructureFingerprint(check.getStructureFingerprint());
@@ -1745,6 +1770,8 @@ public class AdminController {
         if (body.containsKey("annotation")) fa.setAnnotation((String) body.get("annotation"));
         if (body.containsKey("businessMeaning")) fa.setBusinessMeaning((String) body.get("businessMeaning"));
         if (body.containsKey("dataCategory")) fa.setDataCategory((String) body.get("dataCategory"));
+        if (body.containsKey("valueRange")) fa.setValueRange(Objects.toString(body.get("valueRange"), ""));
+        if (body.containsKey("dataSample")) fa.setDataSample(Objects.toString(body.get("dataSample"), ""));
         if (body.containsKey("semanticJson")) {
             String semantic = Objects.toString(body.get("semanticJson"), null);
             if (!semanticSchemaValidator.isAvailable()) {
@@ -2191,24 +2218,38 @@ public class AdminController {
     }
 
     /**
-     * 归一化字段含义来源：只接受 manual / excel / ai；
-     * 未提供时，有含义按 manual 处理，无含义留空。
+     * 归一化字段来源：只接受 manual / excel / ai / 空。
+     *
+     * <p>显式传入空串时保留“未标注”（来源为空的旧字段升级后仍显示未标注）；
+     * 未传该字段的旧调用方沿用历史口径：有含义按 manual，无含义留空。</p>
      */
-    private String normalizeMeaningSource(Object raw, String meaning) {
+    private String normalizeMeaningSource(Object raw, String meaning, boolean provided) {
         String value = Objects.toString(raw, "").trim().toLowerCase(Locale.ROOT);
         if ("manual".equals(value) || "excel".equals(value) || "ai".equals(value)) {
             return value;
         }
+        if (provided) {
+            return "";
+        }
         return meaning == null || meaning.isBlank() ? "" : "manual";
     }
 
+    /** 兼容旧签名：调用方未显式传入来源时按历史口径推断。 */
+    private String normalizeMeaningSource(Object raw, String meaning) {
+        return normalizeMeaningSource(raw, meaning, false);
+    }
+
     /**
-     * 用字段角色自动补齐数据集级语义（不覆盖已有值）。
+     * 用字段角色自动补齐并同步数据集级语义（不覆盖仍有效的人工配置）。
      *
-     * <p>只填空缺项：`role=lng/lat` → geometry，`role=time` → eventTimeColumn，
+     * <p>补齐：`role=lng/lat` → geometry，`role=time` → eventTimeColumn，
      * `role=id`（或 name）→ trackGroupKey，`role=radius` → geometry.radiusColumn。
-     * 补齐后运行期走第一优先级，不再依赖列名启发式；补齐结果先过语义 schema 校验，
-     * 不合法则跳过，绝不写入半成品。</p>
+     * 同步：当已配置的派生列角色仍有效时保留（保护多坐标组人工指定的主坐标对）；
+     * 当角色被改成其它身份（角色非空且不再匹配）时，按新角色重新推导或清空，
+     * 避免旧配置继续优先生效导致“字段身份改了但页面不生效”。</p>
+     *
+     * <p>角色为空的历史数据视为未声明，不主动清除其人工配置。补齐结果先过语义
+     * schema 校验，不合法则跳过，绝不写入半成品。</p>
      */
     private void autoFillDatasetSemantic(Dataset ds, List<FieldAnnotation> fields) {
         if (ds == null || fields == null || fields.isEmpty()) {
@@ -2216,6 +2257,7 @@ public class AdminController {
         }
         com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
         Map<String, String> roleColumn = new LinkedHashMap<>();
+        Map<String, String> roleByColumn = new LinkedHashMap<>();
         List<String> lngCols = new ArrayList<>();
         List<String> latCols = new ArrayList<>();
         for (FieldAnnotation fa : fields) {
@@ -2230,6 +2272,7 @@ public class AdminController {
             if (role.isEmpty() || fa.getColumnName() == null) {
                 continue;
             }
+            roleByColumn.put(fa.getColumnName().toLowerCase(Locale.ROOT), role);
             // lng/lat 允许多组：先全部收集，再按列名前缀配对取主坐标对
             if ("lng".equals(role)) {
                 lngCols.add(fa.getColumnName());
@@ -2265,9 +2308,10 @@ public class AdminController {
         String time = roleColumn.get("time");
         String group = roleColumn.containsKey("id") ? roleColumn.get("id") : roleColumn.get("name");
         String radius = roleColumn.get("radius");
-        if (lng == null && lat == null && time == null && group == null && radius == null) {
-            return;
-        }
+        // 只要表里存在任意字段角色，就视为已进入“角色驱动”模式；此时派生键引用的列
+        // 若角色为空或不再匹配，同样视为失效（支持用户把身份改成“其它/未设置”）。
+        // 表内完全没有角色时保留历史人工配置，不误清老数据。
+        boolean roleDriven = !roleByColumn.isEmpty();
 
         com.fasterxml.jackson.databind.node.ObjectNode root;
         try {
@@ -2282,8 +2326,42 @@ public class AdminController {
         }
 
         boolean changed = false;
-        boolean hasGeometry = root.has("geometry") && !root.get("geometry").isNull();
-        if (!hasGeometry && lng != null && lat != null) {
+
+        // ── 坐标：保留仍有效的当前主坐标对；角色被改成其它身份时重新推导或清除 ──
+        boolean hasGeometry = root.has("geometry") && root.get("geometry").isObject();
+        if (hasGeometry) {
+            com.fasterxml.jackson.databind.node.ObjectNode geometry =
+                    (com.fasterxml.jackson.databind.node.ObjectNode) root.get("geometry");
+            String curLng = geometry.path("lngColumn").asText("");
+            String curLat = geometry.path("latColumn").asText("");
+            String curLngRole = roleOfColumn(roleByColumn, curLng);
+            String curLatRole = roleOfColumn(roleByColumn, curLat);
+            boolean lngContradicts = !curLng.isEmpty() && roleDriven && !"lng".equals(curLngRole);
+            boolean latContradicts = !curLat.isEmpty() && roleDriven && !"lat".equals(curLatRole);
+            if (lngContradicts || latContradicts || curLng.isEmpty() || curLat.isEmpty()) {
+                if (lng != null && lat != null) {
+                    geometry.put("lngColumn", lng);
+                    geometry.put("latColumn", lat);
+                } else {
+                    root.remove("geometry");
+                }
+                changed = true;
+            } else {
+                String curRadius = geometry.path("radiusColumn").asText("");
+                String curRadiusRole = roleOfColumn(roleByColumn, curRadius);
+                if (!curRadius.isEmpty() && roleDriven && !"radius".equals(curRadiusRole)) {
+                    if (radius != null) {
+                        geometry.put("radiusColumn", radius);
+                    } else {
+                        geometry.remove("radiusColumn");
+                    }
+                    changed = true;
+                } else if (curRadius.isEmpty() && radius != null) {
+                    geometry.put("radiusColumn", radius);
+                    changed = true;
+                }
+            }
+        } else if (lng != null && lat != null) {
             com.fasterxml.jackson.databind.node.ObjectNode geometry = root.putObject("geometry");
             geometry.put("lngColumn", lng);
             geometry.put("latColumn", lat);
@@ -2292,20 +2370,48 @@ public class AdminController {
             }
             changed = true;
         }
-        boolean hasTime = root.has("eventTimeColumn")
-                && !root.get("eventTimeColumn").asText("").isBlank();
-        if (!hasTime && time != null) {
+
+        // ── 事件时间列 ──
+        String curTime = root.path("eventTimeColumn").asText("").trim();
+        if (!curTime.isEmpty()) {
+            String curTimeRole = roleOfColumn(roleByColumn, curTime);
+            if (roleDriven && !"time".equals(curTimeRole)) {
+                if (time != null) {
+                    root.put("eventTimeColumn", time);
+                } else {
+                    root.remove("eventTimeColumn");
+                }
+                changed = true;
+            }
+        } else if (time != null) {
             root.put("eventTimeColumn", time);
             changed = true;
         }
+
+        // ── 航迹拆分键 ──
         boolean hasGroup = root.has("trackGroupKey")
                 && root.get("trackGroupKey").isArray()
                 && !root.get("trackGroupKey").isEmpty();
-        if (!hasGroup && group != null) {
+        if (hasGroup) {
+            String curGroup = root.get("trackGroupKey").get(0).asText("");
+            String curGroupRole = roleOfColumn(roleByColumn, curGroup);
+            boolean groupContradicts = roleDriven
+                    && !"id".equals(curGroupRole) && !"name".equals(curGroupRole);
+            if (groupContradicts) {
+                if (group != null) {
+                    com.fasterxml.jackson.databind.node.ArrayNode arr = root.putArray("trackGroupKey");
+                    arr.add(group);
+                } else {
+                    root.remove("trackGroupKey");
+                }
+                changed = true;
+            }
+        } else if (group != null) {
             com.fasterxml.jackson.databind.node.ArrayNode arr = root.putArray("trackGroupKey");
             arr.add(group);
             changed = true;
         }
+
         if (!changed) {
             return;
         }
@@ -2323,8 +2429,16 @@ public class AdminController {
         }
         ds.setSemanticJson(merged);
         datasetRepo.save(ds);
-        logger.info("已按字段角色自动补齐数据集语义 dataset={}（坐标={}/{}，时间={}，分组={}）",
+        logger.info("已按字段角色同步数据集语义 dataset={}（坐标={}/{}，时间={}，分组={}）",
                 ds.getId(), lng, lat, time, group);
+    }
+
+    /** 取字段角色（列名大小写不敏感；未声明或列不在表内返回空串）。 */
+    private String roleOfColumn(Map<String, String> roleByColumn, String column) {
+        if (column == null || column.isBlank()) {
+            return "";
+        }
+        return roleByColumn.getOrDefault(column.trim().toLowerCase(Locale.ROOT), "");
     }
 
     /**

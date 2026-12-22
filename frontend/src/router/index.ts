@@ -17,6 +17,7 @@ import SituationPageDialog from '@/pages/SituationPageDialog.vue'
 import OntologyDetail from '@/pages/OntologyDetail.vue'
 import TopicCustomize from '@/pages/TopicCustomize.vue'
 import TopicView from '@/pages/TopicView.vue'
+import TopicMapPage from '@/pages/TopicMapPage.vue'
 import UnifiedChat from '@/pages/UnifiedChat.vue'
 
 const routes: Array<RouteRecordRaw> = [
@@ -120,6 +121,13 @@ const routes: Array<RouteRecordRaw> = [
     name: 'TopicView',
     component: TopicView,
     meta: { title: '专题查看' }
+  },
+  {
+    // 专题独立全屏地图页（新标签页打开，按 convId 同步当前会话地图图层）
+    path: '/topic/map',
+    name: 'TopicMap',
+    component: TopicMapPage,
+    meta: { title: '专题地图' }
   },
   {
     // 统一问答：一个入口覆盖知识问答/指标分析/评估分析所有场景

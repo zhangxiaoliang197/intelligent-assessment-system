@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import copy
 import uuid
 from typing import Any
 
@@ -240,6 +241,45 @@ def make_map_layer_delta(
         "truncated": bool(layer.get("truncated")),
         "rowCount": int(layer.get("rowCount") or 0),
     }
+
+
+def find_layer_by_id(block: dict[str, Any], layer_id: str = "") -> tuple[int, dict[str, Any] | None]:
+    """在地图板块中按图层 id 查找图层，未指定或不存在时回落到最后一层。"""
+    normalized = normalize_map_block(block)
+    layers = [item for item in (normalized.get("layers") or []) if isinstance(item, dict)]
+    if not layers:
+        return -1, None
+    target = str(layer_id or "").strip()
+    if target:
+        for idx, item in enumerate(layers):
+            if str(item.get("id") or "") == target:
+                return idx, item
+    return len(layers) - 1, layers[-1]
+
+
+def layer_as_revision_block(
+    map_block: dict[str, Any],
+    layer_id: str = "",
+    layer: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """把目标图层包装成仅供修订链路使用的伪板块，确保 SQL 重算以该层自身为基线。
+
+    伪板块沿用地图块 id，但 title/querySpec/geoFields/要素数据全部取目标图层，
+    避免合并地图块顶层 querySpec 恒为首层导致修改其他图层时基线错误。
+    """
+    normalized = normalize_map_block(map_block)
+    _, target = (None, layer) if isinstance(layer, dict) else find_layer_by_id(normalized, layer_id)
+    if not isinstance(target, dict):
+        return None
+    pseudo = copy.deepcopy(target)
+    pseudo["id"] = str(normalized.get("id") or "")
+    pseudo["type"] = "map"
+    pseudo["template"] = "map"
+    pseudo["title"] = str(target.get("name") or target.get("title") or "地图图层")
+    pseudo["querySpec"] = copy.deepcopy(target.get("querySpec") or {})
+    pseudo["query"] = str(target.get("query") or "")
+    pseudo["source"] = str(target.get("source") or "")
+    return pseudo
 
 
 def map_block_from_layer(layer: dict[str, Any], block_id: str = "", title: str = "") -> dict[str, Any]:

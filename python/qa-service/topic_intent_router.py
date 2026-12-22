@@ -72,6 +72,8 @@ class TopicIntent:
     block_id: str = ""
     # 修订目标卡片在会话卡片目录中的编号（1 起），未指明或无法定位时为 None
     block_no: int | None = None
+    # 修订目标地图图层 id（来自【本会话地图图层（按编号）】目录），未指定为空字符串
+    layer_id: str = ""
     normalized_question: str = ""
     # 面向卡片展示的简短标题：纠正错别字/口误后概括主题，非看板类意图可为空
     display_title: str = ""
@@ -101,6 +103,7 @@ class TopicIntent:
             "order": self.order,
             "blockId": self.block_id,
             "blockNo": self.block_no,
+            "layerId": self.layer_id,
             "normalizedQuestion": self.normalized_question,
             "displayTitle": self.display_title,
             "needsDataSource": self.needs_datasource,
@@ -260,6 +263,10 @@ def build_topic_candidates(
                             "type": "string",
                             "description": "目标卡片 id，必须从【本会话已有卡片（按编号）】中选择，未指定或不确定时留空字符串，不得编造",
                         },
+                        "layerId": {
+                            "type": "string",
+                            "description": "修订地图图层时的目标图层 id，必须从【本会话地图图层（按编号）】中选择，未指定或不确定时留空字符串，不得编造",
+                        },
                         "side": {
                             "type": "string",
                             "description": "仅当问题明确按阵营取值筛选时填 red/blue/both，其余填 null",
@@ -359,6 +366,7 @@ def _build_system_prompt(candidates: list[Candidate], has_database: bool) -> str
         '  "order": "asc/desc 或 null",\n'
         '  "blockNo": "修订目标卡片在【本会话已有卡片（按编号）】中的编号（1 起），未指定填 null",\n'
         '  "blockId": "修订目标卡片的 id（从【本会话已有卡片（按编号）】选择），未指定填空字符串",\n'
+        '  "layerId": "修订地图图层时的目标图层 id（从【本会话地图图层（按编号）】选择），未指定填空字符串",\n'
         '  "normalizedQuestion": "结合上下文补全后的自包含中文问题",\n'
         '  "displayTitle": "不超过20字的中文卡片标题：纠正用户错别字与口误，准确概括分析主题，不带内部推理，也不包含柱状图/柱形图/饼图/折线图/雷达图/表格/地图等可视化形式词",\n'
         '  "reason": "选择依据（内部推理说明，不展示给用户）",\n'
@@ -405,7 +413,11 @@ def _build_system_prompt(candidates: list[Candidate], has_database: bool) -> str
         "普通「柱状图」「排名柱状图」仍填 bar。\n"
         "14. 层级展开：用户明确要求卡片可展开查看子级（如「可展开子类」「支持展开」「点击展开下级」「支持下钻查看明细」）时，"
         "expandable 填 true，并在 expandHint 记录希望展开的维度或子级描述；用户未明确要求展开时 expandable 填 null，"
-        "避免每张卡片都出现展开按钮。\n\n"
+        "避免每张卡片都出现展开按钮。\n"
+        "15. 地图图层修订：【本会话地图图层（按编号）】列出地图页已有图层（按编号）。用户说「修改地图第 N 个图层」"
+        "「第 N 个图层只看某类」「把地图图层改成…」等要求时，必须选择 topic_block_revise，并从地图图层目录选择对应 layerId；"
+        "只修订该图层，不得把地图图层当作普通看板卡片（【本会话已有卡片】不包含地图块），也不要填写不存在的 layerId；"
+        "用户只是新增一个位置类主题时仍选择 topic_sql_query。\n\n"
         f"候选能力：\n{catalog}"
     )
 
@@ -445,6 +457,7 @@ def _build_user_message(
     previous_block: dict[str, Any] | None,
     rule_evidence: dict[str, Any] | None = None,
     cards: list[dict[str, Any]] | None = None,
+    map_layers: list[dict[str, Any]] | None = None,
 ) -> str:
     parts: list[str] = []
     if ctx.memory_summary:
@@ -474,6 +487,14 @@ def _build_user_message(
             "【本会话已有卡片（按编号）】\n"
             + topic_config.clip_text(
                 catalog_text, int(topic_config.TOPIC_ROUTER_CARDS_MAX_CHARS), label="路由卡片目录",
+            )
+        )
+    if map_layers:
+        layer_text = json.dumps(map_layers, ensure_ascii=False)
+        parts.append(
+            "【本会话地图图层（按编号）】\n"
+            + topic_config.clip_text(
+                layer_text, int(topic_config.TOPIC_ROUTER_CARDS_MAX_CHARS), label="路由地图图层目录",
             )
         )
     if previous_block:
@@ -556,9 +577,11 @@ def _parse_clarify_options(raw: Any) -> list[dict[str, str]]:
 
 
 def _parse_plan(raw: str, candidates: list[Candidate], previous_block: dict[str, Any] | None,
-                question: str, cards: list[dict[str, Any]] | None = None) -> tuple[TopicIntent | None, list[str]]:
+                question: str, cards: list[dict[str, Any]] | None = None,
+                map_layers: list[dict[str, Any]] | None = None) -> tuple[TopicIntent | None, list[str]]:
     data = extract_json_object(raw)
     card_list = [c for c in (cards or []) if isinstance(c, dict)]
+    layer_list = [c for c in (map_layers or []) if isinstance(c, dict)]
     if not isinstance(data, dict):
         return None, ["输出不是合法 JSON 对象"]
     errors: list[str] = []
@@ -635,8 +658,27 @@ def _parse_plan(raw: str, candidates: list[Candidate], previous_block: dict[str,
             block_no = None
     block_id = ""
     target_no: int | None = None
+    raw_layer_id = str(data.get("layerId") or data.get("layer_id") or "").strip()
+    layer_id = ""
+    if raw_layer_id:
+        matched_layer = next(
+            (layer for layer in layer_list if str(layer.get("layerId") or layer.get("id") or "") == raw_layer_id),
+            None,
+        )
+        if matched_layer is not None:
+            layer_id = raw_layer_id
+            if not block_id:
+                block_id = str(matched_layer.get("blockId") or "")
+        else:
+            logger.warning(
+                "专题路由 layerId 不在会话地图图层目录中，已忽略: layerId=%s, layerCount=%s",
+                raw_layer_id, len(layer_list),
+            )
     if tool == "topic_block_revise":
-        if block_no is not None and 1 <= block_no <= len(card_list):
+        if layer_id:
+            # 已选中地图图层时不再用普通卡片编号覆盖目标
+            block_no = None
+        elif block_no is not None and 1 <= block_no <= len(card_list):
             chosen = card_list[block_no - 1]
             block_id = str(chosen.get("blockId") or chosen.get("id") or "")
             target_no = block_no
@@ -695,6 +737,7 @@ def _parse_plan(raw: str, candidates: list[Candidate], previous_block: dict[str,
         order=order,
         block_id=block_id,
         block_no=target_no,
+        layer_id=layer_id if tool == "topic_block_revise" else "",
         normalized_question=normalized_text,
         display_title=display_title,
         needs_datasource=tool != "topic_direct_answer",
@@ -725,12 +768,14 @@ def route_topic_intent(
     previous_question: str = "",
     rule_evidence: dict[str, Any] | None = None,
     cards: list[dict[str, Any]] | None = None,
+    map_layers: list[dict[str, Any]] | None = None,
 ) -> TopicIntent:
     """调用大模型进行专题意图识别与能力选择。
 
     Args:
         rule_evidence: 规则层提取的辅助线索，仅注入提示词供参考，不直接决定结果。
         cards: 本会话可见卡片目录（带稳定编号），供按编号/标题选择修订目标。
+        map_layers: 本会话地图图层目录（带稳定编号），供修订地图图层时选择目标图层。
 
     Raises:
         RouterPlanningError: 模型不可用、输出无法解析或两次尝试均校验失败。
@@ -741,6 +786,7 @@ def route_topic_intent(
 
     has_db = bool(database_id)
     card_list = [c for c in (cards or []) if isinstance(c, dict)]
+    layer_list = [c for c in (map_layers or []) if isinstance(c, dict)]
     candidates = build_topic_candidates(has_db, bool(previous_block), bool(card_list))
     ctx = RouteContext(
         question=question,
@@ -758,12 +804,12 @@ def route_topic_intent(
         ctx.budget_info = getattr(memory_bundle, "budget_info", {}) or {}
 
     system_prompt = _build_system_prompt(candidates, has_db)
-    user_message = _build_user_message(ctx, previous_block, rule_evidence, card_list)
+    user_message = _build_user_message(ctx, previous_block, rule_evidence, card_list, layer_list)
     llm_call = _make_llm_call(cfg)
 
     route_timeout = max(5, int(topic_config.TOPIC_ROUTER_LLM_TIMEOUT))
     raw = call_llm_with_retry(llm_call, system_prompt, user_message, retries=1, timeout=route_timeout)
-    intent, errors = _parse_plan(raw, candidates, previous_block, question, card_list)
+    intent, errors = _parse_plan(raw, candidates, previous_block, question, card_list, layer_list)
     if errors:
         raw_limit = max(200, int(topic_config.TOPIC_ROUTER_RAW_OUTPUT_MAX_CHARS))
         raw_text = str(raw or "")
@@ -781,7 +827,7 @@ def route_topic_intent(
             "\n\n请只输出修正后的 JSON，不要解释。"
         )
         raw2 = call_llm_with_retry(llm_call, system_prompt, repair_message, retries=0, timeout=route_timeout)
-        intent, errors = _parse_plan(raw2, candidates, previous_block, question, card_list)
+        intent, errors = _parse_plan(raw2, candidates, previous_block, question, card_list, layer_list)
     if errors or intent is None:
         raise RouterPlanningError(
             "专题意图识别失败：" + "；".join((errors or ["未知错误"])[:3]),

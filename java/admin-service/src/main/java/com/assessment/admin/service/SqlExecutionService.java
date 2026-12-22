@@ -65,6 +65,16 @@ public class SqlExecutionService {
      * 在指定数据集关联的数据库上执行 SQL 查询
      */
     public Map<String, Object> executeSql(String datasetId, String sql) {
+        return executeSql(datasetId, sql, effectiveMaxRows());
+    }
+
+    /**
+     * 在指定数据集关联的数据库上执行只读查询，并限制本次最多读取的行数。
+     *
+     * <p>用于列画像/采样等只需要少量行的场景：通过 JDBC setMaxRows 控制行数，
+     * 不拼接方言相关的 LIMIT/ROWNUM，保证跨库兼容；超出上限时返回 truncated=true。</p>
+     */
+    public Map<String, Object> executeSql(String datasetId, String sql, int rowLimit) {
         // 1. 校验并规范化为只读单语句
         try {
             sql = prepareReadOnlySql(sql);
@@ -101,7 +111,7 @@ public class SqlExecutionService {
             }
             // 设置查询超时 60 秒
             stmt.setQueryTimeout(60);
-            int maxRows = effectiveMaxRows();
+            int maxRows = Math.max(1, Math.min(rowLimit, effectiveMaxRows()));
             stmt.setMaxRows(maxRows + 1);
 
             long start = System.currentTimeMillis();
@@ -234,7 +244,7 @@ public class SqlExecutionService {
      * 引用风格：MySQL/MariaDB 用反引号；SQL Server 用方括号；
      * 其余（PostgreSQL/Oracle/达梦/H2/人大金仓等）用 SQL 标准双引号。
      */
-    private String quoteStyle(DatabaseConfig dbConfig) {
+    public String quoteStyle(DatabaseConfig dbConfig) {
         Driver driver = findDriver(dbConfig.getType());
         String key = (Objects.toString(dbConfig.getType(), "") + " "
                 + (driver == null ? "" : Objects.toString(driver.getUrlTemplate(), "")))
@@ -247,14 +257,14 @@ public class SqlExecutionService {
     }
 
     /** 引用单个标识符（调用方已通过 SAFE_COLUMN/SAFE_TABLE 校验）。 */
-    private String quoteIdentifier(String style, String identifier) {
+    public String quoteIdentifier(String style, String identifier) {
         if ("`".equals(style)) return "`" + identifier.replace("`", "``") + "`";
         if ("[]".equals(style)) return "[" + identifier.replace("]", "]]") + "]";
         return "\"" + identifier.replace("\"", "\"\"") + "\"";
     }
 
     /** 引用可带 schema 的限定名（schema.table / db.schema.table）。 */
-    private String quoteQualified(String style, String name) {
+    public String quoteQualified(String style, String name) {
         String[] parts = name.split("\\.");
         StringBuilder buffer = new StringBuilder();
         for (String part : parts) {

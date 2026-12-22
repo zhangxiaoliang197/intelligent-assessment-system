@@ -202,7 +202,7 @@ def build_table_details(block: dict[str, Any], ctx: TopicDataContext) -> list[di
 
 
 def build_block_detail(block: dict[str, Any], layer_id: str = "") -> dict[str, Any]:
-    """组装卡片下钻弹窗所需的完整数据（表清单 + SQL），地图卡片按图层返回。"""
+    """组装卡片下钻弹窗所需的完整数据（表清单 + SQL），地图图层按 layerId 返回。"""
     layer_meta: list[dict[str, str]] = []
     selected_layer: dict[str, Any] | None = None
     source_block = block
@@ -254,7 +254,7 @@ def save_custom_sql(
     layer_id: str = "",
     allow_empty: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
-    """校验并试跑用户自定义 SQL，支持地图卡片按图层保存，返回更新后的板块与空错误。
+    """校验并试跑用户自定义 SQL，支持地图图层按 layerId 保存，返回更新后的板块与空错误。
 
     试跑返回 0 行时默认拒绝覆盖原卡片并给出诊断，需调用方显式 allow_empty=True 才保存，
     避免错误的 WHERE 条件把原本有数据的卡片清空。
