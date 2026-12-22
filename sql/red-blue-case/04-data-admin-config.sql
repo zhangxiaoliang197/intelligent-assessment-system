@@ -2,7 +2,7 @@
 -- 作用：让新环境开箱即用地看到 44 个数据集、41 个指标、613 个字段语义与 3 个 MCP 工具。
 -- 前置：assessment 库与表结构需先由 admin-service 启动时创建（ddl-auto）。
 -- 不含：ass_llm_config（含大模型密钥）与 ass_chat_* 会话数据，避免密钥与隐私入库。
--- 生成时间：2026-12-22 10:14。
+-- 生成时间：2026-12-22 13:34。
 
 -- MySQL dump 10.13  Distrib 8.0.46, for Win64 (x86_64)
 --
@@ -27,7 +27,7 @@
 
 LOCK TABLES `ass_database_config` WRITE;
 /*!40000 ALTER TABLE `ass_database_config` DISABLE KEYS */;
-INSERT INTO `ass_database_config` (`id`, `name`, `type`, `host`, `port`, `db_name`, `username`, `password`, `status`, `db_version`, `latency`, `error_msg`, `create_time`, `update_time`) VALUES ('db_62da60ee','对抗数据库','MySQL','127.0.0.1',3306,'airpower_assessment','root','root','已连接','8.0.46','3ms',NULL,'2026-11-23 12:18:52','2026-12-22 09:04:26'),('db_ec89bb84','演示数据','达梦数据库V8','localhost',5237,'SYSDBA','SYSDBA','Sysdba123','失败','DM Database Server x64 V8','174ms','DMException: 网络通信异常','2026-11-19 15:28:36','2026-12-15 13:22:44'),('db_olist','Olist电商示例库(MySQL)','MySQL','localhost',3306,'olist_assessment','root','root','已连接','8.0.46','2ms',NULL,'2026-08-10 16:58:54','2026-12-18 13:47:08'),('db_tianchi','天池A股财务库(达梦)','达梦数据库V8','localhost',5236,'SYSDBA','SYSDBA','Dameng123','已连接','DM Database Server x64 V8','201ms',NULL,'2026-08-10 16:58:54','2026-12-18 13:47:21');
+INSERT INTO `ass_database_config` (`id`, `name`, `type`, `host`, `port`, `db_name`, `username`, `password`, `status`, `db_version`, `latency`, `error_msg`, `create_time`, `update_time`) VALUES ('db_62da60ee','对抗数据库','MySQL','127.0.0.1',3306,'airpower_assessment','root','root','已连接','8.0.46','4ms',NULL,'2026-11-23 12:18:52','2026-12-22 10:26:33'),('db_ec89bb84','演示数据','达梦数据库V8','localhost',5237,'SYSDBA','SYSDBA','Sysdba123','失败','DM Database Server x64 V8','174ms','DMException: 网络通信异常','2026-11-19 15:28:36','2026-12-15 13:22:44'),('db_olist','Olist电商示例库(MySQL)','MySQL','localhost',3306,'olist_assessment','root','root','已连接','8.0.46','2ms',NULL,'2026-08-10 16:58:54','2026-12-18 13:47:08'),('db_tianchi','天池A股财务库(达梦)','达梦数据库V8','localhost',5236,'SYSDBA','SYSDBA','Dameng123','已连接','DM Database Server x64 V8','201ms',NULL,'2026-08-10 16:58:54','2026-12-18 13:47:21');
 /*!40000 ALTER TABLE `ass_database_config` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -110,4 +110,4 @@ UNLOCK TABLES;
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
--- Dump completed on 2026-12-22 10:14:10
+-- Dump completed on 2026-12-22 13:34:59

@@ -26,6 +26,7 @@ from topic_datasource import (
 )
 from topic_map_layers import combine_map_block, normalize_map_block
 import topic_config
+import topic_hierarchy
 import topic_sql_harness
 from topic_result_infer import (
     MAP_DEGRADE_HINT,
@@ -366,6 +367,12 @@ def apply_query_result(
         query_spec["resultMapping"] = {**(query_spec.get("resultMapping") or {}), **mapping}
         if result.get("geo_params"):
             query_spec["geoParams"] = result["geo_params"]
+        # 层级展开配置：结果校验通过时写入 querySpec，失效时移除，前端据此显示/隐藏展开按钮
+        expand_cfg = result.get("expandable")
+        if isinstance(expand_cfg, dict) and expand_cfg.get("enabled"):
+            query_spec["expandable"] = dict(expand_cfg)
+        else:
+            query_spec.pop("expandable", None)
     return out
 
 
@@ -381,11 +388,15 @@ def _refresh_generated(
         raise TopicDataError("板块缺少可执行 SQL")
     mapping = qs.get("resultMapping") or {}
     params = qs.get("params") or {}
+    existing_expand = qs.get("expandable") if isinstance(qs.get("expandable"), dict) else {}
+    want_expand = bool(params.get("expandable")) or bool(existing_expand.get("enabled"))
     template_hint = str(mapping.get("template") or "") or None
     fingerprint = ctx.index().version()
     need_regen = bool(qs.get("schemaFingerprint") and qs.get("schemaFingerprint") != f"sha1:{fingerprint}")
     exec_timeout = max(1, int(topic_config.TOPIC_SQL_EXEC_TIMEOUT))
     row_limit = resolve_row_limit(template_hint, params)
+    if want_expand:
+        row_limit = topic_hierarchy.expand_row_limit(row_limit)
     # 交互式筛选切换：强制按新筛选值重新生成 SQL（行不含筛选列时的重查路径）
     filter_param_context = ""
     if isinstance(filter_override, dict) and str(filter_override.get("value") or "").strip():
@@ -422,6 +433,7 @@ def _refresh_generated(
                 ),
                 param_context=filter_param_context,
                 max_rows=row_limit,
+                expandable=want_expand,
             )
             if gen.get("ok"):
                 sql = gen["sql"]
@@ -447,6 +459,20 @@ def _refresh_generated(
             pending_note = ""
             continue
         raw_rows = raw_meta.get("rows") or []
+        # 层级展开卡片：刷新结果仍需满足父子两层契约，不满足时反馈重试；重试用尽则保留普通结果
+        if want_expand and raw_rows and question:
+            hierarchy, hierarchy_error = topic_hierarchy.parse_hierarchy_rows(raw_rows)
+            if not hierarchy and attempt < max_attempts:
+                pending_error = ""
+                pending_note = (
+                    "上一次 SQL 未满足层级展开结果契约："
+                    f"{hierarchy_error}。请按层级展开契约重写 SQL，同时返回父级汇总行与子级明细行。"
+                )
+                logger.info(
+                    "专题刷新层级结果不符合契约，触发 SQL 修复重试: block=%s, attempt=%s, reason=%s",
+                    block.get("id"), attempt, hierarchy_error[:200],
+                )
+                continue
         if raw_rows:
             break
         # 0 行结果：诊断 WHERE 条件列的真实取值并触发修复重试；重试用尽则报错（保留旧数据）
@@ -472,12 +498,25 @@ def _refresh_generated(
     if raw_meta is None:
         raise TopicDataError("刷新查询未取得结果")
     raw_rows = raw_meta.get("rows") or []
+    hierarchy = None
+    if want_expand and raw_rows:
+        hierarchy, _hierarchy_error = topic_hierarchy.parse_hierarchy_rows(raw_rows)
+        if not hierarchy:
+            raw_rows = topic_hierarchy.strip_expand_helpers(raw_rows)
     roles, meanings, types = _column_semantics(ctx, raw_rows)
     result = normalize_generated_result(
         raw_rows, mapping, params,
         column_roles=roles, column_meanings=meanings, column_types=types,
         source_truncated=bool(raw_meta.get("truncated")),
+        normal_limit=(
+            topic_hierarchy.expand_row_limit(int(topic_config.TOPIC_DEFAULT_MAX_ROWS))
+            if hierarchy else None
+        ),
     )
+    if hierarchy:
+        result["expandable"] = dict(hierarchy.get("config") or {})
+    else:
+        result.pop("expandable", None)
     result["title"] = block.get("title") or ""
     return result, sql
 
@@ -491,14 +530,22 @@ def _refresh_custom(block: dict[str, Any], ctx: TopicDataContext) -> dict[str, A
     raw_meta = ctx.execute_meta(sql, timeout=max(1, int(topic_config.TOPIC_SQL_EXEC_TIMEOUT)))
     raw_rows = raw_meta.get("rows") or []
     mapping = qs.get("resultMapping") or {}
+    hierarchy, _hierarchy_error = topic_hierarchy.parse_hierarchy_rows(raw_rows)
     roles, meanings, types = _column_semantics(ctx, raw_rows)
     result = normalize_generated_result(
         raw_rows, mapping, qs.get("params") or {},
         column_roles=roles, column_meanings=meanings, column_types=types,
         source_truncated=bool(raw_meta.get("truncated")),
         map_limit=int(topic_config.TOPIC_CUSTOM_SQL_MAP_MAX_POINTS),
-        normal_limit=int(topic_config.TOPIC_CUSTOM_SQL_MAX_ROWS),
+        normal_limit=(
+            topic_hierarchy.expand_row_limit(int(topic_config.TOPIC_CUSTOM_SQL_MAX_ROWS))
+            if hierarchy else int(topic_config.TOPIC_CUSTOM_SQL_MAX_ROWS)
+        ),
     )
+    if hierarchy:
+        result["expandable"] = dict(hierarchy.get("config") or {})
+    else:
+        result.pop("expandable", None)
     result["title"] = block.get("title") or result.get("title") or ""
     return result
 

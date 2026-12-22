@@ -91,6 +91,39 @@ class TopicIntentRouterTest(unittest.TestCase):
         # 路由给出的标题同样剔除可视化形式词
         self.assertEqual("红蓝双方制空权对比", intent.display_title)
 
+    def test_route_parses_expandable_and_hint(self):
+        """用户明确要求展开时透传 expandable 与 expandHint，未要求时默认 false。"""
+        payload = {
+            "intent": "new_block", "tool": "topic_sql_query",
+            "expandable": True, "expandHint": "体系子类",
+            "normalizedQuestion": "两类体系毁伤任务完成度横向柱形图，支持展开子类",
+            "displayTitle": "两类体系毁伤任务完成度",
+            "reason": "用户要求展开子类", "confidence": 0.9,
+        }
+        fake_llm = lambda system, user: json.dumps(payload, ensure_ascii=False)
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=fake_llm):
+            intent = router_mod.route_topic_intent(
+                "两类体系毁伤任务完成度横向柱形图，支持展开子类", database_id="db_1", database_name="库",
+            )
+        self.assertTrue(intent.expandable)
+        self.assertEqual(intent.expand_hint, "体系子类")
+        self.assertTrue(intent.to_dict()["expandable"])
+        self.assertEqual(intent.to_dict()["expandHint"], "体系子类")
+        default_payload = {
+            "intent": "new_block", "tool": "topic_sql_query",
+            "normalizedQuestion": "两类体系毁伤任务完成度",
+            "displayTitle": "两类体系毁伤任务完成度",
+            "reason": "普通查询", "confidence": 0.9,
+        }
+        fake_llm2 = lambda system, user: json.dumps(default_payload, ensure_ascii=False)
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=fake_llm2):
+            intent2 = router_mod.route_topic_intent(
+                "两类体系毁伤任务完成度", database_id="db_1", database_name="库",
+            )
+        self.assertFalse(intent2.expandable)
+
     def test_route_accepts_bar_h_template_hint(self):
         """路由 templateHint=bar_h 被接受并透传，供横向柱状图板块生成使用。"""
         payload = {

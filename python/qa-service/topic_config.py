@@ -84,7 +84,7 @@ TOPIC_INDEX_TTL_SECONDS = _read_int("TOPIC_INDEX_TTL_SECONDS", 60, minimum=0, ma
 TOPIC_ROUTE_TABLE_BOOST = _read_int("TOPIC_ROUTE_TABLE_BOOST", 30, minimum=0, maximum=1000)
 
 # ── SQL 生成与重试预算 ──
-TOPIC_SQL_LLM_MAX_TOKENS = _read_int("TOPIC_SQL_LLM_MAX_TOKENS", 6000, minimum=256, maximum=128000)
+TOPIC_SQL_LLM_MAX_TOKENS = _read_int("TOPIC_SQL_LLM_MAX_TOKENS", 8000, minimum=256, maximum=128000)
 TOPIC_SQL_LLM_MAX_TOKENS_CEILING = _read_int(
     "TOPIC_SQL_LLM_MAX_TOKENS_CEILING", 12000, minimum=256, maximum=128000,
 )
@@ -160,6 +160,9 @@ TOPIC_SUMMARY_LLM_MAX_TOKENS = _read_int("TOPIC_SUMMARY_LLM_MAX_TOKENS", 1200, m
 TOPIC_SUMMARY_MAX_CHARS = _read_int("TOPIC_SUMMARY_MAX_CHARS", 600, minimum=50, maximum=20000)
 TOPIC_SUMMARY_INPUT_ROWS = _read_int("TOPIC_SUMMARY_INPUT_ROWS", 40, minimum=1, maximum=500)
 TOPIC_SUMMARY_CELL_MAX_CHARS = _read_int("TOPIC_SUMMARY_CELL_MAX_CHARS", 60, minimum=5, maximum=500)
+
+# ── 层级展开（父级维度下展开子级）结果预算 ──
+TOPIC_EXPAND_MAX_ROWS = _read_int("TOPIC_EXPAND_MAX_ROWS", 1000, minimum=1, maximum=10000)
 
 # ── SQL Harness（事实接地 + 静态校验 + 修复） ──
 TOPIC_SQL_HARNESS_ENABLED = _read_bool("TOPIC_SQL_HARNESS_ENABLED", True)

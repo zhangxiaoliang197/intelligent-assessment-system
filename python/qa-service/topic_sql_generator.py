@@ -19,6 +19,7 @@ import urllib.request
 from typing import Any
 
 from agents.sql_dialect import sql_dialect_prompt
+from topic_hierarchy import EXPAND_SQL_CONTRACT
 from agents.sql_caliber import render_caliber_block, split_description, validate_sql_caliber
 from agents.text_to_sql import (
     TEXT_TO_SQL_SYSTEM_PROMPT,
@@ -424,6 +425,7 @@ def generate_sql(
     param_context: str = "",
     max_rows: int | None = None,
     previous_sql: str = "",
+    expandable: bool = False,
     _schema_repair_left: int | None = None,
 ) -> dict[str, Any]:
     """调用大模型生成只读 SELECT SQL。
@@ -501,6 +503,9 @@ def generate_sql(
         )
     else:
         chart_context = "按问题需要返回结果，若问题只问一个总值可返回单行单值。" + limit_hint
+    if expandable:
+        # 层级展开：在图表上下文末尾追加父子两层结果契约，代码不限定任何具体业务表/字段
+        chart_context += EXPAND_SQL_CONTRACT
     analysis_plan_parts = []
     if memory_text:
         analysis_plan_parts.append(
@@ -683,6 +688,7 @@ def generate_sql(
                     param_context=param_context,
                     max_rows=max_rows,
                     previous_sql=sql,
+                    expandable=expandable,
                     _schema_repair_left=left - 1,
                 )
             error_text = (

@@ -70,6 +70,22 @@
               </el-tag>
             </div>
             <div class="topic-head-actions">
+              <!-- 层级展开：仅用户明确要求且后端校验通过时出现，与筛选同级 -->
+              <el-button
+                v-if="expandableOf(blockById(item.i))"
+                link
+                size="small"
+                type="primary"
+                class="block-expand-btn"
+                :title="expandStates[String(item.i)] ? '收起子级' : '展开查看子级'"
+                @click="toggleExpand(item.i)"
+              >
+                <el-icon>
+                  <ArrowUp v-if="expandStates[String(item.i)]" />
+                  <ArrowDown v-else />
+                </el-icon>
+                {{ expandStates[String(item.i)] ? '收起' : '展开' }}
+              </el-button>
               <!-- 交互式筛选：用户要求“按 X 筛选”时出现，切换展示某个取值 -->
               <el-select
                 v-if="interactiveFilterOf(blockById(item.i))"
@@ -165,7 +181,14 @@
 
             <!-- 表格 -->
             <div v-else-if="blockById(item.i).type === 'table'" class="block-table-wrap">
-              <el-table :data="blockById(item.i).rows || []" size="small" border stripe height="100%">
+              <el-table
+                :data="blockById(item.i).rows || []"
+                :row-class-name="tableRowClassName"
+                size="small"
+                border
+                stripe
+                height="100%"
+              >
                 <el-table-column
                   v-for="col in resolveColumns(blockById(item.i))"
                   :key="col"
@@ -179,7 +202,12 @@
 
             <!-- 横向柱状图：参考图「左侧指标名 + 中间圆角进度条 + 右侧数值/占比」布局（纯展示样式） -->
             <div v-else-if="blockById(item.i).type === 'bar_h'" class="block-progress-list">
-              <div v-for="row in progressRowsOf(blockById(item.i))" :key="row.key" class="progress-row">
+              <div
+                v-for="row in progressRowsOf(blockById(item.i))"
+                :key="row.key"
+                class="progress-row"
+                :class="{ 'is-child': row.isChild }"
+              >
                 <span class="progress-label" :title="row.label">{{ row.label }}</span>
                 <div class="progress-track">
                   <div class="progress-fill" :style="{ width: row.fill + '%' }"></div>
@@ -363,7 +391,7 @@ import {
   RadarComponent
 } from 'echarts/components'
 import * as echarts from 'echarts/core'
-import { DataAnalysis, Delete } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowUp, DataAnalysis, Delete } from '@element-plus/icons-vue'
 import GeoMap from '@/components/GeoMap.vue'
 
 use([
@@ -432,6 +460,81 @@ function interactiveFilterOf(block: any): any | null {
   return filter
 }
 
+// ── 层级展开：卡片右上角展开/收起子级（仅用户指定且后端校验通过时出现）──
+const EXPAND_LEVEL_FIELD = '__expand_level'
+const EXPAND_SUPPORTED_TYPES = new Set(['bar', 'bar_h', 'pie', 'table'])
+const expandStates = ref<Record<string, boolean>>({})
+
+/** 取卡片层级展开配置：未配置、模板不支持或结果不含层级标记时返回 null */
+function expandableOf(block: any): any | null {
+  const cfg = block?.querySpec?.expandable
+  if (!cfg || !cfg.enabled || !cfg.parentField || !cfg.childField) return null
+  if (!EXPAND_SUPPORTED_TYPES.has(String(block?.type || ''))) return null
+  const rows = Array.isArray(block?.rows) ? block.rows : []
+  if (!rows.length) return null
+  const levelField = String(cfg.levelField || EXPAND_LEVEL_FIELD)
+  const hasLevel = rows.some(
+    (row: any) => row && row[levelField] !== undefined && row[levelField] !== null && row[levelField] !== ''
+  )
+  return hasLevel ? cfg : null
+}
+
+/** 切换单个卡片的展开/收起状态 */
+function toggleExpand(id: string | number) {
+  const key = String(id)
+  expandStates.value[key] = !expandStates.value[key]
+}
+
+/** 按展开状态生成展示行：收起仅保留父级行；展开时追加子级行（饼图替换有子级的父级，避免重复计数） */
+function applyExpandState(block: any): any {
+  const cfg = expandableOf(block)
+  if (!cfg) return block
+  const expanded = !!expandStates.value[String(block.id)]
+  const parentField = String(cfg.parentField)
+  const childField = String(cfg.childField)
+  const levelField = String(cfg.levelField || EXPAND_LEVEL_FIELD)
+  const allRows = Array.isArray(block.rows) ? block.rows : []
+  const parentRows = allRows.filter((row: any) => Number(row?.[levelField] ?? 0) === 0)
+  if (!expanded) {
+    return { ...block, rows: parentRows }
+  }
+  const childrenByParent = new Map<string, any[]>()
+  allRows.forEach((row: any) => {
+    if (!row || Number(row?.[levelField] ?? 0) !== 1) return
+    const pk = String(row?.[parentField] ?? '')
+    const list = childrenByParent.get(pk) || []
+    list.push(row)
+    childrenByParent.set(pk, list)
+  })
+  if (!childrenByParent.size) {
+    return { ...block, rows: parentRows }
+  }
+  const rows: any[] = []
+  parentRows.forEach((parent: any) => {
+    const pk = String(parent?.[parentField] ?? '')
+    const kids = childrenByParent.get(pk) || []
+    if (block.type === 'pie') {
+      if (kids.length) {
+        kids.forEach((kid: any) => {
+          const cv = String(kid?.[childField] ?? '')
+          // 饼图展开态用子级扇区替换父级扇区，标签只显示子级名称，不加符号
+          rows.push({ ...kid, [parentField]: cv, __expandChild: true })
+        })
+      } else {
+        rows.push({ ...parent, __expandChild: false })
+      }
+      return
+    }
+    rows.push({ ...parent, __expandChild: false })
+    kids.forEach((kid: any) => {
+      const cv = String(kid?.[childField] ?? '')
+      // 子级行只记录标记，缩进由列表/表格/坐标轴样式负责，不使用符号前缀
+      rows.push({ ...kid, [parentField]: cv, __expandChild: true })
+    })
+  })
+  return { ...block, rows }
+}
+
 /** 按卡片当前筛选值本地过滤行/点位/轨迹/圈层（仅行数据含筛选列时） */
 function applyInteractiveFilter(block: any): any {
   const filter = interactiveFilterOf(block)
@@ -458,7 +561,9 @@ function applyInteractiveFilter(block: any): any {
   return filtered
 }
 
-const displayBlocks = computed(() => (props.blocks || []).map(b => applyInteractiveFilter(b)))
+const displayBlocks = computed(() =>
+  (props.blocks || []).map(b => applyExpandState(applyInteractiveFilter(b)))
+)
 
 function onFilterChange(block: any, value: string) {
   if (!block) return
@@ -871,7 +976,7 @@ function buildChartOption(block: any): any {
 
   if (block.type === 'bar_h') {
     // 横向柱状图：Y 轴分类、X 轴数值；inverse 使第一行结果显示在最上方，符合排名/顺序阅读习惯
-    const xData = rows.map((r: any) => String(r[xField] ?? ''))
+    const xData = rows.map((r: any) => chartCategoryLabel(r, xField))
     return {
       color: PALETTE.value,
       tooltip: {
@@ -918,7 +1023,7 @@ function buildChartOption(block: any): any {
   }
 
   const chartType = block.type === 'line' ? 'line' : 'bar'
-  const xData = rows.map((r: any) => String(r[xField] ?? ''))
+  const xData = rows.map((r: any) => chartCategoryLabel(r, xField))
   return {
     color: PALETTE.value,
     tooltip: { ...tooltipBase, trigger: 'axis' },
@@ -982,7 +1087,7 @@ function formatMetricNumber(value: any): string {
 }
 
 /** 横向柱状图进度排行数据：按结果行生成「名称 + 进度条 + 数值 + 占比」展示行。 */
-function progressRowsOf(block: any): Array<{ key: string; label: string; fill: string; valueText: string; unit: string; ratioText: string }> {
+function progressRowsOf(block: any): Array<{ key: string; label: string; fill: string; valueText: string; unit: string; ratioText: string; isChild: boolean }> {
   const rows = Array.isArray(block?.rows) ? block.rows : []
   if (!rows.length) return []
   const cols = resolveColumns(block)
@@ -992,7 +1097,7 @@ function progressRowsOf(block: any): Array<{ key: string; label: string; fill: s
   const yFields: string[] = Array.isArray(config.yFields) && config.yFields.length
     ? config.yFields.filter((f: string) => cols.includes(f))
     : [config.yField && cols.includes(config.yField) ? config.yField : (cols[1] || cols[0])]
-  const out: Array<{ key: string; label: string; fill: string; valueText: string; unit: string; ratioText: string }> = []
+  const out: Array<{ key: string; label: string; fill: string; valueText: string; unit: string; ratioText: string; isChild: boolean }> = []
   yFields.forEach((yf) => {
     const values = rows.map((r: any) => {
       const num = Number(r?.[yf] ?? 0)
@@ -1011,11 +1116,23 @@ function progressRowsOf(block: any): Array<{ key: string; label: string; fill: s
         fill: fill.toFixed(1),
         valueText: formatMetricNumber(r?.[yf]),
         unit,
-        ratioText: unit === '%' ? '' : `${fill.toFixed(0)}%`
+        ratioText: unit === '%' ? '' : `${fill.toFixed(0)}%`,
+        isChild: !!r?.__expandChild
       })
     })
   })
   return out
+}
+
+/** 表格行类名：子级行加缩进样式，不使用符号前缀 */
+function tableRowClassName({ row }: { row: any }): string {
+  return row?.__expandChild ? 'expand-child-row' : ''
+}
+
+/** 图表分类轴标签：子级分类用缩进空格标识，避免使用符号 */
+function chartCategoryLabel(row: any, field: string): string {
+  const text = String(row?.[field] ?? '')
+  return row?.__expandChild ? `\u3000\u3000${text}` : text
 }
 
 const renderAll = () => {
@@ -1054,10 +1171,19 @@ onBeforeUnmount(() => {
 watch([() => props.blocks, () => props.theme], () => {
   // 板块被父组件更新（含筛选重查返回）后清除筛选 loading 态并重绘
   filterLoading.value = {}
+  // 清理已被刷新移除/不再支持展开的卡片展开状态
+  const validExpandIds = new Set(
+    (props.blocks || []).filter(b => expandableOf(b)).map(b => String(b.id))
+  )
+  Object.keys(expandStates.value).forEach(id => {
+    if (!validExpandIds.has(id)) delete expandStates.value[id]
+  })
   renderAll()
 }, { deep: true })
 // 筛选切换后本地过滤数据变化，重绘受影响图表
 watch(filterSelections, () => nextTick(renderAll), { deep: true })
+// 展开/收起后重绘受影响卡片
+watch(expandStates, () => nextTick(renderAll), { deep: true })
 </script>
 
 <style scoped>
@@ -1346,6 +1472,10 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
 .block-filter-select {
   width: 96px;
 }
+.block-expand-btn {
+  padding: 0 2px;
+  font-size: 12px;
+}
 .block-hint-tip {
   margin: 4px 0 2px;
   padding: 4px 8px;
@@ -1380,7 +1510,9 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
 .block-progress-list { flex: 1; min-height: 120px; width: 100%; display: flex; flex-direction: column; overflow-y: auto; }
 .progress-row { display: flex; align-items: center; gap: 8px; padding: 7px 2px; border-bottom: 1px solid #E8F0FA; min-width: 0; }
 .progress-row:last-child { border-bottom: none; }
-.progress-label { flex: 0 1 32%; min-width: 56px; font-size: 12.5px; color: #24303C; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.progress-label { flex: 0 1 32%; min-width: 56px; font-size: 12.5px; color: #24303C; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; box-sizing: border-box; }
+.progress-row.is-child .progress-label { padding-left: 16px; }
+.block-table-wrap :deep(.expand-child-row td.el-table__cell:first-child) { padding-left: 28px; }
 .progress-track { flex: 1 1 auto; min-width: 36px; height: 8px; border-radius: 999px; background: #E8EDF4; overflow: hidden; }
 .progress-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #00489C 0%, #0C84F0 55%, #6CCCFC 100%); }
 .progress-value { flex: 0 0 auto; min-width: 54px; text-align: right; font-size: 16px; font-weight: 700; color: #1F2937; white-space: nowrap; }

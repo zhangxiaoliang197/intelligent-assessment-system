@@ -81,6 +81,10 @@ REGION_NAMES = {r[0]: r[1] for r in REGIONS}
 UNIT_NAMES = {u[0]: u[1] for u in UNITS}
 SERVICE_OF_UNIT = {u[0]: u[2] for u in UNITS}
 
+# ── 军种任务占比：陆军 50%、空军 30%、火箭军 20%（72 条任务按最大余数法配额为 36/22/14）──
+SERVICE_WEIGHTS = {"陆军": 0.50, "空军": 0.30, "火箭军": 0.20}
+SERVICE_SCHEDULE_SEED = 20261222
+
 # 体系偏好的军种：导弹类偏火箭军，机场/雷达偏空军，其余均衡；用于让数据更符合直觉
 SYSTEM_SERVICE_PREF = {
     "SYS_MIL_C2":      ["陆军", "空军", "火箭军"],
@@ -107,6 +111,34 @@ def rand_hours_between(start, end):
     if span <= 0:
         return start
     return start + timedelta(hours=random.randint(0, span))
+
+
+def build_service_schedule(total, seed):
+    """按军种权重生成任务归属序列：最大余数法配额后固定种子打散，保证占比稳定且可复现。
+
+    Args:
+        total: 任务总数。
+        seed: 打散顺序使用的固定随机种子。
+
+    Returns:
+        长度为 total 的军种名称列表，按顺序对应每个任务的执行军种。
+    """
+    counts = {}
+    remainders = []
+    for service, weight in SERVICE_WEIGHTS.items():
+        exact = total * weight
+        base = int(exact)
+        counts[service] = base
+        remainders.append((exact - base, service))
+    remaining = total - sum(counts.values())
+    remainders.sort(key=lambda item: (-item[0], item[1]))
+    for _, service in remainders[:remaining]:
+        counts[service] += 1
+    schedule = []
+    for service, count in counts.items():
+        schedule.extend([service] * count)
+    random.Random(seed).shuffle(schedule)
+    return schedule
 
 
 # ── 生成维度数据 ──
@@ -154,14 +186,17 @@ task_rows = []
 record_rows = []
 task_idx = 0
 seq = 0
+service_schedule = build_service_schedule(sum(count for _, count in TASK_PLAN), SERVICE_SCHEDULE_SEED)
 for system_id, task_count in TASK_PLAN:
     target_types, task_types = SYSTEM_TARGETS[system_id]
     for i in range(task_count):
         task_idx += 1
         task_id = f"DT-2026-{task_idx:04d}"
         region = random.choice(REGIONS)[0]
-        # 部队按体系偏好选军种，再在该军种的 3 支部队里选一支
-        service = random.choice(SYSTEM_SERVICE_PREF[system_id])
+        # 保留一次体系军种偏好抽取，维持既有随机序列不变，避免除部队归属外的演示数据漂移
+        random.choice(SYSTEM_SERVICE_PREF[system_id])
+        # 军种按权重配额序列确定，再在该军种的 3 支部队里随机选一支
+        service = service_schedule[task_idx - 1]
         unit = random.choice([u for u in UNITS if SERVICE_OF_UNIT[u[0]] == service])[0]
         plan_count = random.randint(4, 15)
         start = rand_hours_between(T_START, T_END - timedelta(days=3))

@@ -1,7 +1,7 @@
--- 定位：红蓝对抗案例库（物理库 airpower_assessment）的完整建库脚本，含 30 张表的表结构与注释。
+-- 定位：红蓝对抗案例库（物理库 airpower_assessment）的完整建库脚本，含 29 张表的表结构与注释。
 -- 作用：在空 MySQL 实例上重建业务库；不含业务数据，不涉及系统元数据库 assessment。
 -- 执行顺序：01-schema.sql → 02-data-airpower.sql → 03-data-mock-situation.sql
--- 生成时间：2026-12-22 10:14（由 export-sql.ps1 从当前库导出，排序规则统一为 utf8mb4_0900_ai_ci）。
+-- 生成时间：2026-12-22 13:34（由 export-sql.ps1 从当前库导出，排序规则统一为 utf8mb4_0900_ai_ci）。
 
 -- MySQL dump 10.13  Distrib 8.0.46, for Win64 (x86_64)
 --
@@ -47,27 +47,6 @@ CREATE TABLE `airpower_base` (
   PRIMARY KEY (`base_id`),
   UNIQUE KEY `uk_case_base` (`case_id`,`base_name`),
   KEY `idx_base_case` (`case_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-/*!40101 SET character_set_client = @saved_cs_client */;
-
---
--- Table structure for table `airpower_case`
---
-
-DROP TABLE IF EXISTS `airpower_case`;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
-CREATE TABLE `airpower_case` (
-  `case_id` varchar(32) NOT NULL,
-  `case_name` varchar(200) NOT NULL,
-  `description` text,
-  `region` varchar(100) DEFAULT NULL,
-  `start_date` date DEFAULT NULL,
-  `end_date` date DEFAULT NULL,
-  `profile_version` varchar(20) DEFAULT NULL,
-  `source` varchar(200) DEFAULT NULL,
-  `created_at` datetime DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (`case_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
@@ -806,4 +785,4 @@ CREATE TABLE `mock_track_point` (
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
--- Dump completed on 2026-12-22 10:14:09
+-- Dump completed on 2026-12-22 13:34:59

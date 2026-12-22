@@ -35,6 +35,7 @@ from agents.session_context import (
     _parse_metadata,
 )
 import topic_config
+import topic_hierarchy
 import topic_sql_harness
 from topic_datasource import (
     TopicDataContext,
@@ -124,6 +125,12 @@ CARD_PREFIX_RE = re.compile(
 )
 # “按 X 筛选/过滤/切换”类问法：交互式筛选线索（如“按红蓝筛选”“按南北地区筛选”）
 _FILTER_SWITCH_RE = re.compile(r"按.{1,12}(?:筛选|过滤|切换)|筛选(?:查看|切换)|切换(?:查看|筛选)")
+# 用户明确要求层级展开/下钻的问法线索；仅在命中时启用展开，不默认开启
+_EXPAND_RE = re.compile(
+    r"(?:可|支持|点击|能)展开|展开(?:按钮|子级|子类|下级|明细|层级|下属)|展开查看|下钻(?:查看|到)?"
+)
+# 用户要求取消/去掉展开能力的问法线索（用于已有卡片修订）
+_REMOVE_EXPAND_RE = re.compile(r"(?:去掉|取消|移除|删除|不要).{0,6}展开|不需要(?:层级)?展开")
 # 仅保留真正无法由只读查询完成的能力提示；均值/同比等可由 SQL 表达的能力不再阻断
 UNSUPPORTED_RULES: list[tuple[str, list[str]]] = [
     ("导出数据文件", ["导出数据", "导出文件", "下载数据", "下载文件", "另存", "保存为", "生成csv", "生成 excel", "生成excel", "生成csv文件"]),
@@ -187,6 +194,14 @@ def _detect_template_hint(query: str) -> str | None:
         if any(w in q for w in words):
             return tpl
     return None
+
+
+def _detect_expandable(query: str) -> bool:
+    """判断用户是否明确要求卡片支持展开查看子级/下钻。"""
+    text = str(query or "")
+    if not text or _REMOVE_EXPAND_RE.search(text):
+        return False
+    return bool(_EXPAND_RE.search(text))
 
 
 def _asks_ranking(query: str) -> bool:
@@ -859,6 +874,13 @@ def _build_param_context(ctx: TopicDataContext, params: dict[str, Any]) -> str:
             "不要把筛选值写死为单一取值，保留各取值的完整数据供前端切换筛选；"
             "筛选列取值必须使用表结构中标注的真实取值。"
         )
+    if params.get("expandable"):
+        expand_hint = str(params.get("expandHint") or "").strip()
+        hint_text = f"（用户希望展开：{expand_hint}）" if expand_hint else ""
+        parts.append(
+            "层级展开：按图表要求同时返回父级汇总行与子级明细行，"
+            f"输出固定层级列 {topic_hierarchy.EXPAND_LEVEL_COLUMN}，不要只返回单层；{hint_text}"
+        )
     faction_details = role_field_details(index, "faction")
     faction_text = _join_field_names(faction_details)
     if side in ("red", "blue", "both") and faction_details:
@@ -938,13 +960,18 @@ def _generate_via_sql(
     max_attempts = max(1, int(topic_config.TOPIC_SQL_MAX_ATTEMPTS))
     exec_timeout = max(1, int(topic_config.TOPIC_SQL_EXEC_TIMEOUT))
     chart_hint = explicit_template or params.get("template")
+    want_expand = bool(params.get("expandable"))
     row_limit = resolve_row_limit(chart_hint, params)
+    if want_expand:
+        row_limit = topic_hierarchy.expand_row_limit(row_limit)
     last_error = ""
     last_note = ""
     last_sql = ""
     sql = ""
     raw_rows: list[dict[str, Any]] | None = None
     result: dict[str, Any] | None = None
+    hierarchy: dict[str, Any] | None = None
+    expand_failed = False
     source_truncated = False
     for attempt in range(1, max_attempts + 1):
         gen = generate_sql(
@@ -958,6 +985,7 @@ def _generate_via_sql(
             extra_context=extra,
             param_context=param_context,
             max_rows=row_limit,
+            expandable=want_expand,
         )
         if not gen.get("ok"):
             last_error = str(gen.get("error") or "生成 SQL 失败")
@@ -996,9 +1024,35 @@ def _generate_via_sql(
             continue
         raw_rows = exec_meta.get("rows") or []
         source_truncated = bool(exec_meta.get("truncated"))
-        roles, meanings, types = _column_semantics(ctx, raw_rows)
+        hierarchy = None
+        if want_expand and raw_rows:
+            hierarchy, hierarchy_error = topic_hierarchy.parse_hierarchy_rows(raw_rows)
+            if not hierarchy:
+                if attempt < max_attempts:
+                    last_error = ""
+                    last_sql = sql
+                    last_note = (
+                        "上一次 SQL 未满足层级展开结果契约："
+                        f"{hierarchy_error}。请按层级展开契约重写 SQL，同时返回父级汇总行与子级明细行。"
+                    )
+                    raw_rows = None
+                    result = None
+                    if log:
+                        logger.info(
+                            "专题层级结果不符合契约，触发 SQL 修复重试: session=%s, attempt=%s, reason=%s",
+                            session_id, attempt, hierarchy_error[:200],
+                        )
+                    continue
+                expand_failed = True
+                logger.warning(
+                    "专题层级展开校验重试用尽，降级普通卡片: session=%s, reason=%s",
+                    session_id, hierarchy_error[:200],
+                )
+                raw_rows = topic_hierarchy.strip_expand_helpers(raw_rows)
+        inference_rows = topic_hierarchy.prepare_inference_rows(hierarchy, raw_rows)
+        roles, meanings, types = _column_semantics(ctx, inference_rows)
         result = _infer_generated_result(
-            raw_rows,
+            inference_rows,
             explicit_template,
             question,
             max_rows=row_limit,
@@ -1086,10 +1140,22 @@ def _generate_via_sql(
         template = "table"
     elif template_hint_note:
         degrade_hint = template_hint_note
+    # 层级展开：只支持柱状图/横向柱状图/饼图/表格，不支持的模板自动降级并提示
+    if hierarchy and template not in topic_hierarchy.SUPPORTED_EXPAND_TEMPLATES:
+        coerced, coerce_hint = topic_hierarchy.coerce_supported_template(template)
+        template = coerced
+        degrade_hint = degrade_hint or coerce_hint
+    if hierarchy:
+        # 推断阶段只用父级行保证横轴/指标列稳定，最终结果恢复父子两层完整行与展示列
+        result = topic_hierarchy.apply_hierarchy_to_result(result, hierarchy, raw_rows)
+    elif expand_failed:
+        degrade_hint = degrade_hint or "当前结果未识别到可展开的层级，未启用展开"
     # 以最终选定模板为准，避免 apply_query_result 使用推断阶段旧模板导致卡片类型与 resultMapping 不一致
     result["forced_template"] = template
     intent = dict(intent)
     intent.update({"sqlSource": "generated"})
+    if hierarchy:
+        intent["expandable"] = True
     query_spec = _build_query_spec(
         ctx,
         sql_source="generated",
@@ -1099,16 +1165,26 @@ def _generate_via_sql(
         template=template,
         title=str(result.get("title") or ""),
     )
+    if hierarchy:
+        query_spec["expandable"] = dict(hierarchy.get("config") or {})
+        logger.info(
+            "专题层级展开配置完成: session=%s, parentField=%s, childField=%s, rows=%s",
+            session_id, hierarchy.get("parentField"), hierarchy.get("childField"),
+            len(raw_rows or []),
+        )
+    else:
+        query_spec.pop("expandable", None)
     # 交互式筛选：候选值推断成功时写入 querySpec，失败则退化为普通卡片
     try:
         sql_tables = extract_sql_tables(sql, ctx.index())
     except Exception:  # noqa: BLE001
         sql_tables = []
     # 文字总结板块不使用前端本地筛选控件：正文是静态文字，筛选需求通过对话修订重新生成
+    filter_rows = topic_hierarchy.prepare_inference_rows(hierarchy, raw_rows) if hierarchy else raw_rows
     interactive_filter = None
     if template != "summary":
         interactive_filter = _infer_interactive_filter(
-            ctx, params, raw_rows, sql_tables=sql_tables,
+            ctx, params, filter_rows, sql_tables=sql_tables,
             question_text=f"{question} {query}",
         )
     if interactive_filter:
@@ -1215,6 +1291,14 @@ def _revise_target_block(
 
     # 修订统一通过 SQL 重新生成业务查询（不在 Python 中聚合或截断结果）
     modifications: list[str] = []
+    prev_expand = bool(prev_params.get("expandable"))
+    remove_expand = bool(_REMOVE_EXPAND_RE.search(query))
+    requested_expand = bool(router_intent and router_intent.expandable) or _detect_expandable(query)
+    expandable = False if remove_expand else (requested_expand or prev_expand)
+    expand_hint = (
+        (router_intent.expand_hint if router_intent and router_intent.expand_hint else "")
+        or str(prev_params.get("expandHint") or "")
+    )
     if side != (prev_params.get("side") or ""):
         modifications.append(f"只看{SIDE_LABELS.get(side, side)}")
     if dimension != (prev_params.get("dimension") or ""):
@@ -1222,6 +1306,8 @@ def _revise_target_block(
         modifications.append(f"按{dim_label}分组")
     if filter_text and filter_text != str(prev_params.get("filter") or ""):
         modifications.append(f"筛选条件：{filter_text}")
+    if expandable != prev_expand:
+        modifications.append("支持展开查看子级" if expandable else "取消展开只展示父级")
     if template_hint and template_hint != prev_tpl:
         # 模板描述使用中文名而非内部代码：文字总结是展示方式，横向柱状图即条形图
         template_label = {"summary": "文字总结", "bar_h": "横向柱状图"}.get(template_hint)
@@ -1242,9 +1328,19 @@ def _revise_target_block(
     question = normalized or (
         f"{base_q}；修改要求：{'，'.join([m for m in modifications if m]) or query}"
     )
+    if expandable and not _detect_expandable(question):
+        question = f"{question or base_q}；支持展开查看子级"
     params = {**prev_params, "side": side, "dimension": dimension}
     if filter_text:
         params["filter"] = filter_text
+    if expandable:
+        params["expandable"] = True
+        if expand_hint:
+            params["expandHint"] = expand_hint
+        intent["expandable"] = True
+    else:
+        params.pop("expandable", None)
+        params.pop("expandHint", None)
     if router_intent and router_intent.filter_interactive:
         # 修订要求在上一卡片上增加可切换筛选（如“加个红蓝切换”）
         params["filterInteractive"] = True
@@ -1304,6 +1400,8 @@ def _extract_rule_evidence(
     # “按 X 筛选/切换”类问法线索，供路由判断交互式筛选（不直接决定）
     if _FILTER_SWITCH_RE.search(query):
         evidence["filterInteractive"] = True
+    if _detect_expandable(query):
+        evidence["expandable"] = True
     if top_n_clamped:
         evidence["topNClamped"] = True
     return evidence
@@ -1555,6 +1653,13 @@ def _generate(
         gen_intent["filterInteractive"] = True
         if router_intent.filter_options:
             gen_params["filterOptions"] = router_intent.filter_options
+    # 层级展开：路由判定或规则线索命中用户明确要求时开启，不默认生成
+    expandable = bool(router_intent.expandable or rule_evidence.get("expandable"))
+    if expandable:
+        gen_params["expandable"] = True
+        gen_intent["expandable"] = True
+        if router_intent.expand_hint:
+            gen_params["expandHint"] = router_intent.expand_hint
     if router_intent.top_n:
         gen_params["topN"] = router_intent.top_n
         if router_intent.top_n_clamped:

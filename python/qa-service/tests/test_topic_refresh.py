@@ -160,6 +160,46 @@ class TopicRefreshTest(unittest.TestCase):
             },
         }
 
+    def test_expandable_block_refresh_keeps_hierarchy_and_config(self):
+        """层级展开卡片刷新：保留父子完整行与 expandable 配置，供前端展开按钮继续使用。"""
+        rows = [
+            {"体系类型": "社会体", "体系子类": None, "完成度百分比": 74.11, "__expand_level": 0},
+            {"体系类型": "军事体", "体系子类": None, "完成度百分比": 62.83, "__expand_level": 0},
+            {"体系类型": "军事体", "体系子类": "军事类型1", "完成度百分比": 64.10, "__expand_level": 1},
+        ]
+        block = _base_block()
+        block.update({
+            "type": "bar_h",
+            "template": "bar_h",
+            "rows": rows,
+            "columns": ["体系类型", "完成度百分比"],
+            "config": {"xField": "体系类型", "yField": "完成度百分比", "unit": "%"},
+        })
+        block["querySpec"].update({
+            "sqlSource": "generated",
+            "question": "两类体系毁伤任务完成度横向柱形图，支持展开子类",
+            "params": {"side": "", "dimension": "体系类型", "expandable": True},
+            "sql": "SELECT 体系类型, 体系子类, 完成度百分比, __expand_level FROM t",
+            "resultMapping": {
+                "columns": ["体系类型", "完成度百分比"], "xField": "体系类型",
+                "yField": "完成度百分比", "unit": "%", "template": "bar_h", "resultKind": "numeric",
+            },
+            "expandable": {
+                "enabled": True, "parentField": "体系类型", "childField": "体系子类",
+                "levelField": "__expand_level", "defaultExpanded": False,
+            },
+        })
+        fake_ctx = FakeCtx(rows=rows)
+        with patch.object(topic_refresh, "resolve_context", return_value=fake_ctx):
+            res = topic_refresh.refresh_block(block)
+        self.assertTrue(res["ok"], res.get("error"))
+        refreshed = res["block"]
+        self.assertEqual(refreshed["type"], "bar_h")
+        self.assertEqual(len(refreshed["rows"]), 3)
+        self.assertTrue(refreshed["querySpec"]["expandable"]["enabled"])
+        self.assertEqual(refreshed["querySpec"]["expandable"]["childField"], "体系子类")
+        self.assertEqual(refreshed["columns"], ["体系类型", "完成度百分比"])
+
     def test_summary_block_refresh_unchanged_keeps_text_without_llm(self):
         """文字总结刷新：数据未变化时不调用大模型，保留原正文与明细。"""
         rows = [{"基地": "东湾", "完好率": 80}]

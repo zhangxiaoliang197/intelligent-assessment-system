@@ -28,6 +28,7 @@ from topic_datasource import (
 )
 from topic_map_layers import combine_map_block, normalize_map_block
 import topic_config
+import topic_hierarchy
 import topic_sql_harness
 from topic_refresh import apply_query_result, compute_block_hash
 from topic_summary import generate_summary_text
@@ -328,7 +329,10 @@ def save_custom_sql(
         index = ctx.index()
     except Exception:  # noqa: BLE001
         index = None
-    raw_columns = [str(k) for k in raw_rows[0].keys()] if raw_rows and isinstance(raw_rows[0], dict) else []
+    # 层级展开：符合父子两层契约时按父级行推断展示列，再把完整父子行写回结果
+    hierarchy, _hierarchy_error = topic_hierarchy.parse_hierarchy_rows(raw_rows)
+    inference_rows = topic_hierarchy.prepare_inference_rows(hierarchy, raw_rows)
+    raw_columns = [str(k) for k in inference_rows[0].keys()] if inference_rows and isinstance(inference_rows[0], dict) else []
     roles, meanings, types = column_semantics(index, raw_columns) if index is not None else ({}, {}, {})
     params = qs.get("params") if isinstance(qs.get("params"), dict) else {}
     max_rows = resolve_row_limit(
@@ -337,8 +341,10 @@ def save_custom_sql(
         map_limit=int(topic_config.TOPIC_CUSTOM_SQL_MAP_MAX_POINTS),
         normal_limit=int(topic_config.TOPIC_CUSTOM_SQL_MAX_ROWS),
     )
+    if hierarchy:
+        max_rows = topic_hierarchy.expand_row_limit(max_rows)
     result = infer_generated_result(
-        raw_rows,
+        inference_rows,
         template_hint,
         question,
         max_rows=max_rows,
@@ -373,6 +379,14 @@ def save_custom_sql(
         degrade_hint = MAP_DEGRADE_HINT
     elif template_note:
         degrade_hint = template_note
+    if hierarchy and template not in topic_hierarchy.SUPPORTED_EXPAND_TEMPLATES:
+        coerced, coerce_hint = topic_hierarchy.coerce_supported_template(template)
+        template = coerced
+        result["forced_template"] = template
+        degrade_hint = degrade_hint or coerce_hint
+    if hierarchy:
+        result = topic_hierarchy.apply_hierarchy_to_result(result, hierarchy, raw_rows)
+        result["forced_template"] = template
 
     result["title"] = normalized_block.get("title") or result.get("title") or "分析结果"
     try:
@@ -402,6 +416,10 @@ def save_custom_sql(
         "sqlEditedAt": datetime.now().isoformat(timespec="seconds"),
         "resultMapping": result_mapping,
     })
+    if hierarchy:
+        new_qs["expandable"] = dict(hierarchy.get("config") or {})
+    else:
+        new_qs.pop("expandable", None)
 
     base: dict[str, Any] = {
         **normalized_block,

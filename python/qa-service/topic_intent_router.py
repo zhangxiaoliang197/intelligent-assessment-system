@@ -58,6 +58,10 @@ class TopicIntent:
     filter_interactive: bool = False
     # 路由给出的候选筛选取值（可为空，由后端按数据推断兜底）
     filter_options: list[str] = field(default_factory=list)
+    # 用户明确要求卡片可展开查看子级/下钻时为 true；未要求时保持 false
+    expandable: bool = False
+    # 用户希望展开的维度或子级描述（如“体系子类”“部队”），可为空
+    expand_hint: str = ""
     # 信息不足时主动澄清：一个问题 + 最多 4 个候选选项
     clarify_question: str = ""
     clarify_options: list[dict[str, str]] = field(default_factory=list)
@@ -87,6 +91,8 @@ class TopicIntent:
             "filter": self.filter,
             "filterInteractive": self.filter_interactive,
             "filterOptions": self.filter_options,
+            "expandable": self.expandable,
+            "expandHint": self.expand_hint,
             "clarifyQuestion": self.clarify_question,
             "clarifyOptions": self.clarify_options,
             "templateHint": self.template_hint,
@@ -219,6 +225,14 @@ def build_topic_candidates(
                             "items": {"type": "string"},
                             "description": "能从问题或数据集语义确定的候选筛选取值（如 [\"类型A\",\"类型B\"]），不确定则留空数组",
                         },
+                        "expandable": {
+                            "type": "boolean",
+                            "description": "用户明确要求卡片可展开查看子级/展开子类/支持下钻时填 true，否则填 null；不得默认开启",
+                        },
+                        "expandHint": {
+                            "type": "string",
+                            "description": "用户希望展开的子级或维度描述（如“体系子类”“部队”），未说明填空字符串",
+                        },
                         "templateHint": {"type": "string"},
                         "topN": {"type": "integer", "minimum": 1, "maximum": top_n_max},
                         "order": {"type": "string", "enum": ["asc", "desc"]},
@@ -266,6 +280,14 @@ def build_topic_candidates(
                             "type": "array",
                             "items": {"type": "string"},
                             "description": "能确定的候选筛选取值，不确定则留空数组",
+                        },
+                        "expandable": {
+                            "type": "boolean",
+                            "description": "用户要求给上一卡片增加展开查看子级/下钻能力时填 true，否则填 null",
+                        },
+                        "expandHint": {
+                            "type": "string",
+                            "description": "用户希望展开的子级或维度描述，未说明填空字符串",
                         },
                         "templateHint": {"type": "string", "enum": ["bar", "bar_h", "line", "pie", "table", "metric", "map", "radar", "summary"]},
                         "topN": {"type": "integer", "minimum": 1, "maximum": top_n_max},
@@ -330,6 +352,8 @@ def _build_system_prompt(candidates: list[Candidate], has_database: bool) -> str
         '  "filter": "通用筛选条件描述（如“线上渠道”“华东区域”），没有筛选条件填空字符串",\n'
         '  "filterInteractive": "用户明确要求筛选可切换（如“按红蓝筛选”“按南北地区筛选”）时填 true，否则填 null",\n'
         '  "filterOptions": ["能确定的候选筛选取值数组，不确定填空数组"],\n'
+        '  "expandable": "用户明确要求卡片可展开查看子级/展开子类/支持下钻时填 true，否则填 null",\n'
+        '  "expandHint": "用户希望展开的子级或维度描述（如“体系子类”“部队”），未说明填空字符串",\n'
         '  "templateHint": "bar/bar_h/line/pie/table/metric/map/radar/summary 或 null",\n'
         '  "topN": 数字或 null,\n'
         '  "order": "asc/desc 或 null",\n'
@@ -378,7 +402,10 @@ def _build_system_prompt(candidates: list[Candidate], has_database: bool) -> str
         "templateHint 填 summary；文字总结只是指标计算结果的一种可视化展示方式，不是评估结论，"
         "SQL 仍需按用户问题查询真实指标数据，由系统把查询结果转写为文字。\n"
         "13. 横向柱状图：用户要求「横向柱状图」「水平柱状图」「横向条形图」「条形图」时，templateHint 填 bar_h；"
-        "普通「柱状图」「排名柱状图」仍填 bar。\n\n"
+        "普通「柱状图」「排名柱状图」仍填 bar。\n"
+        "14. 层级展开：用户明确要求卡片可展开查看子级（如「可展开子类」「支持展开」「点击展开下级」「支持下钻查看明细」）时，"
+        "expandable 填 true，并在 expandHint 记录希望展开的维度或子级描述；用户未明确要求展开时 expandable 填 null，"
+        "避免每张卡片都出现展开按钮。\n\n"
         f"候选能力：\n{catalog}"
     )
 
@@ -547,6 +574,8 @@ def _parse_plan(raw: str, candidates: list[Candidate], previous_block: dict[str,
     filter_text = str(data.get("filter") or data.get("filterText") or "").strip()[:200]
     filter_interactive = data.get("filterInteractive") is True
     filter_options = _parse_filter_options(data.get("filterOptions"))
+    expandable = data.get("expandable") is True
+    expand_hint = str(data.get("expandHint") or data.get("expand_hint") or "").strip()[:100]
     if filter_interactive and not filter_text:
         # 要求可切换筛选但未说明维度时，不阻断生成，交由澄清/后端推断兜底
         filter_interactive = bool(filter_options)
@@ -656,6 +685,8 @@ def _parse_plan(raw: str, candidates: list[Candidate], previous_block: dict[str,
         filter=filter_text,
         filter_interactive=filter_interactive,
         filter_options=filter_options,
+        expandable=expandable,
+        expand_hint=expand_hint,
         clarify_question=clarify_question,
         clarify_options=clarify_options,
         template_hint=template,

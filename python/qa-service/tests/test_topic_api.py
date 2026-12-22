@@ -139,6 +139,10 @@ class TopicApiTest(unittest.TestCase):
         self.assertIsNone(topic_api._detect_side_explicit("各基地完好率"))
         self.assertEqual(topic_api._top_n("前三个是什么"), 3)
         self.assertEqual(topic_api._top_n("前 5 名"), 5)
+        self.assertTrue(topic_api._detect_expandable("展示两类体系毁伤任务完成度，支持展开子类"))
+        self.assertTrue(topic_api._detect_expandable("给第一个图加展开按钮"))
+        self.assertFalse(topic_api._detect_expandable("展示两类体系毁伤任务完成度"))
+        self.assertFalse(topic_api._detect_expandable("去掉第一个图的展开按钮"))
 
     def test_card_title_uses_router_display_title(self):
         rows = [{"品类": "a", "订单数量": 1}, {"品类": "b", "订单数量": 2}]
@@ -468,6 +472,134 @@ class TopicApiTest(unittest.TestCase):
         self.assertEqual(qs["databaseId"], "db_test")
         self.assertIn("生成 SQL", block["source"])
         self.assertTrue(block.get("dataHash"))
+
+    def test_expandable_generation_writes_hierarchy_config(self):
+        """用户要求展开且 SQL 返回父子两层结果时，卡片写入 expandable 配置并保留完整行。"""
+        rows = [
+            {"体系类型": "社会体", "体系子类": None, "完成度百分比": 74.11, "__expand_level": 0},
+            {"体系类型": "军事体", "体系子类": None, "完成度百分比": 62.83, "__expand_level": 0},
+            {"体系类型": "军事体", "体系子类": "军事类型1", "完成度百分比": 64.10, "__expand_level": 1},
+            {"体系类型": "军事体", "体系子类": "军事类型2", "完成度百分比": 66.06, "__expand_level": 1},
+        ]
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: rows
+        router_intent = make_intent(
+            tool="topic_sql_query", template_hint="bar_h",
+            expandable=True, expand_hint="体系子类",
+            normalized_question="两类体系毁伤任务完成度横向柱形图，支持展开子类",
+            display_title="两类体系毁伤任务完成度",
+        )
+        with patch.object(topic_api, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_api, "route_topic_intent", return_value=router_intent), \
+                patch.object(topic_api, "generate_sql",
+                             return_value={"ok": True, "sql": "SELECT 体系类型, 体系子类, 完成度百分比, 0 AS __expand_level FROM t", "error": ""}) as mock_gen:
+            block, _ = topic_api._generate(
+                "两类体系毁伤任务完成度横向柱形图，支持展开子类",
+                database_id="db_test", database_name="测试库",
+            )
+        self.assertIsNotNone(block)
+        self.assertEqual(block["type"], "bar_h")
+        qs = block["querySpec"]
+        self.assertTrue(qs["expandable"]["enabled"])
+        self.assertEqual(qs["expandable"]["parentField"], "体系类型")
+        self.assertEqual(qs["expandable"]["childField"], "体系子类")
+        self.assertEqual(qs["expandable"]["levelField"], "__expand_level")
+        # 展示列不包含子级列与层级辅助列，完整父子行保留在 rows 中
+        self.assertEqual(qs["resultMapping"]["columns"], ["体系类型", "完成度百分比"])
+        self.assertEqual(len(block["rows"]), 4)
+        self.assertEqual(qs["resultMapping"]["xField"], "体系类型")
+        self.assertEqual(qs["resultMapping"]["yField"], "完成度百分比")
+        self.assertTrue(mock_gen.call_args.kwargs.get("expandable"))
+
+    def test_no_expandable_button_when_not_requested(self):
+        """用户未要求展开时，即使 SQL 返回普通结果也不写入 expandable 配置。"""
+        rows = [{"体系类型": "社会体", "完成度百分比": 74.11}, {"体系类型": "军事体", "完成度百分比": 62.83}]
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: rows
+        router_intent = make_intent(
+            tool="topic_sql_query", template_hint="bar_h",
+            normalized_question="两类体系毁伤任务完成度横向柱形图",
+            display_title="两类体系毁伤任务完成度",
+        )
+        with patch.object(topic_api, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_api, "route_topic_intent", return_value=router_intent), \
+                patch.object(topic_api, "generate_sql",
+                             return_value={"ok": True, "sql": "SELECT 体系类型, 完成度百分比 FROM t", "error": ""}) as mock_gen:
+            block, _ = topic_api._generate(
+                "展示两类体系毁伤任务完成度横向柱形图",
+                database_id="db_test", database_name="测试库",
+            )
+        self.assertIsNotNone(block)
+        self.assertNotIn("expandable", block["querySpec"])
+        self.assertFalse(mock_gen.call_args.kwargs.get("expandable"))
+
+    def test_invalid_hierarchy_falls_back_without_expand_button(self):
+        """用户要求展开但结果缺少子级行时，重试用尽后降级普通卡片并提示未启用展开。"""
+        rows = [
+            {"体系类型": "社会体", "完成度百分比": 74.11, "__expand_level": 0},
+            {"体系类型": "军事体", "完成度百分比": 62.83, "__expand_level": 0},
+        ]
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: rows
+        router_intent = make_intent(
+            tool="topic_sql_query", template_hint="bar_h",
+            expandable=True, expand_hint="体系子类",
+            normalized_question="两类体系毁伤任务完成度横向柱形图，支持展开子类",
+            display_title="两类体系毁伤任务完成度",
+        )
+        with patch.object(topic_api.topic_config, "TOPIC_SQL_MAX_ATTEMPTS", 1), \
+                patch.object(topic_api, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_api, "route_topic_intent", return_value=router_intent), \
+                patch.object(topic_api, "generate_sql",
+                             return_value={"ok": True, "sql": "SELECT 体系类型, 完成度百分比, 0 AS __expand_level FROM t", "error": ""}):
+            block, _ = topic_api._generate(
+                "两类体系毁伤任务完成度横向柱形图，支持展开子类",
+                database_id="db_test", database_name="测试库",
+            )
+        self.assertIsNotNone(block)
+        self.assertNotIn("expandable", block["querySpec"])
+        self.assertIn("未启用展开", block.get("hint") or "")
+        self.assertTrue(all("__expand_level" not in r for r in block.get("rows") or []))
+
+    def test_revise_adds_expandable_to_existing_card(self):
+        """对已有卡片说“加展开按钮”时重新生成层级 SQL 并保留原卡片 id。"""
+        rows = [
+            {"体系类型": "社会体", "体系子类": None, "完成度百分比": 74.11, "__expand_level": 0},
+            {"体系类型": "军事体", "体系子类": None, "完成度百分比": 62.83, "__expand_level": 0},
+            {"体系类型": "军事体", "体系子类": "军事类型1", "完成度百分比": 64.10, "__expand_level": 1},
+        ]
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: rows
+        card = {
+            "id": "blk_1", "type": "bar_h", "template": "bar_h",
+            "title": "两类体系毁伤任务完成度",
+            "querySpec": {
+                "question": "两类体系毁伤任务完成度横向柱形图",
+                "params": {"side": "", "dimension": "体系类型"},
+                "sql": "SELECT 体系类型, 完成度百分比 FROM t",
+            },
+        }
+        router_intent = make_intent(
+            tool="topic_block_revise", intent_type="followup_block",
+            block_id="blk_1", block_no=1,
+            expandable=True, expand_hint="体系子类",
+            normalized_question="两类体系毁伤任务完成度横向柱形图，支持展开子类",
+            display_title="两类体系毁伤任务完成度",
+        )
+        with patch.object(topic_api, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_api, "route_topic_intent", return_value=router_intent), \
+                patch.object(topic_api, "generate_sql",
+                             return_value={"ok": True, "sql": "SELECT 体系类型, 体系子类, 完成度百分比, 0 AS __expand_level FROM t", "error": ""}) as mock_gen:
+            block, _ = topic_api._generate(
+                "给第一个图加展开按钮",
+                database_id="db_test", database_name="测试库",
+                previous_block=card, previous_question="两类体系毁伤任务完成度横向柱形图",
+                session_id="s1", conversation_blocks=[card],
+            )
+        self.assertIsNotNone(block)
+        self.assertEqual(block["id"], "blk_1")
+        self.assertTrue(block["querySpec"]["expandable"]["enabled"])
+        self.assertTrue(mock_gen.call_args.kwargs.get("expandable"))
 
     def test_text_block_not_dashboard_and_reply_uses_text(self):
         text_block = {"id": "b1", "type": "text", "title": "专题定制助手", "text": "你好！有什么可以帮你？"}
