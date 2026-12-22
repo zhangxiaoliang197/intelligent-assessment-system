@@ -15,7 +15,7 @@ import topic_config
 
 logger = logging.getLogger("topic.result_infer")
 
-TEMPLATES = {"map", "bar", "line", "pie", "table", "metric", "radar"}
+TEMPLATES = {"map", "bar", "bar_h", "line", "pie", "table", "metric", "radar", "summary"}
 # 雷达图维度数量下限与系列数量上限（可配置），防止"两维度雷达"或几十条系列把图挤成不可读
 RADAR_MIN_INDICATORS = max(2, int(topic_config.TOPIC_RADAR_MIN_INDICATORS))
 RADAR_MAX_SERIES = max(1, int(topic_config.TOPIC_RADAR_MAX_SERIES))
@@ -61,6 +61,49 @@ def _sample_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows[:limit]
 
 
+# 标题中需要剔除的可视化形式词：标题只说明分析主题，不说明展示形式；
+# 按长度倒序匹配，避免“横向柱状图”先被“柱状图”拆断留下残词
+_VIS_TITLE_WORDS = (
+    "横向柱状图", "横向条形图", "水平柱状图", "水平条形图", "竖向柱状图", "竖向条形图",
+    "柱状图", "柱形图", "柱型图", "条形图", "柱图",
+    "折线图", "曲线图", "趋势图", "面积图", "线形图",
+    "饼状图", "饼形图", "环形图", "圆环图", "甜甜圈图", "饼图",
+    "雷达图", "散点图", "气泡图", "仪表盘图", "仪表盘", "热力图",
+    "数据表", "明细表", "表格", "可视化图表", "可视化", "图表", "图形化",
+    "态势图", "地图", "文字总结", "文字汇总", "文字说明", "文字展示",
+)
+# 展示方式修饰语整体模式：如“用柱状图展示”“以饼图形式呈现”“通过表格查看”
+_VIS_TITLE_PHRASE_RE = re.compile(
+    r"(?:使用|采用|通过|用|以)(?:"
+    + "|".join(sorted(_VIS_TITLE_WORDS, key=len, reverse=True))
+    + r")(?:的形式|形式|方式)?(?:展示|呈现|显示|查看|表达|输出|对比)?"
+)
+_VIS_TITLE_WORD_RE = re.compile("|".join(sorted(_VIS_TITLE_WORDS, key=len, reverse=True)))
+
+
+def strip_visualization_words(text: str) -> str:
+    """剔除标题中的可视化形式词，使标题只保留分析主题。
+
+    例：「各体系毁伤任务完成度柱形图」→「各体系毁伤任务完成度」；
+    「统计订单数量，用饼图展示各品类占比」→「统计订单数量，各品类占比」。
+    """
+    value = str(text or "").strip()
+    if not value:
+        return ""
+    # 先整体移除“用柱状图展示”这类展示方式修饰语，避免只删形式词留下残句
+    value = _VIS_TITLE_PHRASE_RE.sub("", value)
+    # 再移除标题中间或末尾残留的可视化形式词
+    value = _VIS_TITLE_WORD_RE.sub("", value)
+    # 清理首尾标点、残留“的”与重复标点
+    value = re.sub(r"^[的，。；;：:、,.\s]+", "", value)
+    value = re.sub(r"[的，。；;：:、,.\s]+$", "", value)
+    value = re.sub(r"的(?=[，。；;：:、,.\s]|$)", "", value)
+    value = re.sub(r"([，。；;：:、,.])\1+", r"\1", value)
+    # 去掉句首单独的展示动词，如“展示各基地完好率”
+    value = re.sub(r"^(?:展示|显示|呈现|查看|输出)", "", value)
+    return value.strip()
+
+
 def make_result_title(question: str, max_len: int | None = None) -> str:
     """根据用户问题生成完整自然的卡片标题，避免固定字数截断出现半个括号等残句。"""
     if max_len is None:
@@ -75,6 +118,8 @@ def make_result_title(question: str, max_len: int | None = None) -> str:
             text = text[:idx].strip()
             break
     text = text.strip().rstrip("，。；;：:、., ")
+    # 标题只保留分析主题，剔除柱形图/饼图/表格/地图等可视化形式词
+    text = strip_visualization_words(text)
     if not text:
         return "分析结果"
     if len(text) <= max_len:
@@ -116,6 +161,9 @@ def validate_template(template: str, result: dict[str, Any], max_pie: int | None
         if len(rows) > RADAR_MAX_SERIES:
             return "bar"
         return "radar"
+    if template == "summary":
+        # 文字总结：有结果行即可展示；无结果时由下方空结果规则降级为 text，避免空白卡片
+        return "summary" if rows else "text"
     if not rows and kind not in ("geo", "list"):
         return "text"
     return template
@@ -147,7 +195,7 @@ def choose_template_with_hint(
         candidate = "bar"
     if kind == "status" and candidate == "metric":
         candidate = "pie"
-    if kind == "list" and candidate not in ("table", "bar", "line", "pie"):
+    if kind == "list" and candidate not in ("table", "bar", "bar_h", "line", "pie", "summary"):
         candidate = "table"
     # 用户显式要求饼图时允许更多分类；超过显式上限则降级柱状图并提示
     # 自动推断出的饼图仍按自动分类上限做可读性保护。

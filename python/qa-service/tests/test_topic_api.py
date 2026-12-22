@@ -156,7 +156,8 @@ class TopicApiTest(unittest.TestCase):
             block, _ = topic_api._generate(
                 "商品前是种品类的占比饼图", database_id="db_test", database_name="测试库",
             )
-        self.assertEqual(block["title"], "商品品类前10种占比饼图")
+        # 卡片标题剔除可视化形式词，只保留分析主题
+        self.assertEqual(block["title"], "商品品类前10种占比")
         self.assertEqual(block["query"], "商品前是种品类的占比饼图")
         self.assertEqual(
             block["querySpec"]["question"],
@@ -188,13 +189,28 @@ class TopicApiTest(unittest.TestCase):
         result = topic_api._infer_generated_result(
             [{"品类": "a", "订单数量": 1}, {"品类": "b", "订单数量": 2}], "pie", question,
         )
-        self.assertEqual(result["title"], "统计各订单品类的订单数量，用饼图展示各品类占比")
+        self.assertEqual(result["title"], "统计各订单品类的订单数量，各品类占比")
         self.assertFalse(result["title"].endswith("（"))
         # 超长无标点问题时按自然断句或补省略号，不出现半个括号
         very_long = "请帮我统计最近一年内所有区域的订单数量和销售额并且按订单数量从高到低进行排序然后输出详细明细结果"
         title = topic_api._make_result_title(very_long)
         self.assertLessEqual(len(title), 41)
         self.assertNotIn("（", title)
+
+    def test_result_title_strips_visualization_words(self):
+        """卡片标题只表达分析主题，不包含柱形图/饼图/表格/地图等可视化形式词。"""
+        self.assertEqual(
+            topic_api._make_result_title("各体系毁伤任务完成度柱形图"),
+            "各体系毁伤任务完成度",
+        )
+        self.assertEqual(
+            topic_api._make_result_title("用横向柱状图展示红方各基地战备完好率"),
+            "红方各基地战备完好率",
+        )
+        self.assertEqual(
+            topic_api._make_result_title("红方各基地战备完好率的柱状图"),
+            "红方各基地战备完好率",
+        )
 
     def test_infer_result_detects_geo_points(self):
         result = topic_api._infer_generated_result(
@@ -252,6 +268,92 @@ class TopicApiTest(unittest.TestCase):
         self.assertEqual(topic_api._detect_template_hint("用雷达图对比双方"), "radar")
         self.assertEqual(topic_api._detect_template_hint("各机型能力对比"), "radar")
         self.assertNotEqual(topic_api._detect_template_hint("雷达站分布情况"), "radar")
+
+    def test_choose_template_summary(self):
+        """文字总结：数值型与明细型结果均保持 summary，不被强制降级为表格。"""
+        numeric = {"rows": [{"基地": "东湾", "完好率": 80}], "result_kind": "numeric",
+                   "forced_template": "bar", "geo_points": [], "geo_routes": []}
+        self.assertEqual(topic_api._choose_template(numeric, "summary", "base"), "summary")
+        list_result = {"rows": [{"基地": "东湾", "状态": "正常"}], "result_kind": "list",
+                       "forced_template": "table", "geo_points": [], "geo_routes": []}
+        self.assertEqual(topic_api._choose_template(list_result, "summary", "base"), "summary")
+
+    def test_detect_template_hint_summary(self):
+        """文字总结关键词识别：文字总结/文字展示命中 summary。"""
+        self.assertEqual(topic_api._detect_template_hint("用文字总结红蓝双方制空权对比"), "summary")
+        self.assertEqual(topic_api._detect_template_hint("把各基地完好率用文字展示"), "summary")
+
+    def test_generate_summary_block_with_text(self):
+        """文字总结板块：照常取数、保留明细，并由总结器写入中性文字正文。"""
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: [
+            {"基地": "东湾", "完好率": 80},
+            {"基地": "西湾", "完好率": 75},
+        ]
+        intent = make_intent(tool="topic_sql_query", template_hint="summary",
+                             normalized_question="用文字总结各基地战备完好率")
+        with patch.object(topic_api, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_api, "route_topic_intent", return_value=intent), \
+                patch.object(topic_api, "generate_sql",
+                             return_value={"ok": True, "sql": "SELECT 基地, 完好率 FROM t", "error": ""}), \
+                patch.object(topic_api, "generate_summary_text",
+                             return_value="东湾完好率为80，西湾完好率为75。") as mock_summary:
+            block, _ = topic_api._generate(
+                "用文字总结各基地战备完好率", database_id="db_test", database_name="测试库",
+            )
+        self.assertEqual(block["type"], "summary")
+        self.assertEqual(block["template"], "summary")
+        self.assertEqual(block["text"], "东湾完好率为80，西湾完好率为75。")
+        self.assertEqual(block["querySpec"]["resultMapping"]["template"], "summary")
+        self.assertEqual(2, len(block["rows"]))
+        mock_summary.assert_called_once()
+
+    def test_choose_template_bar_h(self):
+        """横向柱状图：显式指定 bar_h 时保持横向柱状图类型。"""
+        result = {"rows": [{"基地": "东湾", "完好率": 80}], "result_kind": "numeric",
+                  "forced_template": "bar", "geo_points": [], "geo_routes": []}
+        self.assertEqual(topic_api._choose_template(result, "bar_h", "base"), "bar_h")
+
+    def test_detect_template_hint_bar_h(self):
+        """横向柱状图关键词识别：横向柱状图/条形图命中 bar_h，普通柱状图仍为 bar。"""
+        self.assertEqual(topic_api._detect_template_hint("用横向柱状图展示红方各基地战备完好率"), "bar_h")
+        self.assertEqual(topic_api._detect_template_hint("用条形图展示蓝方各基地完好率排名"), "bar_h")
+        self.assertEqual(topic_api._detect_template_hint("展示红方各基地完好率柱状图"), "bar")
+
+    def test_generate_bar_h_block_structure(self):
+        """横向柱状图板块：保留明细数据与配置，resultMapping 模板为 bar_h。"""
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: [
+            {"基地": "东湾", "完好率": 80},
+            {"基地": "西湾", "完好率": 75},
+        ]
+        intent = make_intent(tool="topic_sql_query", template_hint="bar_h",
+                             normalized_question="用横向柱状图展示红方各基地战备完好率")
+        with patch.object(topic_api, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_api, "route_topic_intent", return_value=intent), \
+                patch.object(topic_api, "generate_sql",
+                             return_value={"ok": True, "sql": "SELECT 基地, 完好率 FROM t", "error": ""}):
+            block, _ = topic_api._generate(
+                "用横向柱状图展示红方各基地战备完好率", database_id="db_test", database_name="测试库",
+            )
+        self.assertEqual(block["type"], "bar_h")
+        self.assertEqual(block["template"], "bar_h")
+        self.assertEqual(block["querySpec"]["resultMapping"]["template"], "bar_h")
+        self.assertEqual(2, len(block["rows"]))
+        self.assertTrue(block.get("config", {}).get("xField"))
+
+    def test_fallback_summary_describes_data_only(self):
+        """确定性兜底文字：只陈述记录条数、字段与数值极值。"""
+        from topic_summary import build_fallback_summary
+        text = build_fallback_summary(
+            "各基地战备完好率",
+            [{"基地": "东湾", "完好率": 80}, {"基地": "西湾", "完好率": 75}],
+            ["基地", "完好率"],
+            "各基地战备完好率",
+        )
+        self.assertIn("2 条记录", text)
+        self.assertIn("80", text)
+        self.assertIn("75", text)
 
     def test_build_radar_data_mapping(self):
         """雷达数据推导：数值列作维度，每行作一个系列。"""

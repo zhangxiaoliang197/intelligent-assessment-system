@@ -38,6 +38,7 @@ from topic_result_infer import (
     resolve_row_limit,
 )
 from topic_sql_generator import generate_sql
+from topic_summary import generate_summary_text
 
 logger = logging.getLogger("topic.refresh")
 
@@ -57,6 +58,8 @@ def compute_block_hash(block: dict[str, Any]) -> str:
         "circles": block.get("circles"),
         "value": block.get("value"),
         "unit": block.get("unit"),
+        # 文字总结板块的正文变化也需要被前端感知
+        "text": block.get("text"),
     }
     return _json_hash(payload)
 
@@ -207,8 +210,40 @@ def apply_query_result(
     rows = result.get("rows") or []
     forced_template = result.get("forced_template")
     title = result.get("title") or out.get("title") or "分析结果"
+    existing_type = out.get("type")
+    # 文字总结：有结果模板或原卡片即文字总结时保持 summary，不被 list/geo 分支强制改成表格或地图
+    is_summary_target = bool(
+        forced_template == "summary"
+        or (not forced_template and str(existing_type or "") == "summary")
+    )
+    has_geo_result = bool(
+        result_kind == "geo" or result.get("geo_points") or result.get("geo_routes")
+    )
 
-    if result_kind == "geo" or result.get("geo_points") or result.get("geo_routes"):
+    if is_summary_target and not has_geo_result:
+        # 文字总结板块：保留 rows/columns/config 供数据下钻与刷新比对，正文 text 由刷新编排按数据变化重建
+        out["type"] = "summary"
+        out["template"] = "summary"
+        out["title"] = title
+        out["rows"] = rows
+        columns = list(result.get("columns") or (list(rows[0].keys()) if rows and isinstance(rows[0], dict) else []))
+        out["columns"] = columns
+        x_field = result.get("x_field") or (columns[0] if columns else "项目")
+        y_field = result.get("y_field") or (columns[1] if len(columns) > 1 else "数值")
+        out["config"] = {
+            "xField": x_field,
+            "yField": y_field,
+            "unit": result.get("unit", ""),
+        }
+        out.pop("indicators", None)
+        out.pop("series", None)
+        out.pop("geoPoints", None)
+        out.pop("routes", None)
+        out.pop("circles", None)
+        out.pop("layers", None)
+        out["rowCount"] = int(result.get("row_count") or len(rows))
+        out["truncated"] = bool(result.get("truncated"))
+    elif result_kind == "geo" or result.get("geo_points") or result.get("geo_routes"):
         out["type"] = "map"
         out["template"] = "map"
         out["title"] = title
@@ -234,12 +269,11 @@ def apply_query_result(
         out.pop("circles", None)
         out.pop("layers", None)
     else:
-        existing_type = out.get("type")
         if result_kind == "status":
             target_type = forced_template or "pie"
         elif forced_template:
             target_type = forced_template
-        elif existing_type in ("bar", "line", "pie", "table", "metric", "map", "radar"):
+        elif existing_type in ("bar", "bar_h", "line", "pie", "table", "metric", "map", "radar", "summary"):
             target_type = existing_type
         else:
             target_type = "bar"
@@ -501,6 +535,29 @@ def _refresh_single_block(
         else:
             result, _ = _refresh_generated(block, ctx, filter_override)
         new_block = apply_query_result(block, result, qs.get("params") or {})
+        # 文字总结板块：仅当查询结果变化或正文缺失时用新数据重建文字，避免定时刷新重复调用大模型
+        if str(new_block.get("type") or "") == "summary":
+            old_hash = compute_block_hash(block)
+            new_hash = compute_block_hash(new_block)
+            has_text = bool(str(new_block.get("text") or "").strip())
+            if old_hash != new_hash or not has_text:
+                question = str(
+                    (new_block.get("querySpec") or {}).get("question")
+                    or new_block.get("query")
+                    or ""
+                )
+                new_block["text"] = generate_summary_text(
+                    question=question,
+                    rows=new_block.get("rows") or [],
+                    columns=new_block.get("columns") or [],
+                    title=str(new_block.get("title") or ""),
+                )
+                new_block["dataHash"] = compute_block_hash(new_block)
+                logger.info(
+                    "文字总结刷新重建正文: block=%s, dataChanged=%s, rows=%s, chars=%s",
+                    new_block.get("id"), old_hash != new_hash, len(new_block.get("rows") or []),
+                    len(str(new_block.get("text") or "")),
+                )
         # 地图板块刷新后同步图层结构与降级提示
         if str(block.get("type") or "") == "map":
             if new_block.get("type") == "map":

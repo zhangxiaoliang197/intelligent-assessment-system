@@ -5,7 +5,7 @@
       <aside class="topic-side">
         <div class="side-head">
           <div class="side-title">
-            <el-icon color="#8b5cf6"><DataAnalysis /></el-icon>
+            <el-icon color="#0C84F0"><DataAnalysis /></el-icon>
             <span>专题定制</span>
           </div>
           <div class="side-actions">
@@ -27,7 +27,7 @@
               />
             </el-select>
             <el-button size="small" @click="openHistory">历史专题</el-button>
-            <el-button size="small" type="primary" :disabled="!blocks.length" @click="saveTopic">保存专题</el-button>
+            <el-button size="small" type="primary" :loading="savingTopic" :disabled="!blocks.length" @click="saveTopic">保存专题</el-button>
           </div>
         </div>
 
@@ -95,6 +95,11 @@
           />
           <el-button type="primary" :loading="generating" :disabled="!input.trim() || !selectedDataSourceId" @click="submit">生成</el-button>
         </div>
+
+        <!-- 五模块统一切换栏：位于左侧输入框下方文档流内，不遮挡右侧看板 -->
+        <div class="topic-switch-bar">
+          <ToolSwitchBar />
+        </div>
       </aside>
 
       <!-- 右侧：实时预览 dashboard -->
@@ -110,17 +115,13 @@
         <TopicBoard
           :blocks="blocks"
           :highlight-id="highlightBlockId"
+          :show-source="false"
           @remove="removeBlock"
           @layout-change="onLayoutChange"
           @open-detail="openBlockDetail"
           @filter-change="onBlockFilterChange"
         />
       </main>
-    </div>
-
-    <!-- 五模块统一切换栏：悬浮定位，与智能问答/指标分析的视觉位置对齐，不占用布局空间 -->
-    <div class="topic-switch-bar">
-      <ToolSwitchBar />
     </div>
 
     <!-- 卡片数据表与 SQL 下钻弹窗 -->
@@ -169,6 +170,8 @@ const input = ref('')
 const generating = ref(false)
 // 首轮专题标题最大字符数（与后端 TOPIC_TITLE_MAX_CHARS 展示口径一致，避免过长标题）
 const TOPIC_TITLE_MAX_CHARS = 40
+// 用户保存专题时自定义名称的最大字符数（后端接口上限 200）
+const TOPIC_SAVE_TITLE_MAX_CHARS = 100
 // 专题长耗时接口（提问生成/刷新/筛选切换）单独放宽超时：意图路由走大模型可能超过 30 秒，
 // 全局 30 秒超时会前端报错但后端仍成功落库，造成"报错却有结果"的错位体验
 const TOPIC_API_TIMEOUT_MS = 120000
@@ -182,6 +185,8 @@ const messages = ref<Array<{
 // 已点选的澄清选项（消息下标 -> true），防止重复提交
 const clarifyAnswered = ref<Record<number, boolean>>({})
 const topicTitle = ref('')
+// 保存专题请求进行中：禁用按钮避免重复提交产生多条专题
+const savingTopic = ref(false)
 const chatArea = ref<HTMLElement | null>(null)
 const currentTopicId = ref('')
 // 是否处于历史专题查看模式：决定自动刷新请求打向专题接口还是会话接口
@@ -346,6 +351,7 @@ function onDataSourceChange(id: string) {
 
 const examples = [
   '展示红蓝双方制空权指数对比柱状图',
+  '用文字总结红蓝双方制空权对比',
   '展示红方各基地战备完好率',
   '展示红方各基地任务完成率表格',
   '展示蓝方出动架次',
@@ -590,11 +596,32 @@ async function removeBlock(id: string) {
 }
 
 async function saveTopic() {
-  if (!blocks.value.length) return
+  if (!blocks.value.length || savingTopic.value) return
+  // 保存前让用户自定义专题名称，取消则不保存
+  let customTitle = ''
+  try {
+    const { value } = await ElMessageBox.prompt('请输入专题名称', '保存专题', {
+      confirmButtonText: '保存',
+      cancelButtonText: '取消',
+      inputValue: topicTitle.value || '未命名专题',
+      inputPlaceholder: '请输入专题名称',
+      inputValidator: (val: string) => {
+        const text = String(val || '').trim()
+        if (!text) return '专题名称不能为空'
+        if (text.length > TOPIC_SAVE_TITLE_MAX_CHARS) return `专题名称不能超过 ${TOPIC_SAVE_TITLE_MAX_CHARS} 个字符`
+        return true
+      }
+    })
+    customTitle = String(value || '').trim()
+  } catch {
+    return // 用户取消保存
+  }
+  if (!customTitle) return
+  savingTopic.value = true
   try {
     const res: any = await api.post('/topic/save', {
       id: currentTopicId.value || '',
-      title: topicTitle.value || '未命名专题',
+      title: customTitle,
       databaseId: selectedDataSourceId.value,
       databaseName: selectedDataSourceName.value,
       blocks: blocks.value
@@ -602,6 +629,8 @@ async function saveTopic() {
     const id = res?.id
     if (id) {
       currentTopicId.value = id
+      // 同步页面上显示的专题名称，重命名已保存专题后标题立即更新
+      topicTitle.value = customTitle
       await loadTopics()
       historyVisible.value = false
       const url = `${location.origin}/topic/view/${id}`
@@ -609,6 +638,8 @@ async function saveTopic() {
     }
   } catch (e: any) {
     ElMessage.error(e?.serverMessage || '保存失败')
+  } finally {
+    savingTopic.value = false
   }
 }
 
@@ -694,47 +725,71 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.topic-customize { display: flex; height: 100%; min-height: 0; }
-/* 悬浮切换栏：对齐智能问答/指标分析/评估分析页视觉位置（输入区距底 24px + 组件自带 margin-bottom 14px；260px 侧栏使主列中心偏右 130px） */
-.topic-switch-bar { position: fixed; bottom: 24px; left: calc(50% + 130px); transform: translateX(-50%); z-index: 100; }
-.topic-side { flex: 0 0 42%; min-width: 0; display: flex; flex-direction: column; border-right: 1px solid #e5e7eb; background: #fff; }
-.side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid #eef2f6; }
-.side-title { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; color: #111827; flex-shrink: 0; }
+.topic-customize {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  /* 背景图按展示区域比例等比缩放铺满整个区域（cover），无留白；定位偏下以保留地球主体，超出部分自然裁切 */
+  background: #E7EDFA url('/topic-customize-bg.png') center bottom / cover no-repeat;
+}
+/* 五模块统一切换栏：位于左侧输入框下方文档流内，窄栏下紧凑排列并自动换行 */
+.topic-switch-bar { flex-shrink: 0; padding: 0 12px 12px; }
+.topic-switch-bar :deep(.tools-bar) { margin-bottom: 0; gap: 6px; }
+.topic-switch-bar :deep(.tool-item) { padding: 5px 10px; }
+.topic-switch-bar :deep(.tool-name) { font-size: 12px; }
+.topic-side {
+  flex: 0 0 42%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid rgba(56, 128, 200, 0.14);
+  /* 半透明白底让整页背景图在左侧对话区隐约透出，同时保证文字可读 */
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+.side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid #E8F0FA; }
+.side-title { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; color: #24303C; flex-shrink: 0; }
 .side-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex: 1; min-width: 0; }
-.side-convs { display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid #eef2f6; }
-.ds-label { font-size: 12px; color: #6b7280; flex-shrink: 0; }
+.side-convs { display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid #E8F0FA; }
+.ds-label { font-size: 12px; color: #5B6B7F; flex-shrink: 0; }
 .ds-select { width: 140px; }
 .conv-select { flex: 1; min-width: 0; }
 .main-head-right { display: flex; align-items: center; gap: 8px; }
 .chat-area { flex: 1; min-height: 0; overflow-y: auto; padding: 16px; }
 .chat-welcome { display: flex; flex-direction: column; gap: 8px; }
-.welcome-title { font-size: 15px; font-weight: 600; color: #111827; margin: 0; }
-.welcome-sub { font-size: 12px; color: #6b7280; margin: 4px 0; }
+.welcome-title { font-size: 15px; font-weight: 600; color: #24303C; margin: 0; }
+.welcome-sub { font-size: 12px; color: #5B6B7F; margin: 4px 0; }
 .welcome-examples { display: flex; flex-direction: column; gap: 6px; }
-.example-chip { text-align: left; padding: 8px 12px; border: 1px solid #e5e7eb; border-radius: 8px; background: #f8fafc; color: #374151; font-size: 13px; cursor: pointer; }
-.example-chip:hover { border-color: #8b5cf6; background: #f5f3ff; }
+.example-chip { text-align: left; padding: 8px 12px; border: 1px solid #E2ECF7; border-radius: 8px; background: #F7FAFF; color: #44566C; font-size: 13px; cursor: pointer; }
+.example-chip:hover { border-color: #6CCCFC; background: #EEF7FF; }
 .msg { display: flex; margin-bottom: 10px; }
 .msg.user { justify-content: flex-end; }
 .msg-bubble { max-width: 85%; padding: 8px 12px; border-radius: 10px; font-size: 13px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
-.msg.user .msg-bubble { background: #8b5cf6; color: #fff; border-top-right-radius: 2px; }
-.msg.assistant .msg-bubble { background: #f1f5f9; color: #111827; border-top-left-radius: 2px; }
-.msg-bubble.loading { color: #94a3b8; }
+.msg.user .msg-bubble { background: linear-gradient(135deg, #0C84F0, #0C6CA8); color: #fff; border-top-right-radius: 2px; }
+.msg.assistant .msg-bubble { background: #F2F7FD; color: #24303C; border-top-left-radius: 2px; }
+.msg-bubble.loading { color: #8C9AAE; }
 /* 澄清交互：候选选项 chips */
 .clarify-options { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; max-width: 85%; }
-.clarify-chip { padding: 5px 12px; border: 1px solid #c7d2fe; border-radius: 999px; background: #eef2ff; color: #4338ca; font-size: 12px; cursor: pointer; transition: background 0.15s; }
-.clarify-chip:hover:not(:disabled) { background: #e0e7ff; border-color: #818cf8; }
+.clarify-chip { padding: 5px 12px; border: 1px solid #C5E1FA; border-radius: 999px; background: #EEF7FF; color: #0C6CA8; font-size: 12px; cursor: pointer; transition: background 0.15s; }
+.clarify-chip:hover:not(:disabled) { background: #DFF0FF; border-color: #6CCCFC; }
 .clarify-chip:disabled { opacity: 0.55; cursor: default; }
-.composer { display: flex; gap: 8px; padding: 12px; border-top: 1px solid #eef2f6; }
+.composer { display: flex; gap: 8px; padding: 12px; border-top: 1px solid #E8F0FA; }
 .composer .el-input { flex: 1; }
-.topic-main { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 16px; }
+.topic-main { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 16px; background: transparent; }
+/* 右侧看板去掉自带底色与网格，直接透出专题定制整页背景图 */
+.topic-main :deep(.topic-board.theme-light) { background: transparent; }
 .main-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
-.main-title { font-size: 15px; font-weight: 600; color: #111827; }
-.main-meta { font-size: 12px; color: #94a3b8; }
-.history-empty { padding: 40px 0; text-align: center; color: #94a3b8; font-size: 13px; }
+.main-title { display: flex; align-items: center; gap: 6px; font-size: 15px; font-weight: 600; color: #24303C; }
+/* 标题前蓝色双箭头装饰，对齐参考图卡片标题风格 */
+.main-title::before { content: '»'; color: #0C84F0; font-weight: 700; letter-spacing: -1px; }
+.main-meta { font-size: 12px; color: #8C9AAE; }
+.history-empty { padding: 40px 0; text-align: center; color: #8C9AAE; font-size: 13px; }
 .history-list { display: flex; flex-direction: column; gap: 8px; }
-.history-item { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid #e5e7eb; border-radius: 10px; }
+.history-item { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid #E3EEF9; border-radius: 10px; background: #FFFFFF; }
+.history-item:hover { background: #F7FBFF; border-color: #CFE3FA; }
 .history-main { flex: 1; min-width: 0; cursor: pointer; }
-.history-title { font-size: 13px; font-weight: 600; color: #111827; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.history-meta { font-size: 12px; color: #94a3b8; margin-top: 3px; }
+.history-title { font-size: 13px; font-weight: 600; color: #24303C; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-meta { font-size: 12px; color: #8C9AAE; margin-top: 3px; }
 .history-actions { flex-shrink: 0; display: flex; flex-direction: column; }
 </style>

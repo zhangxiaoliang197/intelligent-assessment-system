@@ -72,6 +72,43 @@ class TopicIntentRouterTest(unittest.TestCase):
             )
         self.assertEqual("radar", intent.template_hint)
 
+    def test_route_accepts_summary_template_hint(self):
+        """路由 templateHint=summary 被接受并透传，供文字总结板块生成使用。"""
+        payload = {
+            "intent": "new_block", "tool": "topic_sql_query",
+            "templateHint": "summary",
+            "normalizedQuestion": "用文字总结红蓝双方制空权对比",
+            "displayTitle": "红蓝双方制空权对比文字总结",
+            "reason": "用户要求用文字方式展示指标结果", "confidence": 0.9,
+        }
+        fake_llm = lambda system, user: json.dumps(payload, ensure_ascii=False)
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=fake_llm):
+            intent = router_mod.route_topic_intent(
+                "用文字总结红蓝双方制空权对比", database_id="db_1", database_name="库",
+            )
+        self.assertEqual("summary", intent.template_hint)
+        # 路由给出的标题同样剔除可视化形式词
+        self.assertEqual("红蓝双方制空权对比", intent.display_title)
+
+    def test_route_accepts_bar_h_template_hint(self):
+        """路由 templateHint=bar_h 被接受并透传，供横向柱状图板块生成使用。"""
+        payload = {
+            "intent": "new_block", "tool": "topic_sql_query",
+            "templateHint": "bar_h",
+            "normalizedQuestion": "用横向柱状图展示红方各基地战备完好率",
+            "displayTitle": "红方各基地战备完好率横向柱状图",
+            "reason": "用户要求横向柱状图", "confidence": 0.9,
+        }
+        fake_llm = lambda system, user: json.dumps(payload, ensure_ascii=False)
+        with patch.object(router_mod, "_load_llm_config", return_value={"apiKey": "k", "apiUrl": "u", "model": "m"}), \
+                patch.object(router_mod, "_make_llm_call", return_value=fake_llm):
+            intent = router_mod.route_topic_intent(
+                "用横向柱状图展示红方各基地战备完好率", database_id="db_1", database_name="库",
+            )
+        self.assertEqual("bar_h", intent.template_hint)
+        self.assertEqual("红方各基地战备完好率", intent.display_title)
+
     def test_revise_block_id_normalized_to_previous_block(self):
         payload = {
             "intent": "followup_block", "tool": "topic_block_revise",

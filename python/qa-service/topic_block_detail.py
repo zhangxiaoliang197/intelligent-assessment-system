@@ -30,6 +30,7 @@ from topic_map_layers import combine_map_block, normalize_map_block
 import topic_config
 import topic_sql_harness
 from topic_refresh import apply_query_result, compute_block_hash
+from topic_summary import generate_summary_text
 from topic_result_infer import (
     MAP_DEGRADE_HINT,
     TRUNCATED_REASON_SOURCE,
@@ -320,7 +321,7 @@ def save_custom_sql(
         )
 
     existing_type = str(block.get("type") or block.get("template") or "")
-    template_hint = existing_type if existing_type in ("map", "bar", "line", "pie", "table", "metric", "radar") else None
+    template_hint = existing_type if existing_type in ("map", "bar", "bar_h", "line", "pie", "table", "metric", "radar", "summary") else None
     question = str(normalized_block.get("title") or qs.get("question") or "分析结果")
     index: SchemaIndex | None = None
     try:
@@ -421,6 +422,14 @@ def save_custom_sql(
     updated["query"] = str(normalized_block.get("query") or qs.get("question") or "")
     updated["stale"] = False
     updated["refreshError"] = ""
+    if str(updated.get("type") or "") == "summary":
+        # 文字总结卡片保存自定义 SQL 后，按新结果重新生成文字正文
+        updated["text"] = generate_summary_text(
+            question=str(new_qs.get("question") or updated.get("query") or ""),
+            rows=updated.get("rows") or [],
+            columns=updated.get("columns") or [],
+            title=str(updated.get("title") or ""),
+        )
     if degrade_hint:
         updated["hint"] = degrade_hint
         updated.pop("layers", None)

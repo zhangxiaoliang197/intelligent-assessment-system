@@ -50,7 +50,7 @@
               >{{ blockNoOf(item.i) }}</span>
               <span class="topic-block-title" :title="blockById(item.i).title">{{ blockById(item.i).title }}</span>
               <el-tag
-                v-if="blockById(item.i).source"
+                v-if="showSource && blockById(item.i).source"
                 size="small"
                 :type="blockById(item.i).sql ? 'success' : 'info'"
                 effect="plain"
@@ -113,6 +113,7 @@
                 <el-option v-if="hasMapData(blockById(item.i))" label="地图" value="map" />
                 <el-option v-if="hasRadarData(blockById(item.i))" label="雷达图" value="radar" />
                 <el-option label="柱状图" value="bar" />
+                <el-option label="横向柱状图" value="bar_h" />
                 <el-option label="折线图" value="line" />
                 <el-option label="饼图" value="pie" />
                 <el-option label="表格" value="table" />
@@ -176,7 +177,20 @@
               </el-table>
             </div>
 
-            <!-- ECharts 图表（柱 / 折线 / 饼 / 雷达 / 仪表盘） -->
+            <!-- 横向柱状图：参考图「左侧指标名 + 中间圆角进度条 + 右侧数值/占比」布局（纯展示样式） -->
+            <div v-else-if="blockById(item.i).type === 'bar_h'" class="block-progress-list">
+              <div v-for="row in progressRowsOf(blockById(item.i))" :key="row.key" class="progress-row">
+                <span class="progress-label" :title="row.label">{{ row.label }}</span>
+                <div class="progress-track">
+                  <div class="progress-fill" :style="{ width: row.fill + '%' }"></div>
+                </div>
+                <span class="progress-value">{{ row.valueText }}<small v-if="row.unit">{{ row.unit }}</small></span>
+                <span class="progress-ratio">{{ row.ratioText }}</span>
+              </div>
+              <div v-if="!progressRowsOf(blockById(item.i)).length" class="progress-empty">暂无数据</div>
+            </div>
+
+            <!-- ECharts 图表（柱 / 折线 / 环形图 / 雷达 / 仪表盘） -->
             <div
               v-else-if="['bar', 'line', 'pie', 'radar', 'gauge'].includes(blockById(item.i).type)"
               class="block-chart"
@@ -195,7 +209,7 @@
               <div v-else class="map-hint">{{ blockById(item.i).hint || '暂无地理数据' }}</div>
             </div>
 
-            <!-- 研判摘要 -->
+            <!-- 文字总结：按用户提问把查询到的指标结果用文字展示 -->
             <div v-else-if="blockById(item.i).type === 'summary'" class="block-summary-card">
               {{ blockById(item.i).text }}
             </div>
@@ -237,7 +251,7 @@
                 {{ mapBlock.layers.length }} 个图层
               </el-tag>
               <el-tag
-                v-if="mapBlock.source"
+                v-if="showSource && mapBlock.source"
                 size="small"
                 :type="mapBlock.sql ? 'success' : 'info'"
                 effect="plain"
@@ -372,10 +386,13 @@ const props = withDefaults(defineProps<{
   theme?: 'light' | 'command' | 'slate'
   /** 本轮被原地更新的卡片 id，用于短暂高亮提示 */
   highlightId?: string
+  /** 是否在标题右侧展示数据来源标签（「业务库 · 数据库名 · 生成 SQL」）；专题定制页不展示 */
+  showSource?: boolean
 }>(), {
   readonly: false,
   theme: 'light',
-  highlightId: ''
+  highlightId: '',
+  showSource: true
 })
 
 const emit = defineEmits<{
@@ -397,10 +414,11 @@ const chartEls = new Map<string, HTMLElement>()
 let resizeObserver: ResizeObserver | null = null
 
 const isDark = computed(() => props.theme === 'command')
+// 浅色主题采用参考图的科技蓝+橙色点缀配色；暗色主题保持原有高对比配色
 const PALETTE = computed(() =>
   isDark.value
     ? ['#38bdf8', '#34d399', '#fbbf24', '#f87171', '#a78bfa', '#22d3ee']
-    : ['#2563eb', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4']
+    : ['#0C84F0', '#0C6CA8', '#6CCCFC', '#E4900C', '#00489C', '#F0A830', '#0C90CC', '#F5B84A']
 )
 
 // ── 交互式筛选：卡片右上角切换展示某个取值 ──
@@ -550,7 +568,8 @@ function computeLayoutFromBlocks(blocks: any[], cols: number): LayoutItem[] {
     // 明细表格默认占满左侧列宽：5~6 列在窄宽度下会被截断
     const wide = (b.span || 1) >= 2 || ['kpi_group', 'map', 'summary', 'table'].includes(b.type)
     const w = cols === 6 ? 6 : (wide ? 12 : 6)
-    const h = b.type === 'kpi_group' || b.type === 'summary' ? 4 : (b.type === 'table' ? 10 : 8)
+    // 文字总结默认高度略高于 KPI 卡，减少 200~350 字总结的滚动
+    const h = b.type === 'kpi_group' ? 4 : (b.type === 'summary' ? 6 : (b.type === 'table' ? 10 : 8))
     if (curX + w > cols) {
       curX = 0
       curY += rowMaxH
@@ -704,8 +723,55 @@ function buildChartOption(block: any): any {
   const rows = block.rows || []
   const config = block.config || {}
   const unit = config.unit || block.unit || ''
-  const textColor = isDark.value ? '#cbd5e1' : '#374151'
-  const splitColor = isDark.value ? 'rgba(148, 163, 184, 0.16)' : '#e5e7eb'
+  // ── 浅色主题视觉令牌：对齐参考图的科技蓝白风格，暗色主题保留原配色 ──
+  const textColor = isDark.value ? '#cbd5e1' : '#5B6B7F'
+  const splitColor = isDark.value ? 'rgba(148, 163, 184, 0.16)' : '#E6EDF5'
+  const axisLineColor = isDark.value ? 'rgba(148, 163, 184, 0.28)' : '#D9E5F3'
+  const tooltipBase = isDark.value
+    ? {
+        backgroundColor: 'rgba(15,23,42,0.92)',
+        borderColor: 'rgba(56,189,248,0.35)',
+        borderWidth: 1,
+        textStyle: { color: '#e2e8f0', fontSize: 12 }
+      }
+    : {
+        backgroundColor: 'rgba(255,255,255,0.96)',
+        borderColor: '#DCE8F7',
+        borderWidth: 1,
+        textStyle: { color: '#24303C', fontSize: 12 },
+        extraCssText: 'box-shadow: 0 4px 16px rgba(20,80,150,0.12); border-radius: 8px;'
+      }
+  const legendCommon = {
+    bottom: 0,
+    type: 'scroll',
+    icon: 'circle',
+    itemWidth: 10,
+    itemHeight: 10,
+    itemGap: 12,
+    textStyle: { color: textColor, fontSize: 11 }
+  }
+  // 柱状渐变：浅色主题使用参考图的深蓝→亮天蓝渐变
+  const barGradient = (idx: number, horizontal = false) => {
+    if (isDark.value) return PALETTE.value[idx % PALETTE.value.length]
+    const pairs = horizontal
+      ? [['#00489C', '#0C84F0', '#6CCCFC'], ['#0C6CA8', '#0C90CC', '#6CCCFC'], ['#B86A00', '#E4900C', '#F0A830']]
+      : [['#0C84F0', '#6CCCFC'], ['#00489C', '#0C84F0'], ['#E4900C', '#F0A830']]
+    const stops = pairs[idx % pairs.length]
+    return {
+      type: 'linear',
+      x: 0,
+      y: 0,
+      x2: horizontal ? 1 : 0,
+      y2: horizontal ? 0 : 1,
+      colorStops: stops.map((color, i) => ({
+        offset: stops.length === 1 ? 0 : i / (stops.length - 1),
+        color
+      }))
+    }
+  }
+  const lineColors = isDark.value
+    ? PALETTE.value
+    : ['#0C6CA8', '#0C84F0', '#E4900C', '#6CCCFC', '#00489C', '#F0A830']
 
   if (block.type === 'gauge') {
     const val = Number(block.value ?? rows[0]?.[config.yField] ?? 0)
@@ -714,9 +780,18 @@ function buildChartOption(block: any): any {
         type: 'gauge',
         min: 0,
         max: 100,
-        progress: { show: true, width: 12 },
-        axisLine: { lineStyle: { width: 12 } },
-        detail: { valueAnimation: true, formatter: `{value}${unit}`, fontSize: 20, color: isDark.value ? '#38bdf8' : '#1d4ed8' },
+        progress: { show: true, width: 12, itemStyle: { color: barGradient(0) } },
+        axisLine: {
+          lineStyle: {
+            width: 12,
+            color: [[1, isDark.value ? 'rgba(148, 163, 184, 0.2)' : '#E5EAF2']]
+          }
+        },
+        axisTick: { show: false },
+        splitLine: { lineStyle: { color: isDark.value ? 'rgba(148, 163, 184, 0.25)' : '#FFFFFF' } },
+        axisLabel: { color: textColor },
+        pointer: { itemStyle: { color: isDark.value ? '#38bdf8' : '#00489C' } },
+        detail: { valueAnimation: true, formatter: `{value}${unit}`, fontSize: 20, color: isDark.value ? '#38bdf8' : '#00489C' },
         // 完整标题交给图表渲染与卡片标题 tooltip 展示，不再硬截断为 12 个字符
         data: [{ value: val, name: block.title || '' }]
       }]
@@ -735,9 +810,9 @@ function buildChartOption(block: any): any {
       return { ...ind, max: ind.max ?? (maxVal > 0 ? Math.ceil(maxVal * 1.15) : undefined) }
     })
     return {
-      color: isDark.value ? ['#f87171', '#38bdf8', '#34d399'] : ['#dc2626', '#2563eb', '#10b981'],
-      tooltip: { trigger: 'item' },
-      legend: { bottom: 0, textStyle: { color: textColor } },
+      color: isDark.value ? ['#f87171', '#38bdf8', '#34d399'] : ['#0C84F0', '#0C6CA8', '#E4900C'],
+      tooltip: { ...tooltipBase, trigger: 'item' },
+      legend: { ...legendCommon },
       radar: {
         // 雷达图维度定义，使用前面解析出的指标数组（后端 indicators 或按结果行推导）
         indicator: radarIndicators,
@@ -745,7 +820,13 @@ function buildChartOption(block: any): any {
         center: ['50%', '45%'],
         axisName: { color: textColor, fontSize: 11.5 },
         splitLine: { lineStyle: { color: splitColor } },
-        splitArea: { areaStyle: { color: isDark.value ? ['rgba(15,23,42,0.4)', 'rgba(30,41,59,0.4)'] : ['rgba(248,250,252,0.5)', '#fff'] } }
+        splitArea: {
+          areaStyle: {
+            color: isDark.value
+              ? ['rgba(15,23,42,0.4)', 'rgba(30,41,59,0.4)']
+              : ['rgba(244,249,255,0.9)', '#FFFFFF']
+          }
+        }
       },
       series: [{
         type: 'radar',
@@ -769,17 +850,70 @@ function buildChartOption(block: any): any {
     const yField = yFields[0]
     return {
       color: PALETTE.value,
-      tooltip: { trigger: 'item', formatter: `{b}: {c}${unit} ({d}%)` },
-      legend: { bottom: 0, type: 'scroll', textStyle: { color: textColor } },
+      tooltip: { ...tooltipBase, trigger: 'item', formatter: `{b}: {c}${unit} ({d}%)` },
+      legend: { ...legendCommon },
       series: [{
         type: 'pie',
-        radius: ['40%', '68%'],
-        center: ['50%', '43%'],
-        // 标签放不下时由 ECharts 自身省略，完整名称通过 tooltip 展示
+        radius: ['46%', '72%'],
+        center: ['50%', '45%'],
+        // 保持原有环形图展示方式：扇区标签展示名称，图例置底，具体数值由悬浮提示查看
         label: { color: textColor, overflow: 'truncate', width: 96 },
-        itemStyle: { borderRadius: 6, borderColor: isDark.value ? '#0f172a' : '#fff', borderWidth: 2 },
+        labelLine: { lineStyle: { color: isDark.value ? 'rgba(148,163,184,0.4)' : '#C4D4E6' } },
+        itemStyle: {
+          borderRadius: 4,
+          borderColor: isDark.value ? '#0f172a' : '#FFFFFF',
+          borderWidth: 2
+        },
         data: rows.map((r: any) => ({ name: String(r[xField] ?? ''), value: Number(r[yField] ?? 0) }))
       }]
+    }
+  }
+
+  if (block.type === 'bar_h') {
+    // 横向柱状图：Y 轴分类、X 轴数值；inverse 使第一行结果显示在最上方，符合排名/顺序阅读习惯
+    const xData = rows.map((r: any) => String(r[xField] ?? ''))
+    return {
+      color: PALETTE.value,
+      tooltip: {
+        ...tooltipBase,
+        trigger: 'axis',
+        axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(12,132,240,0.06)' } }
+      },
+      legend: yFields.length > 1 ? { ...legendCommon } : undefined,
+      grid: { left: 12, right: 28, top: 16, bottom: yFields.length > 1 ? 42 : 16, containLabel: true },
+      xAxis: {
+        type: 'value',
+        axisLabel: {
+          color: textColor,
+          fontSize: 11,
+          formatter: unit === '%' ? '{value}%' : undefined
+        },
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitLine: { lineStyle: { color: splitColor } }
+      },
+      yAxis: {
+        type: 'category',
+        inverse: true,
+        data: xData,
+        axisLabel: {
+          color: textColor,
+          fontSize: 11,
+          interval: 0,
+          // 分类名过长时截断显示，完整名称由 tooltip 展示，避免挤压绘图区
+          width: 120,
+          overflow: 'truncate'
+        },
+        axisLine: { lineStyle: { color: axisLineColor } },
+        axisTick: { show: false }
+      },
+      series: yFields.map((yf, idx) => ({
+        name: yf,
+        type: 'bar',
+        data: rows.map((r: any) => Number(r[yf] ?? 0)),
+        barMaxWidth: 14,
+        itemStyle: { borderRadius: [0, 6, 6, 0], color: barGradient(idx, true) }
+      }))
     }
   }
 
@@ -787,8 +921,8 @@ function buildChartOption(block: any): any {
   const xData = rows.map((r: any) => String(r[xField] ?? ''))
   return {
     color: PALETTE.value,
-    tooltip: { trigger: 'axis' },
-    legend: yFields.length > 1 ? { bottom: 0, type: 'scroll', textStyle: { color: textColor } } : undefined,
+    tooltip: { ...tooltipBase, trigger: 'axis' },
+    legend: yFields.length > 1 ? { ...legendCommon } : undefined,
     grid: { left: 42, right: 16, top: 20, bottom: yFields.length > 1 ? 42 : 30, containLabel: true },
     xAxis: {
       type: 'category',
@@ -800,7 +934,8 @@ function buildChartOption(block: any): any {
         fontSize: 11,
         color: textColor,
       },
-      axisLine: { lineStyle: { color: splitColor } }
+      axisLine: { lineStyle: { color: axisLineColor } },
+      axisTick: { show: false }
     },
     yAxis: {
       type: 'value',
@@ -810,18 +945,77 @@ function buildChartOption(block: any): any {
         // 百分比口径指标在纵轴刻度后追加百分号，避免被误读为绝对数量
         formatter: unit === '%' ? '{value}%' : undefined
       },
+      axisLine: { show: false },
+      axisTick: { show: false },
       splitLine: { lineStyle: { color: splitColor } }
     },
-    series: yFields.map(yf => ({
+    series: yFields.map((yf, idx) => ({
       name: yf,
       type: chartType,
       data: rows.map((r: any) => Number(r[yf] ?? 0)),
-      barMaxWidth: 32,
+      barMaxWidth: chartType === 'bar' ? 18 : undefined,
       smooth: chartType === 'line',
-      areaStyle: chartType === 'line' ? { opacity: 0.16 } : undefined,
-      itemStyle: chartType === 'bar' ? { borderRadius: [4, 4, 0, 0] } : undefined
+      symbol: chartType === 'line' ? 'circle' : undefined,
+      symbolSize: chartType === 'line' ? 7 : undefined,
+      lineStyle: chartType === 'line'
+        ? { width: 2, color: lineColors[idx % lineColors.length] }
+        : undefined,
+      areaStyle: chartType === 'line' ? { opacity: isDark.value ? 0.16 : 0.1 } : undefined,
+      itemStyle: chartType === 'bar'
+        ? { borderRadius: [6, 6, 0, 0], color: barGradient(idx, false) }
+        : (chartType === 'line'
+          ? {
+              color: isDark.value ? '#0f172a' : '#FFFFFF',
+              borderColor: lineColors[idx % lineColors.length],
+              borderWidth: 2
+            }
+          : undefined)
     }))
   }
+}
+
+/** 数值展示格式化：保留最多两位小数并使用千分位，避免长数字挤压右侧列。 */
+function formatMetricNumber(value: any): string {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return String(value ?? '')
+  return num.toLocaleString('zh-CN', { maximumFractionDigits: 2 })
+}
+
+/** 横向柱状图进度排行数据：按结果行生成「名称 + 进度条 + 数值 + 占比」展示行。 */
+function progressRowsOf(block: any): Array<{ key: string; label: string; fill: string; valueText: string; unit: string; ratioText: string }> {
+  const rows = Array.isArray(block?.rows) ? block.rows : []
+  if (!rows.length) return []
+  const cols = resolveColumns(block)
+  const config = block?.config || {}
+  const unit = config.unit || block?.unit || ''
+  const xField = config.xField && cols.includes(config.xField) ? config.xField : cols[0]
+  const yFields: string[] = Array.isArray(config.yFields) && config.yFields.length
+    ? config.yFields.filter((f: string) => cols.includes(f))
+    : [config.yField && cols.includes(config.yField) ? config.yField : (cols[1] || cols[0])]
+  const out: Array<{ key: string; label: string; fill: string; valueText: string; unit: string; ratioText: string }> = []
+  yFields.forEach((yf) => {
+    const values = rows.map((r: any) => {
+      const num = Number(r?.[yf] ?? 0)
+      return Number.isFinite(num) ? num : 0
+    })
+    const maxVal = Math.max(0, ...values)
+    rows.forEach((r: any, idx: number) => {
+      const val = values[idx]
+      // 百分比口径直接按自身数值填充（0~100%），其余指标按本系列最大值归一化，保持排行条视觉效果
+      const fill = unit === '%'
+        ? Math.max(0, Math.min(100, val))
+        : (maxVal > 0 ? Math.max(0, Math.min(100, (val / maxVal) * 100)) : 0)
+      out.push({
+        key: `${yf}-${idx}`,
+        label: yFields.length > 1 ? `${String(r?.[xField] ?? '')} · ${yf}` : String(r?.[xField] ?? ''),
+        fill: fill.toFixed(1),
+        valueText: formatMetricNumber(r?.[yf]),
+        unit,
+        ratioText: unit === '%' ? '' : `${fill.toFixed(0)}%`
+      })
+    })
+  })
+  return out
 }
 
 const renderAll = () => {
@@ -927,15 +1121,21 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
 .map-truncate-tip {
   margin-top: 6px;
   font-size: 11.5px;
-  color: #b45309;
-  background: #fffbeb;
-  border: 1px solid #fde68a;
+  color: #B86A00;
+  background: #FFF8EC;
+  border: 1px solid #F5DFBF;
   border-radius: 6px;
   padding: 4px 8px;
   flex-shrink: 0;
 }
 .topic-board.theme-light {
-  background: #f8fafc;
+  /* 浅灰蓝底 + 极淡几何网格纹理，对齐参考图的浅色科技看板背景 */
+  background-color: #F3F7FD;
+  background-image:
+    linear-gradient(135deg, rgba(160, 194, 232, 0.1) 25%, transparent 25%, transparent 75%, rgba(160, 194, 232, 0.1) 75%),
+    linear-gradient(45deg, rgba(160, 194, 232, 0.08) 25%, transparent 25%, transparent 75%, rgba(160, 194, 232, 0.08) 75%);
+  background-size: 44px 44px;
+  background-position: 0 0, 22px 22px;
 }
 .topic-board.theme-slate {
   background: linear-gradient(180deg, #eef2f6, #e2e8f0);
@@ -951,22 +1151,22 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
   align-items: center;
   justify-content: center;
   gap: 10px;
-  color: #94a3b8;
+  color: #8C9AAE;
   text-align: center;
   padding: 30px;
 }
-.topic-empty p { margin: 0; font-size: 15px; font-weight: 600; color: #475569; }
+.topic-empty p { margin: 0; font-size: 15px; font-weight: 600; color: #24303C; }
 .theme-command .topic-empty p { color: #e2e8f0; }
-.topic-empty span { font-size: 12.5px; color: #94a3b8; max-width: 480px; line-height: 1.6; }
+.topic-empty span { font-size: 12.5px; color: #8C9AAE; max-width: 480px; line-height: 1.6; }
 
 /* 原地更新卡片的高亮反馈：短暂描边并淡出，不影响卡片尺寸与布局 */
 .topic-block.is-updated {
   animation: topic-updated-flash 1.8s ease-out;
 }
 @keyframes topic-updated-flash {
-  0% { box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.7); }
-  60% { box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.35); }
-  100% { box-shadow: 0 0 0 0 rgba(139, 92, 246, 0); }
+  0% { box-shadow: 0 0 0 3px rgba(12, 132, 240, 0.65); }
+  60% { box-shadow: 0 0 0 3px rgba(12, 132, 240, 0.3); }
+  100% { box-shadow: 0 0 0 0 rgba(12, 132, 240, 0); }
 }
 
 .topic-block {
@@ -975,11 +1175,12 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
   display: flex;
   flex-direction: column;
   min-width: 0;
-  border: 1px solid #e2e8f0;
+  border: 1px solid #D8E7F7;
   border-radius: 12px;
-  background: #fff;
-  padding: 10px 12px;
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+  /* 每张可视化卡片自带浅蓝白渐变底色，与页面背景图形成层次 */
+  background: linear-gradient(180deg, #FFFFFF 0%, #F6FAFF 100%);
+  padding: 12px 14px;
+  box-shadow: 0 4px 16px rgba(20, 80, 150, 0.09);
   overflow: hidden;
 }
 .theme-command .topic-block {
@@ -992,30 +1193,49 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 6px;
+  /* 卡片头部浅蓝色标题带（对齐参考图每张卡片的头部背景色） */
+  width: calc(100% + 28px);
+  margin: -12px -14px 8px;
+  padding: 10px 14px 8px;
+  background: linear-gradient(90deg, #EEF5FD 0%, #F6FAFF 100%);
+  border-bottom: 1px solid #E3EDF9;
+  border-radius: 12px 12px 0 0;
   flex-shrink: 0;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
   cursor: move;
   user-select: none;
+}
+.theme-command .topic-block-head {
+  background: transparent;
+  border-bottom-color: rgba(148, 163, 184, 0.2);
 }
 .topic-head-left {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
 }
-.drag-dots {
-  color: #94a3b8;
-  font-size: 13px;
-  letter-spacing: -2px;
-  flex-shrink: 0;
+/* 卡片标题前使用参考图同款蓝色双箭头装饰；原拖拽点在视觉上由箭头替代，整条标题带仍可拖拽 */
+.drag-dots { display: none; }
+.topic-block-title::before {
+  content: '»';
+  color: #0C84F0;
+  font-weight: 700;
+  font-size: 14px;
+  margin-right: 4px;
+  letter-spacing: -1px;
 }
+.theme-command .topic-block-title::before { color: #38bdf8; }
 .block-index-badge {
   width: 20px;
   height: 20px;
   border-radius: 6px;
-  background: #eff6ff;
-  color: #2563eb;
+  background: #E8F3FF;
+  color: #0C6CA8;
   font-size: 11px;
   font-weight: 700;
   display: inline-flex;
@@ -1028,12 +1248,18 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
   color: #38bdf8;
 }
 .topic-block-title {
+  min-width: 0;
   font-size: 13px;
   font-weight: 600;
-  color: #111827;
+  color: #24303C;
+  line-height: 1.3;
+  /* 窄卡片标题最多展示两行，保证指标名称完整可读 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  word-break: break-word;
 }
 .theme-command .topic-block-title { color: #f1f5f9; }
 .block-source-tag { font-size: 10.5px; flex-shrink: 0; }
@@ -1045,7 +1271,7 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
 }
 .block-subtitle {
   font-size: 11.5px;
-  color: #64748b;
+  color: #5B6B7F;
   margin-bottom: 6px;
   flex-shrink: 0;
   overflow: hidden;
@@ -1059,7 +1285,14 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
   width: 100%;
   display: flex;
   flex-direction: column;
+  /* 标题带下方独立白色内容面板，形成参考图的「浅蓝标题带 + 白色内容区」分区 */
+  background: rgba(255, 255, 255, 0.92);
+  border-radius: 8px;
+  padding: 6px 6px 2px;
+  box-sizing: border-box;
+  container-type: inline-size;
 }
+.theme-command .topic-block-body { background: transparent; }
 .block-kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
@@ -1070,31 +1303,46 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
 .kpi-tile {
   padding: 10px 12px;
   border-radius: 10px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-left: 3.5px solid #3b82f6;
+  background: linear-gradient(135deg, #F7FBFF 0%, #ECF5FF 100%);
+  border: 1px solid #DCEBFA;
+  border-left: 3.5px solid #0C84F0;
   display: flex;
   flex-direction: column;
   justify-content: center;
 }
-.kpi-tile.good { border-left-color: #10b981; background: #f0fdf4; }
-.kpi-tile.warn { border-left-color: #f59e0b; background: #fffbeb; }
+.kpi-tile.good { border-left-color: #0C84F0; background: linear-gradient(135deg, #F2F9FF 0%, #E6F3FF 100%); }
+.kpi-tile.warn { border-left-color: #E4900C; background: linear-gradient(135deg, #FFFBF3 0%, #FFF3DF 100%); }
 .theme-command .kpi-tile {
   background: rgba(30, 41, 59, 0.72);
   border-color: rgba(56, 189, 248, 0.25);
 }
-.kpi-label { font-size: 11.5px; color: #64748b; }
+.kpi-label { font-size: 11.5px; color: #5B6B7F; }
 .theme-command .kpi-label { color: #94a3b8; }
-.kpi-value { margin-top: 4px; font-size: 22px; font-weight: 700; color: #0f172a; line-height: 1.1; }
+.kpi-value { margin-top: 4px; font-size: 22px; font-weight: 700; color: #00489C; line-height: 1.1; }
 .theme-command .kpi-value { color: #38bdf8; }
-.kpi-value small { font-size: 12px; font-weight: 500; color: #64748b; }
-.kpi-delta { margin-top: 4px; font-size: 11px; color: #475569; }
+.kpi-value small { font-size: 12px; font-weight: 500; color: #5B6B7F; }
+.kpi-delta { margin-top: 4px; font-size: 11px; color: #5B6B7F; }
 .theme-command .kpi-delta { color: #cbd5e1; }
-.block-metric { display: flex; flex-direction: column; justify-content: center; gap: 4px; flex: 1; }
-.metric-value { font-size: 30px; font-weight: 700; color: #1d4ed8; line-height: 1; }
+.block-metric {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  flex: 1;
+  /* 单指标卡自带浅蓝渐变底色 */
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #F5FAFF 0%, #E9F4FF 100%);
+  border: 1px solid #DCEBFA;
+}
+.theme-command .block-metric {
+  background: rgba(30, 41, 59, 0.6);
+  border-color: rgba(56, 189, 248, 0.25);
+}
+.metric-value { font-size: 30px; font-weight: 700; color: #00489C; line-height: 1; }
 .theme-command .metric-value { color: #38bdf8; }
-.metric-value small { font-size: 13px; font-weight: 500; color: #6b7280; }
-.metric-extra { font-size: 12px; color: #6b7280; }
+.metric-value small { font-size: 13px; font-weight: 500; color: #5B6B7F; }
+.metric-extra { font-size: 12px; color: #5B6B7F; }
 .block-filter-select {
   width: 96px;
 }
@@ -1104,9 +1352,9 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
   border-radius: 6px;
   font-size: 11.5px;
   line-height: 1.5;
-  color: #b45309;
-  background: #fffbeb;
-  border: 1px solid #fde68a;
+  color: #B86A00;
+  background: #FFF8EC;
+  border: 1px solid #F5DFBF;
 }
 .theme-command .block-hint-tip {
   color: #fcd34d;
@@ -1114,19 +1362,55 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
   border-color: rgba(251, 191, 36, 0.35);
 }
 .block-table-wrap { flex: 1; min-height: 0; width: 100%; }
+.block-table-wrap :deep(.el-table th.el-table__cell) {
+  background: #F2F7FD;
+  color: #24303C;
+  border-color: #E6EDF5;
+  font-weight: 600;
+}
+.block-table-wrap :deep(.el-table td.el-table__cell) {
+  border-color: #EDF3FA;
+  color: #374151;
+}
+.block-table-wrap :deep(.el-table--border) {
+  border-color: #E6EDF5;
+}
 .block-chart { flex: 1; min-height: 140px; width: 100%; }
-.block-map { flex: 1; min-height: 180px; width: 100%; border-radius: 8px; overflow: hidden; border: 1px solid #e2e8f0; }
-.map-hint { height: 100%; display: flex; align-items: center; justify-content: center; color: #94a3b8; font-size: 12px; }
+/* ── 横向柱状图：进度排行列表布局（参考图左上卡片） ── */
+.block-progress-list { flex: 1; min-height: 120px; width: 100%; display: flex; flex-direction: column; overflow-y: auto; }
+.progress-row { display: flex; align-items: center; gap: 8px; padding: 7px 2px; border-bottom: 1px solid #E8F0FA; min-width: 0; }
+.progress-row:last-child { border-bottom: none; }
+.progress-label { flex: 0 1 32%; min-width: 56px; font-size: 12.5px; color: #24303C; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.progress-track { flex: 1 1 auto; min-width: 36px; height: 8px; border-radius: 999px; background: #E8EDF4; overflow: hidden; }
+.progress-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #00489C 0%, #0C84F0 55%, #6CCCFC 100%); }
+.progress-value { flex: 0 0 auto; min-width: 54px; text-align: right; font-size: 16px; font-weight: 700; color: #1F2937; white-space: nowrap; }
+.progress-value small { font-size: 11px; font-weight: 500; margin-left: 2px; color: #5B6B7F; }
+.progress-ratio { flex: 0 0 40px; text-align: right; font-size: 12px; color: #5B6B7F; white-space: nowrap; }
+.progress-empty { padding: 24px 0; text-align: center; color: #8C9AAE; font-size: 12px; }
+.theme-command .progress-label,
+.theme-command .progress-value { color: #f1f5f9; }
+.theme-command .progress-value small,
+.theme-command .progress-ratio { color: #94a3b8; }
+.theme-command .progress-track { background: rgba(148, 163, 184, 0.25); }
+/* 窄卡片自适应：进度排行收紧列宽避免溢出 */
+@container (max-width: 320px) {
+  .progress-row { gap: 6px; padding: 6px 0; }
+  .progress-label { flex: 0 1 30%; min-width: 48px; font-size: 11.5px; }
+  .progress-value { min-width: 42px; font-size: 13px; }
+  .progress-ratio { flex: 0 0 32px; font-size: 11px; }
+}
+.block-map { flex: 1; min-height: 180px; width: 100%; border-radius: 8px; overflow: hidden; border: 1px solid #E3EEF9; }
+.map-hint { height: 100%; display: flex; align-items: center; justify-content: center; color: #8C9AAE; font-size: 12px; }
 .block-summary-card {
   flex: 1;
   overflow-y: auto;
-  padding: 10px 12px;
+  padding: 12px 14px;
   border-radius: 8px;
-  background: linear-gradient(135deg, #f5f3ff, #eff6ff);
-  border: 1px solid #ddd6fe;
-  font-size: 12.5px;
-  line-height: 1.75;
-  color: #1e293b;
+  background: linear-gradient(135deg, #F7FBFF 0%, #E9F4FF 100%);
+  border: 1px solid #D3E6FA;
+  font-size: 13px;
+  line-height: 1.8;
+  color: #24303C;
   white-space: pre-wrap;
 }
 .theme-command .block-summary-card {
@@ -1134,13 +1418,13 @@ watch(filterSelections, () => nextTick(renderAll), { deep: true })
   border-color: rgba(56, 189, 248, 0.3);
   color: #e2e8f0;
 }
-.block-text { font-size: 13px; line-height: 1.7; color: #374151; white-space: pre-wrap; }
+.block-text { font-size: 13px; line-height: 1.7; color: #24303C; white-space: pre-wrap; }
 :deep(.vgl-item__resizer) {
   opacity: 0.55;
 }
 :deep(.vgl-item--placeholder) {
-  background: rgba(59, 130, 246, 0.16) !important;
-  border: 1px dashed #3b82f6;
+  background: rgba(12, 132, 240, 0.14) !important;
+  border: 1px dashed #0C84F0;
   border-radius: 12px;
 }
 </style>

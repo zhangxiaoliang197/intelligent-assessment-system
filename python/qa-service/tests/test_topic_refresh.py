@@ -136,6 +136,101 @@ class TopicRefreshTest(unittest.TestCase):
         self.assertEqual(2, len(refreshed["rows"]))
         self.assertEqual(refreshed["querySpec"]["resultMapping"]["template"], "radar")
 
+    def _summary_block(self, rows):
+        return {
+            "id": "blk_summary",
+            "type": "summary",
+            "template": "summary",
+            "title": "红方各基地战备完好率文字总结",
+            "text": "东湾完好率为80。",
+            "rows": rows,
+            "columns": ["基地", "完好率"],
+            "config": {"xField": "基地", "yField": "完好率", "unit": ""},
+            "querySpec": {
+                "databaseId": "db_test", "databaseName": "测试库",
+                "sqlSource": "generated", "question": "用文字总结红方各基地战备完好率",
+                "params": {"side": "red", "dimension": "base"},
+                "sql": "SELECT 基地, 完好率 FROM t",
+                "schemaFingerprint": "sha1:abc123",
+                "resultMapping": {
+                    "columns": ["基地", "完好率"], "xField": "基地", "yField": "完好率",
+                    "template": "summary", "resultKind": "numeric",
+                },
+                "template": "summary",
+            },
+        }
+
+    def test_summary_block_refresh_unchanged_keeps_text_without_llm(self):
+        """文字总结刷新：数据未变化时不调用大模型，保留原正文与明细。"""
+        rows = [{"基地": "东湾", "完好率": 80}]
+        block = self._summary_block(rows)
+        with patch.object(topic_refresh, "resolve_context", return_value=FakeCtx(rows=rows)), \
+                patch.object(topic_refresh, "generate_summary_text") as mock_summary:
+            res = topic_refresh.refresh_block(block)
+        self.assertTrue(res["ok"], res.get("error"))
+        refreshed = res["block"]
+        self.assertEqual(refreshed["type"], "summary")
+        self.assertEqual(refreshed["text"], "东湾完好率为80。")
+        self.assertEqual(1, len(refreshed["rows"]))
+        mock_summary.assert_not_called()
+
+    def test_summary_block_refresh_changed_rebuilds_text(self):
+        """文字总结刷新：数据变化时重新生成文字正文并保留 summary 类型。"""
+        block = self._summary_block([{"基地": "东湾", "完好率": 80}])
+        changed_rows = [{"基地": "东湾", "完好率": 90}]
+        with patch.object(topic_refresh, "resolve_context", return_value=FakeCtx(rows=changed_rows)), \
+                patch.object(topic_refresh, "generate_summary_text", return_value="东湾完好率为90。") as mock_summary:
+            res = topic_refresh.refresh_block(block)
+        self.assertTrue(res["ok"], res.get("error"))
+        refreshed = res["block"]
+        self.assertEqual(refreshed["type"], "summary")
+        self.assertEqual(refreshed["text"], "东湾完好率为90。")
+        self.assertEqual(refreshed["rows"][0]["完好率"], 90)
+        mock_summary.assert_called_once()
+
+    def test_summary_refresh_list_result_stays_summary(self):
+        """文字总结刷新：明细型（list）结果不被强制改成表格。"""
+        block = self._summary_block([{"基地": "东湾", "状态": "正常"}])
+        block["columns"] = ["基地", "状态"]
+        block["config"] = {"xField": "基地", "yField": "状态", "unit": ""}
+        block["querySpec"]["resultMapping"].update({
+            "columns": ["基地", "状态"], "xField": "基地", "yField": "状态", "resultKind": "list",
+        })
+        with patch.object(topic_refresh, "resolve_context",
+                          return_value=FakeCtx(rows=[{"基地": "东湾", "状态": "正常"}])), \
+                patch.object(topic_refresh, "generate_summary_text"):
+            res = topic_refresh.refresh_block(block)
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertEqual(res["block"]["type"], "summary")
+        self.assertEqual(res["block"]["template"], "summary")
+
+    def test_bar_h_block_refresh_keeps_horizontal_type(self):
+        """横向柱状图刷新：类型保持 bar_h，保留明细与配置供下钻和切换回竖向柱状图。"""
+        block = _base_block()
+        block["type"] = "bar_h"
+        block["template"] = "bar_h"
+        block["rows"] = [{"基地": "东湾", "数值": 80}]
+        block["columns"] = ["基地", "数值"]
+        block["config"] = {"xField": "基地", "yField": "数值", "unit": ""}
+        block["querySpec"].update({
+            "sqlSource": "generated",
+            "question": "用横向柱状图展示红方各基地战备完好率",
+            "sql": "SELECT 基地, 数值 FROM t",
+            "resultMapping": {
+                "columns": ["基地", "数值"], "xField": "基地", "yField": "数值",
+                "template": "bar_h", "resultKind": "numeric",
+            },
+        })
+        fake_ctx = FakeCtx(rows=[{"基地": "东湾", "数值": 85}])
+        with patch.object(topic_refresh, "resolve_context", return_value=fake_ctx):
+            res = topic_refresh.refresh_block(block)
+        self.assertTrue(res["ok"], res.get("error"))
+        refreshed = res["block"]
+        self.assertEqual("bar_h", refreshed["type"])
+        self.assertEqual("bar_h", refreshed["template"])
+        self.assertEqual("bar_h", refreshed["querySpec"]["resultMapping"]["template"])
+        self.assertEqual(85, refreshed["rows"][0]["数值"])
+
     def test_radar_block_refresh_degrades_when_numeric_missing(self):
         """刷新后数据只剩一个数值列时，雷达板块降级柱状图并给出提示。"""
         block = _base_block()

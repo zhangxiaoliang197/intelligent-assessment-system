@@ -154,6 +154,13 @@ TOPIC_PREVIEW_ROW_LIMIT = _read_int("TOPIC_PREVIEW_ROW_LIMIT", 20, minimum=1, ma
 TOPIC_PREVIEW_TIMEOUT = _read_int("TOPIC_PREVIEW_TIMEOUT", 10, minimum=1, maximum=600)
 TOPIC_INFER_SAMPLE_ROWS = _read_int("TOPIC_INFER_SAMPLE_ROWS", 500, minimum=1, maximum=100000)
 
+# ── 文字总结（指标结果的文字化展示）生成预算 ──
+TOPIC_SUMMARY_LLM_TIMEOUT = _read_int("TOPIC_SUMMARY_LLM_TIMEOUT", 40, minimum=5, maximum=600)
+TOPIC_SUMMARY_LLM_MAX_TOKENS = _read_int("TOPIC_SUMMARY_LLM_MAX_TOKENS", 1200, minimum=64, maximum=128000)
+TOPIC_SUMMARY_MAX_CHARS = _read_int("TOPIC_SUMMARY_MAX_CHARS", 600, minimum=50, maximum=20000)
+TOPIC_SUMMARY_INPUT_ROWS = _read_int("TOPIC_SUMMARY_INPUT_ROWS", 40, minimum=1, maximum=500)
+TOPIC_SUMMARY_CELL_MAX_CHARS = _read_int("TOPIC_SUMMARY_CELL_MAX_CHARS", 60, minimum=5, maximum=500)
+
 # ── SQL Harness（事实接地 + 静态校验 + 修复） ──
 TOPIC_SQL_HARNESS_ENABLED = _read_bool("TOPIC_SQL_HARNESS_ENABLED", True)
 TOPIC_SCHEMA_ENUM_MAX_VALUES = _read_int("TOPIC_SCHEMA_ENUM_MAX_VALUES", 30, minimum=1, maximum=500)

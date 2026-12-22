@@ -72,6 +72,7 @@ from topic_result_infer import (
 )
 from topic_sql_generator import _load_llm_config as _load_sql_llm_config
 from topic_sql_generator import _post_llm, _query_tokens, generate_sql
+from topic_summary import generate_summary_text
 
 logger = logging.getLogger("topic.api")
 
@@ -82,6 +83,8 @@ SESSION_TYPE = "topic"
 router = APIRouter(prefix="/topic", tags=["专题定制"])
 
 CHART_KEYWORDS: list[tuple[str, list[str]]] = [
+    # summary（文字总结）是「按用户提问把指标结果用文字展示」的显式展示方式，排最前避免被对比/表格等词抢走
+    ("summary", ["文字总结", "文字汇总", "文字说明", "文字展示", "文字呈现", "文字描述", "文字形式", "文字版", "用文字", "总结一下", "汇总一下"]),
     ("map", ["地图", "态势图", "上图"]),
     ("pie", ["饼", "占比", "构成", "比例"]),
     ("line", ["折线", "趋势", "走势", "变化"]),
@@ -89,7 +92,9 @@ CHART_KEYWORDS: list[tuple[str, list[str]]] = [
     # radar 需排在 bar 之前："能力对比"含 bar 词表中的"对比"，先命中才不会被柱状图抢走；
     # 只用"雷达图/能力对比"完整词，不用裸"雷达"，避免"雷达站"等实体名误判
     ("radar", ["雷达图", "雷达对比", "能力对比"]),
-    ("bar", ["柱", "条形", "对比", "排名"]),
+    # 横向柱状图（条形图）需排在 bar 之前："条形"含"柱"类场景由 bar_h 优先承接
+    ("bar_h", ["横向柱", "横向条形", "水平柱", "横条", "条形图", "条形"]),
+    ("bar", ["柱", "对比", "排名"]),
     ("metric", ["指数", "数值", "多少", "得分"]),
 ]
 RANKING_WORDS = ("最多", "最少", "最高", "最低", "最差", "最好", "最强", "最弱",
@@ -292,6 +297,28 @@ def _make_text_block(title: str, text: str, query: str,
     }
 
 
+def _fill_summary_text(block: dict[str, Any], question: str = "") -> None:
+    """为文字总结板块生成正文：按用户提问把查询到的指标结果转写为中文文字。
+
+    文字总结只是指标结果的一种可视化展示方式，不输出评估结论；大模型不可用时由
+    topic_summary 返回确定性兜底文字，保证卡片不空白。
+    """
+    if not isinstance(block, dict) or str(block.get("type") or "") != "summary":
+        return
+    rows = block.get("rows") if isinstance(block.get("rows"), list) else []
+    columns = block.get("columns") if isinstance(block.get("columns"), list) else []
+    block["text"] = generate_summary_text(
+        question=question or str(block.get("query") or ""),
+        rows=rows,
+        columns=columns,
+        title=str(block.get("title") or ""),
+    )
+    logger.info(
+        "文字总结板块正文已生成: block=%s, rows=%s, chars=%s",
+        block.get("id"), len(rows), len(str(block.get("text") or "")),
+    )
+
+
 def _build_query_spec(
     ctx: TopicDataContext,
     *,
@@ -364,9 +391,10 @@ def _assemble_block(
     }
     notes = _unsupported_notes(query, intent)
     if result.get("result_kind") == "geo" and template != "map":
-        # 用户显式要求表格/图表但指标是坐标数据：把点位摊平成表格
+        # 用户显式要求表格/图表但指标是坐标数据：把点位摊平成表格；文字总结则保留总结模板
         rows = _geo_points_table(result)
         if rows:
+            keep_template = "summary" if template == "summary" else "table"
             table_result = {
                 **result,
                 "result_kind": "list",
@@ -374,15 +402,19 @@ def _assemble_block(
                 "columns": list(rows[0].keys()),
                 "x_field": list(rows[0].keys())[0],
                 "y_field": "",
-                "forced_template": "table",
+                "forced_template": keep_template,
                 "geo_points": [], "geo_routes": [], "geo_circles": [],
                 "row_count": len(rows),
                 "truncated": False,
             }
-            template = "table"
-            base["type"] = "table"
-            base["template"] = "table"
-            base["hint"] = "该指标是点位数据，已按表格展示坐标明细"
+            template = keep_template
+            base["type"] = keep_template
+            base["template"] = keep_template
+            base["hint"] = (
+                "该指标是点位数据，已按明细整理为文字总结"
+                if keep_template == "summary"
+                else "该指标是点位数据，已按表格展示坐标明细"
+            )
             result = table_result
         else:
             template = "map"
@@ -1050,7 +1082,7 @@ def _generate_via_sql(
         # 修复重试后仍拿不到坐标：按表格展示明细并提示原因，不再静默退化成条形图
         template = "table"
         degrade_hint = MAP_DEGRADE_HINT
-    elif result.get("result_kind") == "list" and template not in ("table", "bar", "line", "pie"):
+    elif result.get("result_kind") == "list" and template not in ("table", "bar", "bar_h", "line", "pie", "summary"):
         template = "table"
     elif template_hint_note:
         degrade_hint = template_hint_note
@@ -1072,10 +1104,13 @@ def _generate_via_sql(
         sql_tables = extract_sql_tables(sql, ctx.index())
     except Exception:  # noqa: BLE001
         sql_tables = []
-    interactive_filter = _infer_interactive_filter(
-        ctx, params, raw_rows, sql_tables=sql_tables,
-        question_text=f"{question} {query}",
-    )
+    # 文字总结板块不使用前端本地筛选控件：正文是静态文字，筛选需求通过对话修订重新生成
+    interactive_filter = None
+    if template != "summary":
+        interactive_filter = _infer_interactive_filter(
+            ctx, params, raw_rows, sql_tables=sql_tables,
+            question_text=f"{question} {query}",
+        )
     if interactive_filter:
         query_spec["interactiveFilter"] = interactive_filter
         intent["filterInteractive"] = True
@@ -1100,6 +1135,9 @@ def _generate_via_sql(
     )
     if target_block_id and block.get("id") != target_block_id:
         block["id"] = target_block_id
+    if block.get("type") == "summary":
+        # 文字总结板块：取数完成后按用户提问把指标结果转写为文字正文
+        _fill_summary_text(block, question=query or question)
     if degrade_hint:
         block["hint"] = degrade_hint
     if log:
@@ -1185,7 +1223,14 @@ def _revise_target_block(
     if filter_text and filter_text != str(prev_params.get("filter") or ""):
         modifications.append(f"筛选条件：{filter_text}")
     if template_hint and template_hint != prev_tpl:
-        modifications.append(f"用{template_hint}图表展示")
+        # 模板描述使用中文名而非内部代码：文字总结是展示方式，横向柱状图即条形图
+        template_label = {"summary": "文字总结", "bar_h": "横向柱状图"}.get(template_hint)
+        if template_hint == "summary":
+            modifications.append("用文字总结展示")
+        elif template_label:
+            modifications.append(f"用{template_label}展示")
+        else:
+            modifications.append(f"用{template_hint}图表展示")
     if top_n:
         modifications.append(f"前{top_n}条")
     if order:

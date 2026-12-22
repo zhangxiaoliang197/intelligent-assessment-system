@@ -28,6 +28,7 @@ from agents.router_core import (
 from agents.errors import classify_llm_exception
 from agents.session_context import fit_projection_json, project_topic_block
 import topic_config
+from topic_result_infer import strip_visualization_words
 
 logger = logging.getLogger("topic.router")
 
@@ -40,7 +41,7 @@ TOOL_INTENT_MAP = {
 
 _ALLOWED_TOOLS = set(TOOL_INTENT_MAP)
 _ALLOWED_SIDES = {"red", "blue", "both"}
-_ALLOWED_TEMPLATES = {"bar", "line", "pie", "table", "metric", "map", "radar"}
+_ALLOWED_TEMPLATES = {"bar", "bar_h", "line", "pie", "table", "metric", "map", "radar", "summary"}
 
 
 @dataclass
@@ -231,7 +232,7 @@ def build_topic_candidates(
             Candidate(
                 name="topic_block_revise",
                 display_name="修订已有板块",
-                description="在已有卡片上原地修改：改指标、改筛选条件或取值范围、增减条件、改分组维度、切换图表类型、排序/取前 N 条、改标题等。",
+                description="在已有卡片上原地修改：改指标、改筛选条件或取值范围、增减条件、改分组维度、切换展示方式（含改为文字总结）、排序/取前 N 条、改标题等。",
                 scenario="用户说「改成利润」「换成饼图」「只看线上渠道」「去掉某类」「按品类看」「前 5 条」「换个标题」，以及「第 2 个图换成饼图」「修改第一个图横坐标使用中文」等指向已有卡片的补充修改。",
                 input_schema={
                     "type": "object",
@@ -266,7 +267,7 @@ def build_topic_candidates(
                             "items": {"type": "string"},
                             "description": "能确定的候选筛选取值，不确定则留空数组",
                         },
-                        "templateHint": {"type": "string", "enum": ["bar", "line", "pie", "table", "metric", "map", "radar"]},
+                        "templateHint": {"type": "string", "enum": ["bar", "bar_h", "line", "pie", "table", "metric", "map", "radar", "summary"]},
                         "topN": {"type": "integer", "minimum": 1, "maximum": top_n_max},
                         "order": {"type": "string", "enum": ["asc", "desc"]},
                     },
@@ -329,13 +330,13 @@ def _build_system_prompt(candidates: list[Candidate], has_database: bool) -> str
         '  "filter": "通用筛选条件描述（如“线上渠道”“华东区域”），没有筛选条件填空字符串",\n'
         '  "filterInteractive": "用户明确要求筛选可切换（如“按红蓝筛选”“按南北地区筛选”）时填 true，否则填 null",\n'
         '  "filterOptions": ["能确定的候选筛选取值数组，不确定填空数组"],\n'
-        '  "templateHint": "bar/line/pie/table/metric/map 或 null",\n'
+        '  "templateHint": "bar/bar_h/line/pie/table/metric/map/radar/summary 或 null",\n'
         '  "topN": 数字或 null,\n'
         '  "order": "asc/desc 或 null",\n'
         '  "blockNo": "修订目标卡片在【本会话已有卡片（按编号）】中的编号（1 起），未指定填 null",\n'
         '  "blockId": "修订目标卡片的 id（从【本会话已有卡片（按编号）】选择），未指定填空字符串",\n'
         '  "normalizedQuestion": "结合上下文补全后的自包含中文问题",\n'
-        '  "displayTitle": "不超过20字的中文卡片标题：纠正用户错别字与口误，准确概括分析主题，不带内部推理",\n'
+        '  "displayTitle": "不超过20字的中文卡片标题：纠正用户错别字与口误，准确概括分析主题，不带内部推理，也不包含柱状图/柱形图/饼图/折线图/雷达图/表格/地图等可视化形式词",\n'
         '  "reason": "选择依据（内部推理说明，不展示给用户）",\n'
         '  "reply": "面向用户的中文回复，仅 direct_answer 与 clarify 必填，其余意图填空字符串；直接、自然、可执行，不超过300字，不要复述内部判断过程",\n'
         '  "clarifyQuestion": "仅 clarify 必填：面向用户的一个具体澄清问题，缺失信息无法生成有效 SQL 时提出",\n'
@@ -353,7 +354,8 @@ def _build_system_prompt(candidates: list[Candidate], has_database: bool) -> str
         "   并给出补全上下文后的 normalizedQuestion；同时解析 side、dimension、filter、templateHint、topN、order 等参数；\n"
         "   dimension 与 filter 从问题本身和数据集语义中提取，不要套用固定业务词；\n"
         "   并输出 displayTitle 作为卡片标题：用规范简洁的中文概括本轮分析主题，纠正用户提问中的错别字、同音字与口误\n"
-        "   （例如「商品前是种品类的占比饼图」应纠正为「商品品类前10种占比饼图」），不超过20字，\n"
+        "   （例如「商品前是种品类的占比饼图」应纠正为「商品品类前10种占比」），不超过20字，\n"
+        "   标题中不要包含“柱状图/柱形图/饼图/折线图/雷达图/表格/地图/文字总结”等可视化形式词，\n"
         "   不要复述内部推理过程，不要带“以下是/根据要求”等套话；非看板类意图填空字符串。\n"
         "3. 模型必须遵守：候选工具只能从给定列表中选择，不能编造；没有可修订卡片时不能选择 topic_block_revise；\n"
         "   修订目标必须来自【本会话已有卡片（按编号）】：用户说「第 N 个图 / 第 N 张卡片 / 第 N 个板块 / 编号 N」时，\n"
@@ -371,7 +373,12 @@ def _build_system_prompt(candidates: list[Candidate], has_database: bool) -> str
         "    避免每张卡片都出现筛选控件。\n"
         "11. 主动澄清（信息不足）：仅当缺失信息导致无法生成有效 SQL 时选择 topic_clarify，\n"
         "    并输出 clarifyQuestion（一个具体问题）与 clarifyOptions（最多 4 个来自问题上下文与数据集语义的候选项，\n"
-        "    不得编造数据中不存在的取值）；有合理默认（如默认全部）时不要追问，直接生成；一次最多问一个问题。\n\n"
+        "    不得编造数据中不存在的取值）；有合理默认（如默认全部）时不要追问，直接生成；一次最多问一个问题。\n"
+        "12. 文字总结：用户要求用文字方式展示指标结果（如「用文字总结…」「文字汇总」「文字说明」「文字展示」）时，"
+        "templateHint 填 summary；文字总结只是指标计算结果的一种可视化展示方式，不是评估结论，"
+        "SQL 仍需按用户问题查询真实指标数据，由系统把查询结果转写为文字。\n"
+        "13. 横向柱状图：用户要求「横向柱状图」「水平柱状图」「横向条形图」「条形图」时，templateHint 填 bar_h；"
+        "普通「柱状图」「排名柱状图」仍填 bar。\n\n"
         f"候选能力：\n{catalog}"
     )
 
@@ -586,6 +593,8 @@ def _parse_plan(raw: str, candidates: list[Candidate], previous_block: dict[str,
     if len(normalized) > normalized_limit:
         logger.info("路由 normalizedQuestion 超长已截断: original=%s, limit=%s", len(normalized), normalized_limit)
     display_title = str(data.get("displayTitle") or data.get("display_title") or "").strip()
+    # 兜底剔除大模型标题中残留的“柱形图/饼图/表格”等可视化形式词
+    display_title = strip_visualization_words(display_title)
     display_title = display_title[: max(4, int(topic_config.TOPIC_ROUTER_DISPLAY_TITLE_MAX_CHARS))]
     # 修订目标解析：显式 blockNo -> 卡片目录中的合法 blockId -> 上一板块兜底
     block_no_raw = data.get("blockNo") if data.get("blockNo") is not None else data.get("block_no")

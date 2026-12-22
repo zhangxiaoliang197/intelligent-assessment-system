@@ -29,7 +29,7 @@ logger = logging.getLogger("topic.memory")
 
 # 产物展示/裁剪优先级：专题板块与指标/数据查询对追问修订最关键
 _MEMORY_PRIORITY_ORDER = [
-    "topic_block", "metric", "data_query", "chart", "geo", "knowledge_qa",
+    "topic_block", "metric", "data_query", "chart", "summary", "geo", "knowledge_qa",
     "skill", "mcp", "ontology_trace", "ontology_attribution",
 ]
 
@@ -252,6 +252,8 @@ def _format_artifact_item(art: dict[str, Any]) -> str:
         if art.get("yAxis"):
             line += f"  Y轴: {art['yAxis']}"
         return line
+    if art_type == "summary":
+        return f"文字总结 标题: {art.get('title', '')}  正文: {art.get('text', '')}"
     if art_type == "geo":
         return (
             f"地图 范围: bbox={art.get('bbox', [])}"
@@ -487,7 +489,7 @@ def extract_topic_artifacts(block: dict[str, Any], intent: dict[str, Any] | None
             "rowCount": int(block.get("rowCount") or len(rows)),
         })
 
-    if block_type in ("bar", "line", "pie", "radar", "gauge"):
+    if block_type in ("bar", "bar_h", "line", "pie", "radar", "gauge"):
         cfg = block.get("config") or {}
         artifacts.append({
             "type": "chart",
@@ -496,6 +498,15 @@ def extract_topic_artifacts(block: dict[str, Any], intent: dict[str, Any] | None
             "kind": block_type,
             "xAxis": cfg.get("xField", ""),
             "yAxis": cfg.get("yField", ""),
+        })
+
+    if block_type == "summary":
+        # 文字总结：记录正文片段，便于后续追问理解已有卡片展示的指标结果
+        artifacts.append({
+            "type": "summary",
+            "blockId": block_id,
+            "title": block.get("title", ""),
+            "text": str(block.get("text") or "")[:300],
         })
 
     if block_type == "map" or geo_points or routes:

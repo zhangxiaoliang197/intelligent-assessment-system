@@ -1,7 +1,7 @@
--- 定位：红蓝对抗案例库（物理库 airpower_assessment）的完整建库脚本，含 27 张表的表结构与注释。
+-- 定位：红蓝对抗案例库（物理库 airpower_assessment）的完整建库脚本，含 30 张表的表结构与注释。
 -- 作用：在空 MySQL 实例上重建业务库；不含业务数据，不涉及系统元数据库 assessment。
 -- 执行顺序：01-schema.sql → 02-data-airpower.sql → 03-data-mock-situation.sql
--- 生成时间：2026-12-21 16:31（由 export-sql.ps1 从当前库导出，排序规则统一为 utf8mb4_0900_ai_ci）。
+-- 生成时间：2026-12-22 10:14（由 export-sql.ps1 从当前库导出，排序规则统一为 utf8mb4_0900_ai_ci）。
 
 -- MySQL dump 10.13  Distrib 8.0.46, for Win64 (x86_64)
 --
@@ -382,6 +382,91 @@ CREATE TABLE `mock_daily_situation` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
+-- Table structure for table `mock_delivery_force`
+--
+
+DROP TABLE IF EXISTS `mock_delivery_force`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `mock_delivery_force` (
+  `force_id` varchar(32) NOT NULL COMMENT '投送部队编号',
+  `force_name` varchar(64) DEFAULT NULL COMMENT '投送部队名称（投送集团1、投送集团2等）',
+  `faction` varchar(16) DEFAULT NULL COMMENT '所属阵营',
+  `unit_type` varchar(32) DEFAULT NULL COMMENT '部队类型',
+  `ship_ids` varchar(128) DEFAULT NULL COMMENT '承载舰船编号',
+  `ship_names` varchar(256) DEFAULT NULL COMMENT '承载舰船名称',
+  `planned_personnel` int DEFAULT NULL COMMENT '计划投送人数',
+  `planned_equipment` int DEFAULT NULL COMMENT '计划投送装备数',
+  `success_personnel` int DEFAULT NULL COMMENT '当前投送成功人数',
+  `success_equipment` int DEFAULT NULL COMMENT '当前投送成功装备数',
+  `delivery_progress` decimal(5,2) DEFAULT NULL COMMENT '投送完成率（%，按人员计算）',
+  `status` varchar(16) DEFAULT NULL COMMENT '当前投送状态',
+  `current_lng` decimal(10,6) DEFAULT NULL COMMENT '当前经度',
+  `current_lat` decimal(10,6) DEFAULT NULL COMMENT '当前纬度',
+  `update_time` datetime DEFAULT NULL COMMENT '统计更新时间',
+  `remark` varchar(255) DEFAULT NULL COMMENT '备注',
+  PRIMARY KEY (`force_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='投送集团态势与投送统计';
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `mock_delivery_force_situation`
+--
+
+DROP TABLE IF EXISTS `mock_delivery_force_situation`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `mock_delivery_force_situation` (
+  `id` varchar(48) NOT NULL COMMENT '态势记录唯一编号',
+  `force_id` varchar(32) DEFAULT NULL COMMENT '投送部队编号',
+  `force_name` varchar(64) DEFAULT NULL COMMENT '投送部队名称',
+  `faction` varchar(16) DEFAULT NULL COMMENT '所属阵营',
+  `record_time` datetime DEFAULT NULL COMMENT '记录时间',
+  `lng` decimal(10,6) DEFAULT NULL COMMENT '经度',
+  `lat` decimal(10,6) DEFAULT NULL COMMENT '纬度',
+  `speed_kn` decimal(6,1) DEFAULT NULL COMMENT '航速（节）',
+  `heading_deg` int DEFAULT NULL COMMENT '航向角（度）',
+  `status` varchar(16) DEFAULT NULL COMMENT '投送状态',
+  `strength` int DEFAULT NULL COMMENT '战力强度',
+  `threat_level` int DEFAULT NULL COMMENT '威胁等级',
+  `success_personnel` int DEFAULT NULL COMMENT '截至该时刻累计投送成功人数',
+  `success_equipment` int DEFAULT NULL COMMENT '截至该时刻累计投送成功装备数',
+  PRIMARY KEY (`id`),
+  KEY `idx_df_situation_force` (`force_id`),
+  KEY `idx_df_situation_time` (`record_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='投送集团态势轨迹';
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `mock_delivery_force_strike`
+--
+
+DROP TABLE IF EXISTS `mock_delivery_force_strike`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `mock_delivery_force_strike` (
+  `event_id` varchar(32) NOT NULL COMMENT '交战事件编号',
+  `force_id` varchar(32) DEFAULT NULL COMMENT '被打击投送部队编号',
+  `force_name` varchar(64) DEFAULT NULL COMMENT '被打击投送部队名称',
+  `faction` varchar(16) DEFAULT NULL COMMENT '被打击投送部队所属阵营',
+  `engagement_type` varchar(32) DEFAULT NULL COMMENT '交战类型（空舰打击/反舰打击/鱼水雷）',
+  `event_time` datetime DEFAULT NULL COMMENT '交战事件时间',
+  `lng` decimal(10,6) DEFAULT NULL COMMENT '交战地点经度',
+  `lat` decimal(10,6) DEFAULT NULL COMMENT '交战地点纬度',
+  `attacker` varchar(64) DEFAULT NULL COMMENT '打击方兵力/平台',
+  `weapon_type` varchar(64) DEFAULT NULL COMMENT '使用武器类型',
+  `hit_result` varchar(16) DEFAULT NULL COMMENT '命中结果',
+  `damage_level` varchar(16) DEFAULT NULL COMMENT '毁伤等级',
+  `personnel_loss` int DEFAULT NULL COMMENT '造成人员损失数量',
+  `equipment_loss` int DEFAULT NULL COMMENT '造成装备损失数量',
+  `event_content` varchar(500) DEFAULT NULL COMMENT '打击事件内容',
+  PRIMARY KEY (`event_id`),
+  KEY `idx_df_strike_force` (`force_id`),
+  KEY `idx_df_strike_time` (`event_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='投送部队交战事件';
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
 -- Table structure for table `mock_enemy_threat`
 --
 
@@ -721,4 +806,4 @@ CREATE TABLE `mock_track_point` (
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
--- Dump completed on 2026-12-21 16:31:05
+-- Dump completed on 2026-12-22 10:14:09

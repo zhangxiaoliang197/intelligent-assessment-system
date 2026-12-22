@@ -205,6 +205,57 @@ class TopicBlockDetailTest(unittest.TestCase):
         self.assertIn("自定义 SQL", updated["source"])
         self.assertTrue(updated["dataHash"])
 
+    def test_save_custom_sql_summary_keeps_type_and_rebuilds_text(self):
+        """文字总结卡片保存自定义 SQL：保持 summary 类型并按新结果重建正文。"""
+        ctx = FakeCtx(rows=[{"faction": "红方", "cnt": 3}, {"faction": "蓝方", "cnt": 2}])
+        block = {
+            "id": "blk_sum", "type": "summary", "template": "summary",
+            "title": "红蓝双方数量文字总结", "text": "旧总结文字",
+            "querySpec": {
+                "databaseId": "db_test", "databaseName": "测试库",
+                "sqlSource": "generated", "question": "用文字总结双方数量",
+                "params": {"side": "both"}, "sql": "SELECT * FROM aircraft",
+                "resultMapping": {"template": "summary", "resultKind": "numeric"},
+                "template": "summary",
+            },
+        }
+        new_sql = "SELECT faction, COUNT(*) AS cnt FROM aircraft GROUP BY faction"
+        with patch.object(detail, "resolve_context", return_value=ctx), \
+                patch.object(detail, "generate_summary_text", return_value="红方3个，蓝方2个。") as mock_summary:
+            updated, err = detail.save_custom_sql(block, new_sql)
+        self.assertEqual(err, "")
+        self.assertIsNotNone(updated)
+        self.assertEqual("summary", updated["type"])
+        self.assertEqual("summary", updated["template"])
+        self.assertEqual("红方3个，蓝方2个。", updated["text"])
+        self.assertEqual(2, len(updated["rows"]))
+        self.assertEqual("summary", updated["querySpec"]["resultMapping"]["template"])
+        mock_summary.assert_called_once()
+
+    def test_save_custom_sql_bar_h_keeps_horizontal_type(self):
+        """横向柱状图卡片保存自定义 SQL：仍保持 bar_h 类型。"""
+        ctx = FakeCtx(rows=[{"faction": "红方", "cnt": 3}])
+        block = {
+            "id": "blk_bh", "type": "bar_h", "template": "bar_h",
+            "title": "双方数量横向柱状图",
+            "querySpec": {
+                "databaseId": "db_test", "databaseName": "测试库",
+                "sqlSource": "generated", "question": "用横向柱状图展示双方数量",
+                "params": {"side": "both"}, "sql": "SELECT * FROM aircraft",
+                "resultMapping": {"template": "bar_h", "resultKind": "numeric"},
+                "template": "bar_h",
+            },
+        }
+        new_sql = "SELECT faction, COUNT(*) AS cnt FROM aircraft GROUP BY faction"
+        with patch.object(detail, "resolve_context", return_value=ctx):
+            updated, err = detail.save_custom_sql(block, new_sql)
+        self.assertEqual(err, "")
+        self.assertIsNotNone(updated)
+        self.assertEqual("bar_h", updated["type"])
+        self.assertEqual("bar_h", updated["template"])
+        self.assertEqual("bar_h", updated["querySpec"]["resultMapping"]["template"])
+        self.assertEqual("红方", updated["rows"][0]["faction"])
+
     def test_save_custom_sql_returns_db_error(self):
         ctx = FakeCtx(fail_sql="missing_col")
         block = {

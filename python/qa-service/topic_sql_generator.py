@@ -482,6 +482,18 @@ def generate_sql(
                 "5) 若要求“前N条轨迹”，先在子查询中按指标排序取前 N 条轨迹，再展开输出这些轨迹的全部轨迹点，不要只返回汇总单行；"
             )
         chart_context += limit_hint
+    elif chart_hint == "summary":
+        chart_context = (
+            "用户希望用文字总结的方式展示指标结果：SQL 应返回能够支撑文字说明的指标数据"
+            "（按用户提问返回分组、明细或多指标结果，可多行），不要返回与问题无关的冗余字段。"
+            + limit_hint
+        )
+    elif chart_hint == "bar_h":
+        chart_context = (
+            "用户希望以横向柱状图（条形图）形式展示：SQL 应返回多行分组结果"
+            "（第一列为分类或排名维度，后续列为数值列），按用户问题要求的排序返回，"
+            "不要把所有指标聚合成单行。" + limit_hint
+        )
     elif chart_hint and chart_hint not in ("metric",):
         chart_context = (
             f"用户希望以 {chart_hint} 形式展示，SQL 应返回多行分组结果（第一列为分类/时间维度，后续列为数值），"
