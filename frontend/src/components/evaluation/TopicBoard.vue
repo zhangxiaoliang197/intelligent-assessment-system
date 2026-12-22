@@ -119,24 +119,6 @@
                   </svg>
                 </el-icon>
               </el-button>
-              <el-select
-                v-if="canUpdateBlock && canSwitchChart(blockById(item.i))"
-                :model-value="blockById(item.i).type"
-                size="small"
-                style="width: 82px"
-                @change="(val: string) => $emit('update', { id: item.i, patch: { type: val } })"
-              >
-                <el-option v-if="hasRadarData(blockById(item.i))" label="雷达图" value="radar" />
-                <el-option label="柱状图" value="bar" />
-                <el-option v-if="hasMultiSeriesData(blockById(item.i))" label="多柱柱状图" value="bar_multi" />
-                <el-option v-if="hasMultiSeriesData(blockById(item.i))" label="堆叠柱状图" value="bar_stack" />
-                <el-option v-if="hasMultiSeriesData(blockById(item.i))" label="柱线组合图" value="combo" />
-                <el-option label="横向柱状图" value="bar_h" />
-                <el-option label="折线图" value="line" />
-                <el-option label="饼图" value="pie" />
-                <el-option v-if="hasScatterData(blockById(item.i))" label="散点图" value="scatter" />
-                <el-option label="表格" value="table" />
-              </el-select>
               <el-button
                 v-if="canInspectBlock"
                 link
@@ -308,7 +290,6 @@ const emit = defineEmits<{
   (e: 'filter-change', payload: { blockId: string; field: string; value: string }): void
 }>()
 const boardListeners = getCurrentInstance()?.vnode.props
-const canUpdateBlock = !!boardListeners?.onUpdate
 const canInspectBlock = !!boardListeners?.onInspect
 
 const boardRef = ref<HTMLElement | null>(null)
@@ -618,13 +599,7 @@ function radarDataFromRows(block: any): { indicators: any[]; series: any[] } {
   return { indicators, series }
 }
 
-function hasRadarData(block: any): boolean {
-  if (block?.indicators?.length && block?.series?.length) return true
-  // 兜底：无后端雷达结构时，rows 含 ≥2 个数值列即可切雷达（支持柱状图板块手动切雷达）
-  return radarDataFromRows(block).indicators.length >= 2
-}
-
-/** 从结果行中识别全为数值的列名，用于判断多柱/堆叠/组合/散点是否可切换。 */
+/** 从结果行中识别全为数值的列名，用于散点图渲染时选取 X/Y 数值轴。 */
 function numericFieldsOf(block: any): string[] {
   const rows = Array.isArray(block?.rows) ? block.rows : []
   if (!rows.length || typeof rows[0] !== 'object') return []
@@ -637,24 +612,6 @@ function numericFieldsOf(block: any): string[] {
       .filter((v: any) => v !== null && v !== undefined && v !== '')
     return vals.length > 0 && vals.every((v: any) => isNumericValue(v))
   })
-}
-
-/** 多柱/堆叠/柱线组合图条件：分类轴之外至少两个数值指标列（全数值列时首列作分类轴）。 */
-function hasMultiSeriesData(block: any): boolean {
-  if (!Array.isArray(block?.rows) || !block.rows.length) return false
-  const cols = resolveColumns(block)
-  const numeric = numericFieldsOf(block)
-  const hasTextCategory = cols.some((c: string) => !numeric.includes(c))
-  return numeric.length >= (hasTextCategory ? 2 : 3)
-}
-
-/** 散点图条件：至少两个数值列且至少两个数据点。 */
-function hasScatterData(block: any): boolean {
-  return Array.isArray(block?.rows) && block.rows.length >= 2 && numericFieldsOf(block).length >= 2
-}
-
-function canSwitchChart(block: any): boolean {
-  return Array.isArray(block?.rows) && block.rows.length > 0 && !['kpi_group', 'summary', 'metric'].includes(block.type)
 }
 
 function resolveColumns(block: any): string[] {

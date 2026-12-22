@@ -136,7 +136,6 @@
           :show-source="false"
           :normalize-half-width="hasHiddenMapBlock"
           @remove="removeBlock"
-          @update="onBlockUpdate"
           @layout-change="onLayoutChange"
           @open-detail="openBlockDetail"
           @filter-change="onBlockFilterChange"
@@ -353,37 +352,6 @@ function onBlockDetailSaved(updated: any) {
             ? { ...updated, layout: updated.layout || b.layout }
             : b
     ))
-}
-
-/** 卡片右上角切换图表类型：由后端校验数据兼容性并持久化，成功后替换同 id 卡片。 */
-async function onBlockUpdate(payload: { id: string; patch: Record<string, any> }) {
-    const template = String(payload?.patch?.type || '').trim()
-    if (!payload?.id || !template) return
-    const locator: Record<string, any> = { blockId: payload.id, template }
-    if (viewingTopic.value && currentTopicId.value) {
-        locator.topicId = currentTopicId.value
-    } else if (currentConvId.value) {
-        locator.conversationId = currentConvId.value
-    } else {
-        ElMessage.warning('当前页面无法保存图表类型')
-        return
-    }
-    try {
-        const res: any = await api.post('/topic/blocks/template', locator, { timeout: TOPIC_API_TIMEOUT_MS })
-        const updated = res?.data?.block
-        if (!updated?.id) {
-            ElMessage.warning('图表类型切换失败')
-            return
-        }
-        blocks.value = blocks.value.map((b: any) => (
-            String(b.id) === String(updated.id)
-                ? { ...updated, layout: updated.layout || b.layout }
-                : b
-        ))
-        flashUpdatedBlock(String(updated.id), String(updated.type || '') !== 'map')
-    } catch (e: any) {
-        ElMessage.warning(e?.serverMessage || e?.message || '图表类型切换失败')
-    }
 }
 
 let layoutSaveTimer: ReturnType<typeof setTimeout> | null = null
