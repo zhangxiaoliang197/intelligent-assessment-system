@@ -136,6 +136,111 @@ class TopicSqlGeneratorTableContextTests(unittest.TestCase):
         self.assertIn("禁止使用单次事件/告警表", system_prompt)
         self.assertIn("外层 SELECT 必须保留这些列", system_prompt)
 
+    def test_post_llm_injects_disabled_thinking(self):
+        """专题请求默认注入 thinking=disabled，避免推理 token 挤占输出并拖慢生成。"""
+        captured = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"choices":[{"message":{"content":"ok"}}]}'
+
+        def fake_urlopen(req, timeout=30):
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp()
+
+        with patch.object(gen.urllib.request, "urlopen", side_effect=fake_urlopen):
+            gen._post_llm(
+                {"apiKey": "k", "apiUrl": "http://example.invalid/v1", "model": "m"},
+                {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+                timeout=10,
+            )
+        self.assertEqual(captured["body"].get("thinking"), {"type": "disabled"})
+
+    def test_post_llm_respects_send_thinking_switch(self):
+        """LLM_SEND_THINKING=false 时不注入 thinking 字段，兼容不接受该字段的内网服务。"""
+        import topic_config as cfg
+        captured = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"choices":[{"message":{"content":"ok"}}]}'
+
+        def fake_urlopen(req, timeout=30):
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp()
+
+        with patch.object(cfg, "TOPIC_LLM_SEND_THINKING", False), \
+                patch.object(gen.urllib.request, "urlopen", side_effect=fake_urlopen):
+            gen._post_llm(
+                {"apiKey": "k", "apiUrl": "http://example.invalid/v1", "model": "m"},
+                {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+                timeout=10,
+            )
+        self.assertNotIn("thinking", captured["body"])
+
+    def test_extract_sql_strips_markdown_fence_after_mapping_block(self):
+        """模型先输出未闭合的指标映射围栏再输出 ```sql 块时，应提取干净的 SQL 而非围栏。"""
+        raw = (
+            "```\n"
+            "指标字段映射:\n"
+            "- \"有效毁伤数量\" → AIRPOWER_DAMAGE_RECORD.DAMAGE_QUANTITY\n"
+            "\n"
+            "```sql\n"
+            "WITH damage_stats AS (\n"
+            "  SELECT SYSTEM_ID, SUM(DAMAGE_QUANTITY) AS eff FROM AIRPOWER_DAMAGE_RECORD GROUP BY SYSTEM_ID\n"
+            ")\n"
+            "SELECT SYSTEM_ID AS \"体系ID\", eff FROM damage_stats\n"
+            "```"
+        )
+        sql = gen._extract_sql(raw)
+        self.assertTrue(sql.startswith("WITH damage_stats AS"), sql)
+        self.assertNotIn("```", sql)
+        self.assertNotIn("指标字段映射", sql)
+        self.assertTrue(sql.endswith("FROM damage_stats"), sql)
+
+    def test_extract_sql_strips_inline_trailing_fence_from_select_block(self):
+        """模型把结束围栏粘在 SQL 行尾时，也应清理反引号围栏并通过达梦方言校验。"""
+        raw = (
+            "```\n"
+            "指标字段映射:\n"
+            "- 数量 → DAMAGE_QUANTITY\n"
+            "\n"
+            "```sql\n"
+            "SELECT SUM(DAMAGE_QUANTITY) AS 数量\n"
+            "FROM AIRPOWER_DAMAGE_RECORD\n"
+            "ORDER BY 数量 FETCH FIRST 500 ROWS ONLY ```"
+        )
+        sql = gen._extract_sql(raw)
+        self.assertTrue(sql.startswith("SELECT SUM(DAMAGE_QUANTITY)"), sql)
+        self.assertNotIn("```", sql)
+        from agents.text_to_sql import _validate_sql_dialect
+        ok, message = _validate_sql_dialect(sql, "dameng")
+        self.assertTrue(ok, message)
+
+    def test_expand_contract_requires_parent_rollup(self):
+        """层级展开契约必须包含父级汇总下级、禁止 0% 伪装与 NULL 口径等通用规则。"""
+        from topic_hierarchy import EXPAND_SQL_CONTRACT
+        self.assertIn("父级汇总行必须汇总其全部下级节点", EXPAND_SQL_CONTRACT)
+        self.assertIn("根节点/父节点标识", EXPAND_SQL_CONTRACT)
+        self.assertIn("禁止输出 0", EXPAND_SQL_CONTRACT)
+        # 固定层级列别名要求加双引号保持小写，避免达梦/Oracle 转大写
+        self.assertIn('AS "__expand_level"', EXPAND_SQL_CONTRACT)
+        # 子级行需覆盖直接挂在父级下的节点，禁止 PARENT_ID IS NOT NULL 一刀切
+        self.assertIn("PARENT_ID IS NOT NULL", EXPAND_SQL_CONTRACT)
+        self.assertIn("包括直接挂在父级下", EXPAND_SQL_CONTRACT)
+
 
 if __name__ == "__main__":
     unittest.main()

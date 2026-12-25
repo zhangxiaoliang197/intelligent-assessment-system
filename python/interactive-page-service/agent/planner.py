@@ -88,6 +88,11 @@ EMIT_PAGE_PLAN_TOOL = {
                                 "enum": ["none", "points", "tracks", "circles"],
                                 "description": "地理形态：无坐标 none；单位/事件位置 points（基地/阵地/威胁/目标/事件，运行时自动符号化）；逐点航迹 tracks（含实体编号/序号/时间）；装备能力范围圈 circles；timeseries 必须为 none",
                             },
+                            "geoGroups": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "可选：只取数据集中哪些实体组的坐标/属性（填数据集目录「实体分组」里的组键，如 [\"killer\"]）；用户未限定某一组时不要填（缺省展示全部）",
+                            },
                             "timeField": {
                                 "type": "string",
                                 "description": "mode=timeseries 时可选：用于分桶的时间列（必须是该数据集真实列）；缺省由系统按注解/列名自动识别",

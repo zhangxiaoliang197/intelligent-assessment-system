@@ -211,9 +211,15 @@
       "additionalProperties": false,
       "properties": {
         "role": {
-          "description": "字段角色，决定该列在取数/整形中的用途；status/altitude/speed/heading 为态势整形专用角色。lng/lat 可声明多组成对坐标（如起点/终点），lng 与 lat 数量必须相等且列名前缀一致（origin_lng/origin_lat、dest_lng/dest_lat），运行期按配对结果生成多坐标组；geometry 填写其中一组作为主坐标对",
+          "description": "字段角色，决定该列在取数/整形中的用途；status/altitude/speed/heading 为态势整形专用角色，可被多列声明（如 KILLER_ALT/VICTIM_ALT），多列时须用 qualifier 或列名前缀（与坐标组名一致）区分，运行期按坐标组绑定；其它角色（半径/名称/阵营/维度等）也可用 qualifier 归属实体组；seq 仍须全表唯一。lng/lat 可声明多组成对坐标（如起点/终点），lng 与 lat 数量必须相等且列名前缀一致（origin_lng/origin_lat、dest_lng/dest_lat），运行期按配对结果生成多坐标组；geometry 填写其中一组作为主坐标对",
           "enum": ["id", "name", "time", "lng", "lat", "radius", "seq", "measure", "dimension",
                    "faction", "status", "altitude", "speed", "heading", "path"]
+        },
+        "qualifier": {
+          "description": "区分键（可选）：任意角色被多个字段声明时用于唯一区分并归属实体组/坐标组（如 killer/victim，适用于高度、速度、航向、状态、半径、名称、阵营等）；不填时按列名去掉角色词后的前缀推导",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
         },
         "identity": {
           "description": "界面身份（人工标注展示用，不参与机器语义判定；机器语义仍以 role 为准）",

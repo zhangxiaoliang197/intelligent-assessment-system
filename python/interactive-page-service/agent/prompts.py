@@ -13,12 +13,73 @@ from typing import Any, Dict, List
 from agent import dimension_graph
 from agent import domain_profile
 from agent import profiler
+from agent import semantic_view
 from agent.bundle_meta import has_geo_features
 from agent.field_text import merge_field_texts
 
 # ──────────────────────────────────────────────────────────────────
 # 数据集目录格式化
 # ──────────────────────────────────────────────────────────────────
+
+def _field_annotation_tag(meta_item: Dict[str, Any]) -> str:
+    """字段注解标签（供目录与 SQL 提示共用）：角色/组/单位/值域/符号。"""
+    if not isinstance(meta_item, dict):
+        return ""
+    parts: List[str] = []
+    role = str(meta_item.get("role") or "").strip()
+    if role:
+        parts.append(f"角色={role}")
+    group_label = str(meta_item.get("groupLabel") or "").strip()
+    if group_label:
+        parts.append(f"组={group_label}")
+    unit = str(meta_item.get("unit") or "").strip()
+    if unit:
+        parts.append(f"单位={unit}")
+    radius_kind = str(meta_item.get("radiusKind") or "").strip()
+    if radius_kind:
+        parts.append(f"半径类型={radius_kind}")
+    symbol = str(meta_item.get("symbol") or "").strip()
+    if symbol:
+        parts.append(f"符号={symbol}")
+    values = meta_item.get("values") or {}
+    if isinstance(values, dict) and values:
+        mapped = [f"{k}→{v}" for k, v in list(values.items())[:6]]
+        more = "…" if len(values) > 6 else ""
+        parts.append("值域=" + "/".join(mapped) + more)
+    return f"〔{'；'.join(parts)}〕" if parts else ""
+
+
+def _format_group_lines(view: Dict[str, Any]) -> List[str]:
+    """格式化实体分组摘要（供 Planner 理解可筛选的组键/标签与组内属性）。"""
+    groups = [g for g in (view.get("groups") or []) if isinstance(g, dict)]
+    if not groups:
+        return []
+    lines: List[str] = []
+    for group in groups:
+        fields = group.get("fields") or {}
+        parts: List[str] = []
+        if fields.get("lng") or fields.get("lat"):
+            parts.append(f"经度 {fields.get('lng', '')}、纬度 {fields.get('lat', '')}")
+        for attr in (group.get("attrs") or [])[:12]:
+            col = str(attr.get("column") or "")
+            label = str(attr.get("label") or col)
+            unit = str(attr.get("unit") or "")
+            if label and label != col:
+                text = f"{label} {col}"
+            else:
+                text = col
+            if unit:
+                text += f"({unit})"
+            parts.append(text)
+        aliases = [str(a) for a in (group.get("aliases") or []) if str(a or "").strip()]
+        alias_text = "、".join(aliases[:6])
+        line = (f"    - 组键={group.get('key') or '（默认）'}｜标签={group.get('label') or ''}"
+                f"｜字段: {'；'.join(parts)}")
+        if alias_text:
+            line += f"｜别名: {alias_text}"
+        lines.append(line)
+    return lines
+
 
 def format_meta_catalog(meta: Dict[str, Any]) -> str:
     """把 /export/for-llm 的元数据格式化为 Planner 可读的数据集目录文本。"""
@@ -39,6 +100,8 @@ def format_meta_catalog(meta: Dict[str, Any]) -> str:
         table = schema.get("tableName") or ""
         desc = schema.get("description") or schema.get("businessMeaning") or ""
         fields = schema.get("fields") or schema.get("columns") or []
+        view = semantic_view.build_semantic_view(schema)
+        view_fields = view.get("fields") or {}
         field_lines = []
         geo_lng_fields = set()
         geo_lat_fields = set()
@@ -51,7 +114,11 @@ def format_meta_catalog(meta: Dict[str, Any]) -> str:
             comment = merge_field_texts(
                 f.get("businessMeaning"), f.get("annotation"),
                 f.get("comment"), f.get("label"))
-            field_lines.append(f"    - {col} {ctype} {comment}".rstrip())
+            tag = _field_annotation_tag(view_fields.get(str(col)) or {})
+            line = f"    - {col} {ctype} {comment}".rstrip()
+            if tag:
+                line += " " + tag
+            field_lines.append(line)
             low = str(col).lower()
             if low.endswith("_lng") or low in ("lng", "lon", "longitude"):
                 geo_lng_fields.add(str(col))
@@ -67,6 +134,21 @@ def format_meta_catalog(meta: Dict[str, Any]) -> str:
             block.append(f"   {cap_tag}")
         if desc:
             block.append(f"   说明: {desc}")
+        semantic_bits: List[str] = []
+        if view.get("entityKind"):
+            semantic_bits.append(f"实体大类={view.get('entityKind')}")
+        if view.get("symbolDefault"):
+            semantic_bits.append(f"默认符号={view.get('symbolDefault')}")
+        if view.get("eventTimeColumn"):
+            semantic_bits.append(f"事件时间={view.get('eventTimeColumn')}")
+        if view.get("trackGroupKey"):
+            semantic_bits.append("轨迹分组键=" + ",".join(view.get("trackGroupKey") or []))
+        if semantic_bits:
+            block.append("   语义: " + "；".join(semantic_bits))
+        group_lines = _format_group_lines(view)
+        if group_lines:
+            block.append("   实体分组（用户只涉及某一组时可在 geoGroups 填组键）:")
+            block.extend(group_lines)
         if field_lines:
             block.append("   字段:")
             block.extend(field_lines[:60])
@@ -76,13 +158,20 @@ def format_meta_catalog(meta: Dict[str, Any]) -> str:
     return "\n\n".join(blocks)
 
 
-def format_schema_for_sql(schema: Dict[str, Any]) -> str:
-    """物理表结构 → SQL 生成提示文本。"""
+def format_schema_for_sql(schema: Dict[str, Any],
+                          annotation_view: Dict[str, Any] = None) -> str:
+    """物理表结构 → SQL 生成提示文本（附注解角色/组/单位/值域摘要）。"""
     lines = [f"表名: {schema.get('tableName', '')}"]
+    view_fields = (annotation_view or {}).get("fields") or {}
+    lower_fields = {str(k).lower(): v for k, v in view_fields.items()}
     for f in schema.get("fields", []) or []:
-        lines.append(
-            f"- {f.get('column', '')} {f.get('type', '')} {f.get('comment', '')}".rstrip()
-        )
+        column = str(f.get("column", "") or "")
+        meta_item = view_fields.get(column) or lower_fields.get(column.lower()) or {}
+        tag = _field_annotation_tag(meta_item)
+        line = f"- {column} {f.get('type', '')} {f.get('comment', '')}".rstrip()
+        if tag:
+            line += " " + tag
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -128,6 +217,14 @@ data_page 规划要求：
 7. 问题中的分类/类型/状态/阵营/名称等实体词（如某类对象、某种状态、某个名称）由系统自动
    解析为跨表过滤，不要在 subQuestion.filters 中编造本表不存在的分类列或外键 ID 条件；
    filters 只写本表真实存在的字段条件（如时间边界）。
+8. 若数据集目录的「实体分组」列出了多个实体组（如 killer=攻击方、victim=被攻击方），
+   且用户问题只涉及其中某一组的轨迹/位置/属性（如“只看攻击方/被攻击方”），
+   在对应 subQuestions[] 的 geoGroups 中填写命中的组键数组（如 ["killer"]）；
+   问题没有限定某一组时不要填（缺省展示全部）。不要把组名写进 filters。
+9. 多组并列实体（每行同时含多个实体位置、但没有逐点时间/序号记录）不要规划 geo=tracks，
+   应规划 geo=points；只有确认逐点多行时序表（含实体编号与时间/序号）才规划 tracks。
+10. 展示字段的中文标签、单位、值域规范值以数据集注解（目录中的〔角色/组/单位/值域〕）为准，
+   不要在标题/文案/表头中臆造不存在的字段或含义。
 
 直接调用 emit_page_plan 工具，不要输出额外文本。
 
@@ -203,7 +300,8 @@ def build_replan_messages(feedback: str, catalog_text: str,
 # ──────────────────────────────────────────────────────────────────
 
 def build_sql_messages(question: str, schema: Dict[str, Any], mode: str,
-                       scope_hint: Dict[str, list] = None) -> list:
+                       scope_hint: Dict[str, list] = None,
+                       annotation_view: Dict[str, Any] = None) -> list:
     """单数据集只读 SELECT 生成提示。
 
     scope_hint: 系统经实体解析确认的本表过滤范围 {列名: [允许值]}，
@@ -226,7 +324,8 @@ def build_sql_messages(question: str, schema: Dict[str, Any], mode: str,
         rules = (
             "1. 只能生成一条 SELECT，禁止 INSERT/UPDATE/DELETE/DROP/ALTER/CREATE；\n"
             "2. 明细保真：必须使用 SELECT *，禁止只选择问题中提到的列，"
-            "禁止聚合/GROUP BY/DISTINCT（实体编号、坐标、时间、半径等列必须原样保留）；\n"
+            "禁止聚合/GROUP BY/DISTINCT（实体编号、坐标、时间、半径等列必须原样保留）；"
+            "系统会按注解在取数后做实体组/属性整形，无需在 SQL 里删减或重命名坐标/属性列；\n"
             "3. 可按问题生成 WHERE 精确过滤与 ORDER BY（航迹按实体、时间/序号排序）；\n"
             "4. 时间边界 {gte:A, lte:B} 必须生成 列 >= A AND 列 <= B，不得用当前时间替代历史时点；\n"
             "5. 标准 ANSI SQL；不要加 LIMIT（行数由后端统一控制）。"
@@ -248,7 +347,8 @@ def build_sql_messages(question: str, schema: Dict[str, Any], mode: str,
             "生成一条精确的只读 SELECT。仅返回 JSON：{\"sql\": \"SELECT ...\"}，无其它文字。\n"
             "规则：\n" + rules},
         {"role": "user", "content":
-            f"分析问题：{question}\n取数模式：{mode}\n{scope_text}\n表结构：\n{format_schema_for_sql(schema)}"},
+            f"分析问题：{question}\n取数模式：{mode}\n{scope_text}\n表结构：\n"
+            f"{format_schema_for_sql(schema, annotation_view)}"},
     ]
 
 
@@ -266,11 +366,18 @@ RUNTIME_API_GUIDE = """
         // data 结构：
         // data.question           用户问题
         // data.datasets = [ {id, name, purpose, mode, columns, rows, truncated, totalRows,
-        //                     geo, geoFeatures, summary} ]
+        //                     geo, geoFeatures, summary,
+        //                     semanticView, groupFilter?, valueLabels?} ]
         //   - mode='aggregate'：rows 已是聚合后的小结果集（图表直接用）
         //   - mode='detail'   ：rows 为明细行（地图/表格用），运行时行数可能比下方样例多，代码按完整数据编写
         //   - geoFeatures     ：mode='detail' 时预整形的地图数据 {tracks, units, points, circles}，
         //                       直接传给 SitMap，无需自己从 rows 解析坐标
+        //   - semanticView    ：数据集注解字典（fields 列→中文标签/角色/单位/值映射/所属实体组；
+        //                       groups 实体组 key/label/aliases/color/attrs）——页面表头、弹窗、图例、
+        //                       文案中的中文标签/单位/规范值一律优先取它，不得自行臆造
+        //   - groupFilter     ：系统已按实体组筛选时的说明 {groups:[{key,label}], source}；
+        //                       存在时地图数据已只包含这些组，页面标题/说明须体现筛选范围
+        //   - valueLabels     ：{列名: {原始值: 规范值}}，表格/图表/弹窗展示时优先显示规范值
         // data.generatedAt        数据生成时间
     });
 
@@ -317,19 +424,29 @@ RUNTIME_API_GUIDE = """
       units:   [{lng, lat, name, unitKind:'aircraft'|'base'|'threat'|'target'|'facility'
                        |'event_strike'|'event_damage'|'event_recon'|'other',
                  faction:'蓝方'|'红方'|'', type, status, time, props:{...},
-                 symbol?, factionColor?, statusKey?}],
-      // 航迹：一条 track 是一个架次；points 已按时间排序，含 time/alt/speed/heading
+                 symbol?, factionColor?, statusKey?,
+                 alt?, speed?, heading?,
+                 groupKey?, groupLabel?, groupColor?,
+                 attrs?:[{key, label, role, value, unit?, canonicalValue?}]}],
+      // 实体属性字段（alt/speed/heading/attrs）仅在数据集注解声明了对应角色/组时出现；
+      // 同类属性多列（如 KILLER_ALT/VICTIM_ALT）按实体组绑定到对应组的点上；
+      // attrs 携带该实体组全部注解属性（中文标签+单位+规范值），弹窗/表格直接用，不必猜列名
+      // 航迹：一条 track 是一个架次；points 已按时间排序，含 time/alt/speed/heading/attrs/props
+      // 多实体组时序数据会按组分别产出 tracks（每条带 groupKey/groupLabel/groupColor）
       // 半径是装备固有定值（可能为空）：reconRadiusKm 侦察半径、strikeRadiusKm 打击半径，
       // 开启 playback 后运行时据此画出"圆心随飞机走"的动态能力圈；此时整条航迹不预画，
       // 由播放器绘制飞机图标并让已飞航迹渐进显示（见下方"三、时间轴回放"）
-      tracks:  [{id, name, faction:'蓝方'|'红方'|'', category, missionId,
+      tracks:  [{id, name, entityId?, groupKey?, groupLabel?, groupColor?,
+                 faction:'蓝方'|'红方'|'', category, missionId,
                  strikeRadiusKm, reconRadiusKm, symbol?, factionColor?,
-                 points:[{lng, lat, seq, time, alt, speed, heading, props:{}}]}],
+                 points:[{lng, lat, seq, time, alt, speed, heading, props:{}, attrs?:[...]}]}],
       // 静态能力范围圈（坐标固定、半径定值，如阵地/威胁圈）：faction/rangeType 用于配色与图例
       // 一表多半径（探测 + 打击）会各自成圈；圆心处的单位符号由运行时一并绘制
       circles: [{lng, lat, radiusKm: 120, name, faction:'蓝方'|'红方'|'',
                  rangeType:'打击范围'|'侦察范围', kind:'strike'|'recon'|'other',
-                 factionColor?}],
+                 factionColor?, groupKey?, groupLabel?, groupColor?}],
+      // 可选：groupFilter:['killer'] 只显示指定实体组（服务端已按 geoGroups 过滤时可不传；
+      // 用户要求页面内手动切换时可用该字段或按 groupKey 过滤 geoFeatures 后再传）
       // 页面时间轴联动（新契约）：data.timeline 存在时传 timeline:true，
       // 地图订阅 SitTimeline 的统一时钟，播放条由页面时间轴提供（不要同时传 playback）
       timeline: true
@@ -338,16 +455,20 @@ RUNTIME_API_GUIDE = """
     多数据集上图：遍历 data.datasets，把各 ds.geoFeatures 的 units/tracks/circles 分别 concat 后传入；
     同一数据集 geoFeatures.units 不存在时回退使用 points。
     返回 mapApi：
-      mapApi.on('featureClick', function(f){ /* f={kind:'unit'|'track'|'circle', name, faction, props} */ });
+      mapApi.on('featureClick', function(f){ /* f={kind:'unit'|'track'|'circle', name, faction, props,
+                                                  attrs?, groupKey?, groupLabel?} */ });
       mapApi.flyTo(lng, lat, zoom);
-      mapApi.highlight(function(f){ return f.faction === '红方'; });   // 联动高亮
+      mapApi.highlight(function(f){ return f.faction === '红方'; });   // 联动高亮（可按 groupKey 过滤）
       mapApi.playback.play() / pause() / toggle() / seek(0~1) / reset();
       mapApi.playback.on(function(s){ /* s={index,total,ratio,time,playing} */ });
     坐标一律用 WGS84 经纬度（数据集里的原始坐标），运行时按底图自动转换。
     **图例即图层开关**：运行时按上图要素自动生成"图层 / 图例"面板，支持逐架飞机的
     飞机图标/航迹线/侦察圈/打击圈/侦察扫掠带/打击扫掠带，以及全局航迹线、扫掠区域、
     侦察/打击范围圈、单位分组与静态范围圈的独立开关（默认全部显示）；
+    当要素带 groupKey/groupLabel 时，图例还会自动生成「实体组」批量开关（可整组显示/隐藏）；
     页面**不要自绘图例**，也不要重复添加控件。
+    弹窗/表格展示属性时，使用 feature.attrs（中文标签/单位/规范值）或 semanticView.fields，
+    不得自行用英文列名或编造中文含义。
 
     **地图视图自动锁定**：同一容器反复调用 SitMap.render（如时间轴播放轨迹）时，
     运行时会**自动保留用户的缩放/拖动视图**，不会因数据变化而重新 fitBounds。因此：
@@ -514,6 +635,9 @@ def _geo_features_view(geo: Dict[str, Any]) -> Dict[str, Any]:
         pts = tr.get("points") or []
         tracks_view.append({
             "id": tr.get("id"), "name": tr.get("name"),
+            "entityId": tr.get("entityId"),
+            "groupKey": tr.get("groupKey"), "groupLabel": tr.get("groupLabel"),
+            "groupColor": tr.get("groupColor"),
             "faction": tr.get("faction", ""), "category": tr.get("category", ""),
             "missionId": tr.get("missionId", ""),
             "strikeRadiusKm": tr.get("strikeRadiusKm"),
@@ -524,12 +648,28 @@ def _geo_features_view(geo: Dict[str, Any]) -> Dict[str, Any]:
             "lastPoint": pts[-1] if len(pts) > 1 else None,
         })
     units = geo.get("units") or geo.get("points") or []
+    # 样例优先覆盖每个实体组各一个点，保证模型能看到 groupKey/groupLabel 结构
+    sample_units = []
+    seen_groups = set()
+    for unit in units:
+        group = unit.get("groupKey") or unit.get("group")
+        if group and group not in seen_groups:
+            seen_groups.add(group)
+            sample_units.append(unit)
+        if len(sample_units) >= 8:
+            break
+    for unit in units:
+        if len(sample_units) >= 8:
+            break
+        if unit not in sample_units:
+            sample_units.append(unit)
     return {
         "tracks": tracks_view,
-        "units": units[:8],
+        "units": sample_units,
         "unitCount": len(units),
         "circles": (geo.get("circles") or [])[:8],
-        "note": "运行时 geoFeatures 为全量数据（tracks 含全部 points、units 含全部点），此处为结构样例。",
+        "note": "运行时 geoFeatures 为全量数据（tracks 含全部 points、units 含全部点），此处为结构样例；"
+                "要素可带 groupKey/groupLabel/groupColor 与 attrs（注解属性中文标签/单位/规范值）。",
     }
 
 
@@ -578,6 +718,9 @@ def _bundle_view(bundle: Dict[str, Any], sample_rows: int) -> Dict[str, Any]:
             # 明确告知模型该数据集是否真的有可上车的地图要素（空数组=false）
             "geoAvailable": _has_geo_features(geo_features),
             "geoFeatures": _geo_features_view(geo_features),
+            "semanticView": ds.get("semanticView") or {},
+            "groupFilter": ds.get("groupFilter") or None,
+            "valueLabels": ds.get("valueLabels") or {},
             "summary": ds.get("summary", ""),
             "rowsSample": rows[:sample_rows],
             "sampleNote": (

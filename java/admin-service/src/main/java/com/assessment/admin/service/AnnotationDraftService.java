@@ -12,6 +12,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -27,7 +28,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.regex.Pattern;
 
 /**
  * 语义注解草稿服务：LLM 生成 → 三层校验 → 人工审核 → 通过后才写入正式注解。
@@ -57,9 +57,6 @@ public class AnnotationDraftService {
     private static final String SYMBOL_HINT = SymbolCatalog.hint();
     private static final String ENTITY_KIND_HINT = SymbolCatalog.entityKindHint();
     private static final String STATUS_KEY_HINT = "destroyed/miss/critical/heavy/light";
-
-    private static final Pattern SAFE_IDENT =
-            Pattern.compile("^[A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_$\\u4e00-\\u9fa5]*$");
 
     private static final String SYSTEM_PROMPT = """
             你是数据资产语义标注助手。任务：根据一张物理表的字段信息，为"有明确语义"的字段产出结构化注解 JSON，
@@ -115,6 +112,9 @@ public class AnnotationDraftService {
     private final IpPageCacheInvalidator cacheInvalidator;
     /** Excel 导入的中文字段翻译，作为 AI 草稿的输入提示（不覆盖人工注解）。 */
     private final com.assessment.admin.repository.TextTranslationRepository translationRepo;
+    /** 统一取值采样服务（与实际画像共用一条投影采样查询）；单测场景可为 null。 */
+    @Autowired(required = false)
+    private ColumnProfileService columnProfileService;
     private final ObjectMapper mapper = new ObjectMapper();
 
     /** 含义/角色建议缓存：同一数据集 + 同一批候选列 + 同样的现有含义与采样值，10 分钟内直接复用，避免重复烧 token。 */
@@ -124,7 +124,7 @@ public class AnnotationDraftService {
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final String MEANING_SYSTEM_PROMPT = """
             你是数据字段含义标注助手。根据字段名、数据类型、现有含义与真实取值样例，给出简洁、可读的中文含义（不超过 20 字），
-            并在有把握时推断该字段在系统里的角色。
+            并在有把握时推断该字段在系统里的角色与适用符号。
             要求：
             1. 只依据字段名、现有含义与真实样例判断，不要臆造业务口径；没有把握的字段不要输出。
             2. 若字段带有"现有含义"，它由人工或 Excel 翻译维护，必须以其为准：不要改写含义，
@@ -133,14 +133,25 @@ public class AnnotationDraftService {
                altitude/speed/heading/path；拿不准就把 role 留空字符串，不要硬猜。
                lng/lat 可以有多组（如起点/终点坐标），但必须成对且列名前缀一致
                （如 origin_lng/origin_lat、dest_lng/dest_lat），不能只标一边。
-            4. 只输出 JSON：{"columns":[{"columnName":"...","meaning":"...","role":"","confidence":"high|medium","reason":"依据"}]}
-            5. 不要输出 markdown 代码块或解释文字。
-            """;
+               altitude/speed/heading/status 以及其他按实体分组的角色（半径/名称/阵营等）都可以
+               有多组（如 KILLER_ALT 与 VICTIM_ALT 分属攻击方/被攻击方），有把握时在对应字段
+               输出 qualifier（如 killer/victim）；列名已带实体前缀时可省略 qualifier，由系统按前缀推导。
+            4. symbol（适用符号，可选）：仅当该字段角色为 dimension/faction/status（类型/类别/阵营/状态类）
+               且确有把握时给出，取值只能是：%s；其它角色不要输出 symbol，
+               拿不准就留空字符串，严禁自造符号键。它用于态势页面按该列取值显示地图象形符号
+               （如机型列对应飞机、目标类别对应雷达/基地）。
+            5. 只输出 JSON：{"columns":[{"columnName":"...","meaning":"...","role":"","symbol":"","confidence":"high|medium","reason":"依据"}]}
+            6. 不要输出 markdown 代码块或解释文字。
+            """.formatted(SYMBOL_HINT);
 
     /** 允许 AI 推断的字段角色（与 semantic-schema.json 的 fieldSemantic.role 对齐）。 */
     private static final Set<String> MEANING_ROLES = Set.of(
             "id", "name", "time", "lng", "lat", "radius", "seq",
             "measure", "dimension", "faction", "status", "altitude", "speed", "heading", "path");
+    /** 允许 AI 建议适用符号的类型类角色（仅这些列上的符号会在态势页面按类型生效）。 */
+    private static final Set<String> SYMBOL_AI_ROLES = Set.of("dimension", "faction", "status");
+    /** 适用符号白名单（来自符号目录；目录不可用时为空，拒绝任何符号以免写入未知键）。 */
+    private static final Set<String> MEANING_SYMBOLS = Set.copyOf(SymbolCatalog.keys());
 
     /**
      * 数据集级描述 + 语义注解建议提示词（只读，不落库）。
@@ -892,7 +903,7 @@ public class AnnotationDraftService {
         }
 
         Map<String, String> translations = loadTranslations(ds);
-        // 候选集 = 缺含义的列 + 已有人工/Excel 含义但缺角色的列（后者带上含义辅助角色判断）
+        // 候选集 = 缺含义的列 + 已有人工/Excel 含义但缺角色的列 + 类型类角色缺适用符号的列
         List<String> candidates = new ArrayList<>();
         Map<String, String> hintMeanings = new LinkedHashMap<>();
         for (String column : allColumns) {
@@ -902,14 +913,17 @@ public class AnnotationDraftService {
                     && !fa.getBusinessMeaning().isBlank();
             String translation = Objects.toString(translations.get(key), "");
             if (!hasMeaning && translation.isBlank()) {
-                // 含义缺失：含义与角色都由 AI 建议
+                // 含义缺失：含义与角色都由 AI 建议（若已显式设置“其它”身份，前端会忽略 AI 返回的角色）
                 candidates.add(column);
                 continue;
             }
-            if (hasFieldRole(fa)) {
+            String existingRole = columnRole(fa);
+            boolean symbolMissing = SYMBOL_AI_ROLES.contains(existingRole) && columnSymbol(fa).isEmpty();
+            // 角色或显式展示身份（如用户选择的“其它/无”）已存在时不覆盖；仅类型类角色缺适用符号时仍纳入候选
+            if ((hasFieldRole(fa) || hasExplicitIdentity(fa)) && !symbolMissing) {
                 continue;
             }
-            // 含义已有人工维护，但角色为空：把现有含义交给模型判断角色
+            // 含义/角色已有但缺角色或缺适用符号：把现有含义交给模型辅助判断
             candidates.add(column);
             String hint = hasMeaning ? fa.getBusinessMeaning().trim() : translation.trim();
             if (!hint.isEmpty()) {
@@ -922,7 +936,7 @@ public class AnnotationDraftService {
         result.put("missing", candidates);
         if (candidates.isEmpty()) {
             result.put("items", List.of());
-            result.put("message", "没有缺失含义或角色的字段（已有人工含义/Excel 翻译与角色不会被覆盖）");
+            result.put("message", "没有缺失含义、角色或适用符号的字段（已有人工含义/Excel 翻译、角色与符号不会被覆盖）");
             return result;
         }
 
@@ -947,13 +961,17 @@ public class AnnotationDraftService {
             if (!hint.isEmpty()) {
                 userPrompt.append(" | 现有含义=").append(hint);
             }
+            String existingRole = columnRole(fa);
+            if (!existingRole.isEmpty()) {
+                userPrompt.append(" | 现有角色=").append(existingRole);
+            }
             List<String> values = sampled.get(column);
             userPrompt.append(" | 真实取值=")
                     .append(values == null || values.isEmpty() ? "（未采样到）" : String.join("、", values))
                     .append('\n');
         }
-        userPrompt.append("\n说明：标注\"现有含义\"的字段，含义以人工/Excel 为准，不要改写，只推断 role；")
-                .append("没有现有含义的字段请同时给出含义与角色。");
+        userPrompt.append("\n说明：标注\"现有含义\"的字段，含义以人工/Excel 为准，不要改写，只推断 role（缺适用符号时可同时给 symbol）；")
+                .append("没有现有含义的字段请同时给出含义与角色，类型类角色有把握时可给适用符号。");
 
         String content = llmChatClient.chat(config, MEANING_SYSTEM_PROMPT, userPrompt.toString(), true);
         JsonNode root = parseJson(content);
@@ -969,12 +987,22 @@ public class AnnotationDraftService {
                 String column = node.path("columnName").asText("").trim();
                 String meaning = node.path("meaning").asText("").trim();
                 String role = node.path("role").asText("").trim().toLowerCase(Locale.ROOT);
+                String symbol = node.path("symbol").asText("").trim();
                 if (!MEANING_ROLES.contains(role)) {
                     role = "";
                 }
-                // 允许只返回角色（已有人工含义的列），因此不再强制 meaning 非空
-                if (column.isEmpty() || !allowed.contains(column.toLowerCase(Locale.ROOT))
-                        || (meaning.isEmpty() && role.isEmpty())) {
+                String columnKey = column.toLowerCase(Locale.ROOT);
+                FieldAnnotation existingAnno = column.isEmpty() ? null : existing.get(columnKey);
+                // 有效角色：本次返回的角色优先，否则取字段已有角色（缺符号的已标注列会只返回 symbol）
+                String effectiveRole = !role.isEmpty() ? role : columnRole(existingAnno);
+                // 符号只接受类型类角色 + 符号注册表白名单，且不覆盖已有符号
+                boolean symbolAccepted = !symbol.isEmpty()
+                        && MEANING_SYMBOLS.contains(symbol)
+                        && SYMBOL_AI_ROLES.contains(effectiveRole)
+                        && columnSymbol(existingAnno).isEmpty();
+                // 允许只返回角色或符号（已有人工含义的列），因此不再强制 meaning 非空
+                if (column.isEmpty() || !allowed.contains(columnKey)
+                        || (meaning.isEmpty() && role.isEmpty() && !symbolAccepted)) {
                     continue;
                 }
                 Map<String, Object> item = new LinkedHashMap<>();
@@ -984,6 +1012,9 @@ public class AnnotationDraftService {
                 }
                 if (!role.isEmpty()) {
                     item.put("role", role);
+                }
+                if (symbolAccepted) {
+                    item.put("symbol", symbol);
                 }
                 item.put("confidence", node.path("confidence").asText(""));
                 item.put("reason", node.path("reason").asText(""));
@@ -1119,6 +1150,33 @@ public class AnnotationDraftService {
         return node != null && !node.path("role").asText("").trim().isEmpty();
     }
 
+    /** 字段注解里是否已显式设置界面身份（如“其它/无”，role 为空但不应被 AI 覆盖）。 */
+    private boolean hasExplicitIdentity(FieldAnnotation annotation) {
+        if (annotation == null) {
+            return false;
+        }
+        JsonNode node = parseJson(annotation.getSemanticJson());
+        return node != null && !node.path("identity").asText("").trim().isEmpty();
+    }
+
+    /** 取字段注解已有的机器角色（解析 semanticJson.role）。 */
+    private String columnRole(FieldAnnotation annotation) {
+        if (annotation == null) {
+            return "";
+        }
+        JsonNode node = parseJson(annotation.getSemanticJson());
+        return node != null ? node.path("role").asText("").trim() : "";
+    }
+
+    /** 取字段注解已有的适用符号（解析 semanticJson.symbol）。 */
+    private String columnSymbol(FieldAnnotation annotation) {
+        if (annotation == null) {
+            return "";
+        }
+        JsonNode node = parseJson(annotation.getSemanticJson());
+        return node != null ? node.path("symbol").asText("").trim() : "";
+    }
+
     /** 同数据源下已生效的结构化注解，最多 fewShotDatasets 个数据集 × 每表 3 列。 */
     private String buildFewShot(Dataset ds, String excludeDatasetId) {
         if (ds.getDatabaseId() == null || ds.getDatabaseId().isBlank()) {
@@ -1149,55 +1207,29 @@ public class AnnotationDraftService {
         return String.join("\n", lines);
     }
 
-    /** 采样：只取非敏感、标识符合法、且能读到的列；失败列直接跳过（不阻断生成）。 */
+    /** 采样：统一委托给列画像采样服务（一次投影查询，跨库限行；失败不阻断生成）。 */
     private Map<String, List<String>> sampleValues(Dataset ds, List<String> columns, List<String> notes) {
-        Map<String, List<String>> sampled = new LinkedHashMap<>();
-        Set<String> sensitive = new LinkedHashSet<>();
-        for (String item : Objects.toString(ds.getSensitiveColumns(), "").split(",")) {
-            if (!item.isBlank()) {
-                sensitive.add(item.trim().toLowerCase(Locale.ROOT));
-            }
+        if (columnProfileService == null || ds == null || columns == null || columns.isEmpty()) {
+            return new LinkedHashMap<>();
         }
-        int done = 0;
-        for (String column : columns) {
-            if (done >= sampleColumns) {
-                notes.add("只对前 " + sampleColumns + " 个字段做了取值采样（其余列的值域未校验）");
-                break;
-            }
-            if (!SAFE_IDENT.matcher(column).matches() || sensitive.contains(column.toLowerCase(Locale.ROOT))) {
-                continue;
-            }
-            String table = Objects.toString(ds.getTableName(), "");
-            if (!SAFE_IDENT.matcher(table).matches()) {
-                break;
-            }
-            String sql = "SELECT " + column + " AS v, COUNT(*) AS c FROM " + table
-                    + " GROUP BY " + column + " ORDER BY c DESC LIMIT " + Math.max(5, sampleValues);
-            try {
-                Map<String, Object> payload = sqlExecutionService.executeSql(ds.getId(), sql);
-                if (payload == null || !Boolean.TRUE.equals(payload.get("success"))) {
-                    continue;
-                }
-                List<String> values = new ArrayList<>();
-                if (payload.get("rows") instanceof List<?> rows) {
-                    for (Object row : rows) {
-                        if (row instanceof Map<?, ?> map) {
-                            Object value = map.get("v");
-                            if (value != null && !value.toString().isBlank()) {
-                                values.add(value.toString());
-                            }
-                        }
+        int limit = Math.max(5, sampleColumns);
+        if (columns.size() > limit && notes != null) {
+            notes.add("只对前 " + limit + " 个字段做了取值采样（其余列的值域未校验）");
+        }
+        Map<String, String> dataTypes = new LinkedHashMap<>();
+        try {
+            if (fieldAnnotationRepo != null) {
+                for (FieldAnnotation item : fieldAnnotationRepo.findByDatasetId(ds.getId())) {
+                    if (item.getColumnName() != null && item.getColumnType() != null) {
+                        dataTypes.put(item.getColumnName(), item.getColumnType());
                     }
                 }
-                if (!values.isEmpty()) {
-                    sampled.put(column, values);
-                    done += 1;
-                }
-            } catch (Exception e) {
-                logger.debug("采样跳过 {}: {}", column, e.getMessage());
             }
+        } catch (Exception ignored) {
+            // 取不到历史类型时按未知类型采样，不阻断
         }
-        return sampled;
+        return columnProfileService.sampleValues(ds, columns, dataTypes, limit,
+                Math.max(5, sampleValues), notes);
     }
 
     // ──────────────────────────────────────────────────────────────────

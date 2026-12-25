@@ -37,6 +37,7 @@ from agents.session_context import (
 )
 import topic_config
 import topic_hierarchy
+import topic_metric_guard
 import topic_sql_harness
 from topic_datasource import (
     TopicDataContext,
@@ -1121,6 +1122,32 @@ def _generate_via_sql(
                     session_id, hierarchy_error[:200],
                 )
                 raw_rows = topic_hierarchy.strip_expand_helpers(raw_rows)
+            else:
+                # 父级行必须汇总下级数据：拦截“父行为 0/空但子行有正值”的错误层级结果
+                rollup_issues = topic_hierarchy.validate_hierarchy_rollup(hierarchy)
+                if rollup_issues:
+                    rollup_detail = topic_hierarchy.describe_hierarchy_rollup_issues(rollup_issues)
+                    if attempt < max_attempts:
+                        last_error = ""
+                        last_sql = sql
+                        last_note = topic_hierarchy.build_hierarchy_rollup_note(rollup_issues)
+                        raw_rows = None
+                        result = None
+                        if log:
+                            logger.info(
+                                "专题层级父级未汇总下级数据，触发 SQL 修复重试: session=%s, attempt=%s, detail=%s",
+                                session_id, attempt, rollup_detail,
+                            )
+                        continue
+                    if log:
+                        logger.warning(
+                            "专题层级父级未汇总重试用尽，终止生成: session=%s, detail=%s",
+                            session_id, rollup_detail,
+                        )
+                    return None, (
+                        f"层级汇总结果异常：{rollup_detail}。已停止生成卡片与文字总结，"
+                        "请检查父级汇总口径（父级应汇总全部下级节点数据）后重试。"
+                    )
         inference_rows = topic_hierarchy.prepare_inference_rows(hierarchy, raw_rows)
         roles, meanings, types = _column_semantics(ctx, inference_rows)
         result = _infer_generated_result(
@@ -1190,6 +1217,42 @@ def _generate_via_sql(
             last_sql = sql
             sql = ""
             continue
+        # 比率指标结果合理性校验：拦截完成度/占比越界（如把 COUNT(*) 当分母导致 123%）
+        guard_columns = list(result.get("columns") or [])
+        if not guard_columns and raw_rows and isinstance(raw_rows[0], dict):
+            guard_columns = [str(k) for k in raw_rows[0].keys()]
+        ratio_guard = topic_metric_guard.validate_result_ratios(
+            raw_rows, guard_columns, question,
+        )
+        if ratio_guard.get("checked") and ratio_guard.get("issues"):
+            ratio_issues = ratio_guard["issues"]
+            ratio_detail = topic_metric_guard.describe_ratio_issues(ratio_issues)
+            if attempt < max_attempts:
+                try:
+                    guard_tables = extract_sql_tables(sql, ctx.index())
+                except Exception:  # noqa: BLE001
+                    guard_tables = []
+                ratio_candidates = topic_metric_guard.collect_plan_like_candidates(ctx, guard_tables)
+                last_error = ""
+                last_sql = sql
+                last_note = topic_metric_guard.build_ratio_repair_note(ratio_issues, ratio_candidates)
+                raw_rows = None
+                result = None
+                if log:
+                    logger.info(
+                        "专题结果比率越界，触发 SQL 修复重试: session=%s, attempt=%s, detail=%s",
+                        session_id, attempt, ratio_detail,
+                    )
+                continue
+            if log:
+                logger.warning(
+                    "专题结果比率越界且重试用尽，终止生成: session=%s, detail=%s",
+                    session_id, ratio_detail,
+                )
+            return None, (
+                f"比率指标结果超出合理范围：{ratio_detail}。已停止生成卡片与文字总结，"
+                "请补充明确的计划/目标分母口径或指定分母字段。"
+            )
         break
     if raw_rows is None or result is None:
         if log:

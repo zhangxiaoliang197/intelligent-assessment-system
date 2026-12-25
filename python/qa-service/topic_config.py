@@ -75,6 +75,32 @@ def _read_bool(name: str, default: bool) -> bool:
     return default
 
 
+def _read_float(
+    name: str,
+    default: float,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float:
+    """读取浮点环境变量，非法或越界时回落默认值并打印警告日志。"""
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        logger.warning("专题配置 %s=%r 不是合法数值，已回落默认值 %s", name, raw, default)
+        return default
+    if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+        logger.warning(
+            "专题配置 %s=%s 超出允许范围 [%s, %s]，已回落默认值 %s",
+            name, value, minimum if minimum is not None else "无下限",
+            maximum if maximum is not None else "无上限", default,
+        )
+        return default
+    return value
+
+
 # ── 候选表与字段上下文预算 ──
 TOPIC_TABLE_CONTEXT_MAX_TABLES = _read_int("TOPIC_TABLE_CONTEXT_MAX_TABLES", 30, minimum=1, maximum=500)
 TOPIC_TABLE_CONTEXT_MAX_CHARS = _read_int("TOPIC_TABLE_CONTEXT_MAX_CHARS", 16000, minimum=1000, maximum=200000)
@@ -89,6 +115,28 @@ TOPIC_SQL_LLM_MAX_TOKENS_CEILING = _read_int(
     "TOPIC_SQL_LLM_MAX_TOKENS_CEILING", 12000, minimum=256, maximum=128000,
 )
 TOPIC_SQL_LLM_TIMEOUT = _read_int("TOPIC_SQL_LLM_TIMEOUT", 60, minimum=5, maximum=600)
+
+# ── 专题大模型推理开关 ──
+# 专题模块只需要结构化输出（SQL/路由 JSON/文字总结），默认关闭思考链，避免推理 token
+# 挤占 max_tokens 导致空返回、截断重试与单轮耗时暴涨；需要深度推理时可设 enabled
+TOPIC_LLM_THINKING = _read_str("TOPIC_LLM_THINKING", "disabled").lower()
+if TOPIC_LLM_THINKING not in ("enabled", "disabled", "default"):
+    logger.warning(
+        "专题配置 TOPIC_LLM_THINKING=%r 不是合法值（enabled/disabled/default），已回落 disabled",
+        TOPIC_LLM_THINKING,
+    )
+    TOPIC_LLM_THINKING = "disabled"
+# 内网 OpenAI 兼容服务可能不接受 thinking 字段，可用 LLM_SEND_THINKING=false 关闭注入
+TOPIC_LLM_SEND_THINKING = _read_bool("LLM_SEND_THINKING", True)
+
+
+def llm_thinking_payload() -> dict[str, str] | None:
+    """返回需要注入到大模型请求体的 thinking 字段；不需要注入时返回 None。"""
+    if not TOPIC_LLM_SEND_THINKING:
+        return None
+    if TOPIC_LLM_THINKING not in ("enabled", "disabled"):
+        return None
+    return {"type": TOPIC_LLM_THINKING}
 TOPIC_SQL_EXEC_TIMEOUT = _read_int("TOPIC_SQL_EXEC_TIMEOUT", 30, minimum=1, maximum=600)
 TOPIC_SQL_MAX_ATTEMPTS = _read_int("TOPIC_SQL_MAX_ATTEMPTS", 3, minimum=1, maximum=10)
 TOPIC_SQL_MEMORY_MAX_CHARS = _read_int("TOPIC_SQL_MEMORY_MAX_CHARS", 5000, minimum=100, maximum=100000)
@@ -175,6 +223,15 @@ TOPIC_SQL_SCHEMA_REPAIR_MAX_ATTEMPTS = _read_int(
     "TOPIC_SQL_SCHEMA_REPAIR_MAX_ATTEMPTS", 2, minimum=0, maximum=5,
 )
 TOPIC_ZERO_ROW_DIAG_MAX_COLUMNS = _read_int("TOPIC_ZERO_ROW_DIAG_MAX_COLUMNS", 5, minimum=1, maximum=20)
+
+# ── 比率指标口径静态校验与结果越界防护 ──
+TOPIC_METRIC_GUARD_ENABLED = _read_bool("TOPIC_METRIC_GUARD_ENABLED", True)
+TOPIC_RATIO_RESULT_GUARD_ENABLED = _read_bool("TOPIC_RATIO_RESULT_GUARD_ENABLED", True)
+TOPIC_RATIO_MAX_PERCENT = _read_float("TOPIC_RATIO_MAX_PERCENT", 100.0, minimum=1.0, maximum=100000.0)
+TOPIC_RATIO_TOLERANCE = _read_float("TOPIC_RATIO_TOLERANCE", 0.5, minimum=0.0, maximum=100.0)
+TOPIC_RATIO_REPAIR_SUGGEST_MAX = _read_int(
+    "TOPIC_RATIO_REPAIR_SUGGEST_MAX", 6, minimum=1, maximum=50,
+)
 
 # ── 规则兜底、模板与展示阈值 ──
 TOPIC_TOP_N_MAX = _read_int("TOPIC_TOP_N_MAX", 200, minimum=1, maximum=10000)

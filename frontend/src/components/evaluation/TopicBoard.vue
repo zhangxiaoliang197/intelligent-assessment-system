@@ -270,14 +270,11 @@ const props = withDefaults(defineProps<{
   highlightId?: string
   /** 是否在标题右侧展示数据来源标签（「业务库 · 数据库名 · 生成 SQL」）；专题定制页不展示 */
   showSource?: boolean
-  /** 旧半屏地图会话的 6 栅格布局归一为整行（地图卡片已独立到地图页） */
-  normalizeHalfWidth?: boolean
 }>(), {
   readonly: false,
   theme: 'light',
   highlightId: '',
-  showSource: true,
-  normalizeHalfWidth: false
+  showSource: true
 })
 
 const emit = defineEmits<{
@@ -489,15 +486,9 @@ function computeLayoutFromBlocks(blocks: any[], cols: number): LayoutItem[] {
   const normalBlocks = (blocks || []).filter(b => b && b.type !== 'map')
   return normalBlocks.map(b => {
     if (b.layout && typeof b.layout.x === 'number' && typeof b.layout.y === 'number') {
-      let w = Math.max(3, Math.min(cols, Number(b.layout.w || cols)))
-      let x = Number(b.layout.x)
-      // 旧地图半屏会话保存的 6 栅格布局：整行铺满，保留纵向顺序与高度
-      if (props.normalizeHalfWidth && w <= 6) {
-        w = cols
-        x = 0
-      } else {
-        x = Math.max(0, Math.min(cols - w, x))
-      }
+      // 仅做合法边界钳制，不改写用户已保存的卡片宽度，避免缩放后被强制弹回整行
+      const w = Math.max(3, Math.min(cols, Number(b.layout.w || cols)))
+      const x = Math.max(0, Math.min(cols - w, Number(b.layout.x)))
       return {
         i: String(b.id),
         x,

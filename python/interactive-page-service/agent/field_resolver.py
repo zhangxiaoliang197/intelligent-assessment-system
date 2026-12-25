@@ -269,6 +269,43 @@ _ALTITUDE_MEANING_TOKENS = ("高度", "海拔")
 _SPEED_MEANING_TOKENS = ("速度", "速率")
 _HEADING_MEANING_TOKENS = ("航向", "朝向")
 
+# ── 字段角色 → 限定键推导词表（任意角色都可按实体前缀归属实体组）──
+# 与 admin AnnotationValidator.ROLE_QUALIFIER_TOKENS 保持同一口径（长词在前，避免 alt 抢先剥离）。
+MULTI_ROLE_TOKENS: Dict[str, Tuple[str, ...]] = {
+    "altitude": ("altitude", "height", "alt", "高度", "海拔"),
+    "speed": ("velocity", "speed", "spd", "速度", "速率", "航速"),
+    "heading": ("heading", "course", "hdg", "航向", "朝向"),
+    "status": ("hit_result", "hitresult", "status", "state", "damage",
+               "状态", "结果", "受损", "毁伤"),
+    "id": ("identifier", "id", "编号", "编码", "代码", "标识"),
+    "name": ("callsign", "name", "呼号", "名称", "姓名"),
+    "faction": ("faction", "camp", "side", "阵营", "归属", "隶属"),
+    "radius": ("radius", "range", "半径", "范围"),
+    "lng": ("longitude", "lng", "lon", "经度", "东经"),
+    "lat": ("latitude", "lat", "纬度", "北纬"),
+    "time": ("time", "date", "时间", "日期", "时刻"),
+}
+
+
+def normalize_qualifier(value: Any) -> str:
+    """限定键归一化：小写并去掉分隔符，保证与 Java 校验器的比较口径一致。"""
+    text = str(value or "").strip().lower()
+    return re.sub(r"[\s_\-]+", "", text)
+
+
+def derive_role_qualifier(role: str, column: str) -> str:
+    """从列名去掉角色词后推导限定键；无法识别角色词时返回空串。"""
+    tokens = MULTI_ROLE_TOKENS.get(str(role or "").strip())
+    low = str(column or "").strip().lower()
+    if not tokens or not low:
+        return ""
+    for token in tokens:
+        idx = low.find(token)
+        if idx >= 0:
+            remain = low[:idx] + low[idx + len(token):]
+            return re.sub(r"[\s_\-]+", "", remain)
+    return ""
+
 
 class FieldResolver:
     """单个数据集的字段解析器（注解优先，列名启发式兜底）。"""
@@ -302,6 +339,8 @@ class FieldResolver:
         )
         # 注解问题提示（调用方写入数据集 warnings，失败不阻断）
         self.notes: List[str] = []
+        # 语义视图缓存（由 annotation_view() 按需构建，供实体组筛选/属性展示复用）
+        self._annotation_view_cache: Optional[Dict[str, Any]] = None
 
     # ── 列存在性校验（防止"注解写了结果集里没有的列"造成半生效）──
 
@@ -453,6 +492,52 @@ class FieldResolver:
                 out.append(column)
         return out
 
+    def annotation_view(self) -> Dict[str, Any]:
+        """数据集语义视图（字段字典 + 实体组字典）；无 spec 时返回空视图。"""
+        if self._annotation_view_cache is None:
+            from agent import semantic_view  # 延迟导入，避免与 semantic_view 循环依赖
+            if self.spec is not None:
+                self._annotation_view_cache = semantic_view.build_semantic_view_from_spec(self.spec)
+            else:
+                self._annotation_view_cache = semantic_view._build_view([], {}, {})
+        return self._annotation_view_cache
+
+    def groups(self) -> List[Dict[str, Any]]:
+        """实体组列表（坐标组及按 qualifier 归属的属性组）。"""
+        return list(self.annotation_view().get("groups") or [])
+
+    def role_columns(self, role: str) -> List[str]:
+        """收集结果集中声明了指定角色的全部列（物理字段顺序优先，其次结果集新增列）。"""
+        out: List[str] = []
+        for column in self._role_columns(role):
+            name = column if column in self.columns else self._lower_map.get(str(column).lower())
+            if name and name not in out:
+                out.append(name)
+        return out
+
+    def role_qualified_columns(self, role: str) -> List[Tuple[str, str]]:
+        """返回 [(限定键, 列名)]：显式 qualifier 优先，其次按列名前缀推导。
+
+        用于同类角色多列声明时区分实体实例（如 KILLER_ALT → killer、VICTIM_ALT → victim）。
+        """
+        pairs: List[Tuple[str, str]] = []
+        for column in self.role_columns(role):
+            semantic = self._semantic_of(column)
+            key = normalize_qualifier(semantic.get("qualifier"))
+            if not key:
+                key = derive_role_qualifier(role, column)
+            pairs.append((key, column))
+        return pairs
+
+    def column_for_role(self, role: str, group_hint: str = "") -> Optional[str]:
+        """按限定键/坐标组名选择同角色列；未匹配时回落第一个（兼容旧单值行为）。"""
+        hint = normalize_qualifier(group_hint)
+        if hint:
+            for key, column in self.role_qualified_columns(role):
+                if key and key == hint:
+                    return column
+        return self.column_by_role(role)
+
     def role_coord_pairs(self) -> List[Tuple[str, str, str]]:
         """字段角色 role=lng/lat 配对出的坐标组 [(组名, lng列, lat列)]。
 
@@ -574,21 +659,21 @@ class FieldResolver:
         return self._by_meaning(_TYPE_MEANING_TOKENS) or (profiled[0] if profiled else None) \
             or fallback
 
-    def altitude_column(self) -> Optional[str]:
-        """高度列：role=altitude → 含义文本 → 列名。"""
-        return (self.column_by_role("altitude")
+    def altitude_column(self, group_hint: str = "") -> Optional[str]:
+        """高度列：按坐标组名匹配限定键 → role=altitude 主值 → 含义文本 → 列名。"""
+        return (self.column_for_role("altitude", group_hint)
                 or self._by_meaning(_ALTITUDE_MEANING_TOKENS)
                 or find_field(self.columns, ("altitude", "alt_")))
 
-    def speed_column(self) -> Optional[str]:
-        """速度列：role=speed → 含义文本 → 列名。"""
-        return (self.column_by_role("speed")
+    def speed_column(self, group_hint: str = "") -> Optional[str]:
+        """速度列：按坐标组名匹配限定键 → role=speed 主值 → 含义文本 → 列名。"""
+        return (self.column_for_role("speed", group_hint)
                 or self._by_meaning(_SPEED_MEANING_TOKENS)
                 or find_field(self.columns, ("speed",)))
 
-    def heading_column(self) -> Optional[str]:
-        """航向列：role=heading → 含义文本 → 列名。"""
-        return (self.column_by_role("heading")
+    def heading_column(self, group_hint: str = "") -> Optional[str]:
+        """航向列：按坐标组名匹配限定键 → role=heading 主值 → 含义文本 → 列名。"""
+        return (self.column_for_role("heading", group_hint)
                 or self._by_meaning(_HEADING_MEANING_TOKENS)
                 or find_field(self.columns, ("heading",)))
 
@@ -802,10 +887,11 @@ class FieldResolver:
                 return style
         return {}
 
-    def status_column(self, fallback: Optional[str] = None) -> Optional[str]:
-        """状态列：role=status → 含义文本 → 画像状态列 → 传入的列名启发式结果。"""
+    def status_column(self, fallback: Optional[str] = None,
+                      group_hint: str = "") -> Optional[str]:
+        """状态列：按坐标组名匹配限定键 → role=status 主值 → 含义文本 → 画像 → 列名。"""
         profiled = self.profile_status_columns()
-        return (self.column_by_role("status")
+        return (self.column_for_role("status", group_hint)
                 or self._by_meaning(_STATUS_MEANING_TOKENS)
                 or (profiled[0] if profiled else None)
                 or fallback)

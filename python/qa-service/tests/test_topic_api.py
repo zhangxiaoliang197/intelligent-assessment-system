@@ -1500,6 +1500,132 @@ class TopicApiTest(unittest.TestCase):
         self.assertIn("blk_1", parsed["blockLayout"])
         mock_remove.assert_called_once_with("c1", "blk_1")
 
+    def test_ratio_out_of_range_retries_then_succeeds(self):
+        """结果比率越界时带修复反馈重试，第二轮合法结果正常生成卡片。"""
+        rows_by_sql = {
+            "SELECT bad": [{"体系类别": "军事体", "任务完成度(%)": 123.26}],
+            "SELECT good": [{"体系类别": "军事体", "任务完成度(%)": 62.83}],
+        }
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: rows_by_sql[sql]
+        gen_results = [
+            {"ok": True, "sql": "SELECT bad", "error": ""},
+            {"ok": True, "sql": "SELECT good", "error": ""},
+        ]
+        with patch.object(topic_api, "generate_sql", side_effect=gen_results) as mock_gen:
+            block, err = topic_api._generate_via_sql(
+                question="展示两类体系毁伤任务完成度横向柱形图",
+                ctx=fake_ctx,
+                query="展示两类体系毁伤任务完成度横向柱形图",
+                intent={"intentType": "new_block"},
+                params={"dimension": "体系"},
+                explicit_template="bar_h",
+                memory_bundle=None,
+                previous_block=None,
+                previous_question="",
+            )
+        self.assertIsNotNone(block, err)
+        self.assertEqual(mock_gen.call_count, 2)
+        note = mock_gen.call_args_list[1].kwargs.get("previous_note", "")
+        self.assertIn("超出合理范围", note)
+        self.assertIn("COUNT(*)", note)
+        self.assertEqual(block["querySpec"]["sql"], "SELECT good")
+
+    def test_ratio_out_of_range_exhausted_aborts_without_summary(self):
+        """比率越界且重试用尽时终止生成，不创建板块也不调用文字总结。"""
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: [{"体系类别": "军事体", "任务完成度(%)": 123.26}]
+        with patch.object(topic_api, "generate_sql",
+                          return_value={"ok": True, "sql": "SELECT bad", "error": ""}) as mock_gen, \
+                patch.object(topic_api, "generate_summary_text") as mock_summary:
+            block, err = topic_api._generate_via_sql(
+                question="展示两类体系毁伤任务完成度横向柱形图",
+                ctx=fake_ctx,
+                query="展示两类体系毁伤任务完成度横向柱形图",
+                intent={"intentType": "new_block"},
+                params={"dimension": "体系"},
+                explicit_template="summary",
+                memory_bundle=None,
+                previous_block=None,
+                previous_question="",
+            )
+        self.assertIsNone(block)
+        self.assertIn("超出合理范围", err)
+        self.assertIn("已停止生成卡片与文字总结", err)
+        self.assertEqual(mock_gen.call_count, int(topic_api.topic_config.TOPIC_SQL_MAX_ATTEMPTS))
+        mock_summary.assert_not_called()
+
+    def test_hierarchy_parent_not_rolled_up_retries_then_succeeds(self):
+        """父级行未汇总下级数据时带反馈重试，第二轮正确汇总后正常生成卡片。"""
+        bad_rows = [
+            {"体系类型": "军事体", "体系子类": None, "完成度百分比": 0, "__expand_level": 0},
+            {"体系类型": "社会体", "体系子类": None, "完成度百分比": 74.11, "__expand_level": 0},
+            {"体系类型": "军事体", "体系子类": "军事类型1", "完成度百分比": 64.10, "__expand_level": 1},
+            {"体系类型": "军事体", "体系子类": "军事类型2", "完成度百分比": 66.06, "__expand_level": 1},
+        ]
+        good_rows = [
+            {"体系类型": "军事体", "体系子类": None, "完成度百分比": 62.83, "__expand_level": 0},
+            {"体系类型": "社会体", "体系子类": None, "完成度百分比": 74.11, "__expand_level": 0},
+            {"体系类型": "军事体", "体系子类": "军事类型1", "完成度百分比": 64.10, "__expand_level": 1},
+            {"体系类型": "军事体", "体系子类": "军事类型2", "完成度百分比": 66.06, "__expand_level": 1},
+        ]
+        rows_by_sql = {"SELECT bad": bad_rows, "SELECT good": good_rows}
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: rows_by_sql[sql]
+        gen_results = [
+            {"ok": True, "sql": "SELECT bad", "error": ""},
+            {"ok": True, "sql": "SELECT good", "error": ""},
+        ]
+        with patch.object(topic_api, "generate_sql", side_effect=gen_results) as mock_gen:
+            block, err = topic_api._generate_via_sql(
+                question="展示两类体系毁伤任务完成度横向柱形图，可按层级展开",
+                ctx=fake_ctx,
+                query="展示两类体系毁伤任务完成度横向柱形图，可按层级展开",
+                intent={"intentType": "new_block"},
+                params={"dimension": "体系", "expandable": True},
+                explicit_template="bar_h",
+                memory_bundle=None,
+                previous_block=None,
+                previous_question="",
+            )
+        self.assertIsNotNone(block, err)
+        self.assertEqual(mock_gen.call_count, 2)
+        note = mock_gen.call_args_list[1].kwargs.get("previous_note", "")
+        self.assertIn("父级汇总行未汇总下级数据", note)
+        self.assertIn("ROOT_ID", note)
+        self.assertTrue(block["querySpec"]["expandable"]["enabled"])
+        parent_rows = [r for r in block["rows"] if str(r.get("__expand_level")) == "0"]
+        military = next(r for r in parent_rows if r["体系类型"] == "军事体")
+        self.assertAlmostEqual(float(military["完成度百分比"]), 62.83, places=2)
+
+    def test_hierarchy_parent_not_rolled_up_exhausted_aborts(self):
+        """父级未汇总且重试用尽时终止生成，不展示 0% 错误结果。"""
+        bad_rows = [
+            {"体系类型": "军事体", "体系子类": None, "完成度百分比": 0, "__expand_level": 0},
+            {"体系类型": "军事体", "体系子类": "军事类型1", "完成度百分比": 64.10, "__expand_level": 1},
+        ]
+        fake_ctx = FakeCtx()
+        fake_ctx.execute = lambda sql, timeout=30: bad_rows
+        with patch.object(topic_api, "generate_sql",
+                          return_value={"ok": True, "sql": "SELECT bad", "error": ""}) as mock_gen, \
+                patch.object(topic_api, "generate_summary_text") as mock_summary:
+            block, err = topic_api._generate_via_sql(
+                question="展示两类体系毁伤任务完成度横向柱形图，可按层级展开",
+                ctx=fake_ctx,
+                query="展示两类体系毁伤任务完成度横向柱形图，可按层级展开",
+                intent={"intentType": "new_block"},
+                params={"dimension": "体系", "expandable": True},
+                explicit_template="bar_h",
+                memory_bundle=None,
+                previous_block=None,
+                previous_question="",
+            )
+        self.assertIsNone(block)
+        self.assertIn("层级汇总结果异常", err)
+        self.assertIn("已停止生成卡片与文字总结", err)
+        self.assertEqual(mock_gen.call_count, int(topic_api.topic_config.TOPIC_SQL_MAX_ATTEMPTS))
+        mock_summary.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

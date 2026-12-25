@@ -1,10 +1,10 @@
 -- 定位：红蓝对抗案例库中的案例业务表数据（8 张：案例/基地/日度事实/雷达保障）。
 -- 作用：配合 01-schema.sql 恢复案例数据；执行前需先执行 01-schema.sql。
--- 生成时间：2026-12-22 13:34。
+-- 生成时间：2026-12-24 17:02。
 
 -- MySQL dump 10.13  Distrib 8.0.46, for Win64 (x86_64)
 --
--- Host: 127.0.0.1    Database: airpower_assessment
+-- Host: localhost    Database: airpower_assessment
 -- ------------------------------------------------------
 -- Server version	8.0.46
 
@@ -85,7 +85,7 @@ UNLOCK TABLES;
 
 LOCK TABLES `airpower_system_dim` WRITE;
 /*!40000 ALTER TABLE `airpower_system_dim` DISABLE KEYS */;
-INSERT INTO `airpower_system_dim` (`system_id`, `system_name`, `system_category`, `parent_id`, `root_id`, `system_level`, `sort_no`, `description`) VALUES ('SYS_MIL','军事体','军事体',NULL,'SYS_MIL',1,1,'军事体系大类'),('SYS_MIL_AD','军事类型2','军事体','SYS_MIL','SYS_MIL',2,3,'蓝方体系子类2'),('SYS_MIL_AIRBASE','军事类型3','军事体','SYS_MIL','SYS_MIL',2,4,'蓝方体系子类3'),('SYS_MIL_C2','军事类型1','军事体','SYS_MIL','SYS_MIL',2,2,'蓝方体系子类1'),('SYS_MIL_MISSILE','军事类型5','军事体','SYS_MIL','SYS_MIL',2,6,'蓝方体系子类5'),('SYS_MIL_RADAR','军事类型4','军事体','SYS_MIL','SYS_MIL',2,5,'蓝方体系子类4'),('SYS_SOC','社会体','社会体',NULL,'SYS_SOC',1,7,'电力、交通、通信等社会基础设施');
+INSERT INTO `airpower_system_dim` (`system_id`, `system_name`, `system_category`, `parent_id`, `root_id`, `system_level`, `sort_no`, `description`) VALUES ('SYS_MIL','军事体','军事体',NULL,'SYS_MIL',1,1,'军事体系大类'),('SYS_MIL_AD','军事类型2','军事体','SYS_MIL','SYS_MIL',2,3,'蓝方体系子类2'),('SYS_MIL_AIRBASE','军事类型3','军事体','SYS_MIL','SYS_MIL',2,4,'蓝方体系子类3'),('SYS_MIL_C2','军事类型1','军事体','SYS_MIL','SYS_MIL',2,2,'蓝方体系子类1'),('SYS_MIL_MISSILE','军事类型5','军事体','SYS_MIL','SYS_MIL',2,6,'蓝方体系子类5'),('SYS_MIL_RADAR','军事类型4','军事体','SYS_MIL','SYS_MIL',2,5,'蓝方体系子类4'),('SYS_SOC','社会类型1','社会体',NULL,'SYS_SOC',1,7,'电力、交通、通信等社会基础设施');
 /*!40000 ALTER TABLE `airpower_system_dim` ENABLE KEYS */;
 UNLOCK TABLES;
 
@@ -108,4 +108,4 @@ UNLOCK TABLES;
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
--- Dump completed on 2026-12-22 13:34:59
+-- Dump completed on 2026-12-24 17:02:18

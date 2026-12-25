@@ -144,6 +144,7 @@ def _sub_question_signature(sq: Dict[str, Any]) -> tuple:
         str(sq.get("datasetId") or ""),
         str(sq.get("mode") or ""),
         str(sq.get("geo") or "none"),
+        json.dumps(sq.get("geoGroups") or [], ensure_ascii=False),
         str(sq.get("timeField") or ""),
         str(sq.get("bucket") or ""),
         json.dumps(sq.get("groupBy") or [], ensure_ascii=False, sort_keys=True),

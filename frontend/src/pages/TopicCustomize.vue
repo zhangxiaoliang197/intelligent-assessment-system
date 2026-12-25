@@ -134,7 +134,6 @@
           :blocks="boardBlocks"
           :highlight-id="highlightBlockId"
           :show-source="false"
-          :normalize-half-width="hasHiddenMapBlock"
           @remove="removeBlock"
           @layout-change="onLayoutChange"
           @open-detail="openBlockDetail"

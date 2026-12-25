@@ -257,6 +257,115 @@ class AnnotationValidatorTest {
         assertFalse(result.isSampled(), "未接入数据库服务时不得声称完成采样校验");
     }
 
+    // ── R6.2：多实例实体属性角色（altitude/speed/heading/status）─────
+
+    @Test
+    void multipleAltitudeWithDistinctPrefixPasses() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("KILLER_LNG", "{\"role\":\"lng\"}"));
+        items.add(new FieldSemantic("KILLER_LAT", "{\"role\":\"lat\"}"));
+        items.add(new FieldSemantic("VICTIM_LNG", "{\"role\":\"lng\"}"));
+        items.add(new FieldSemantic("VICTIM_LAT", "{\"role\":\"lat\"}"));
+        items.add(new FieldSemantic("KILLER_ALT", "{\"role\":\"altitude\"}"));
+        items.add(new FieldSemantic("VICTIM_ALT", "{\"role\":\"altitude\"}"));
+        Result result = validator.validate("t",
+                columns("KILLER_LNG", "KILLER_LAT", "VICTIM_LNG", "VICTIM_LAT",
+                        "KILLER_ALT", "VICTIM_ALT"), null, items, null);
+        assertFalse(result.isRejected(), String.join("；", result.getErrors()));
+        assertFalse(hasWarning(result, "均未匹配到坐标组"));
+    }
+
+    @Test
+    void multipleAltitudeWithoutQualifierIsRejected() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("h1", "{\"role\":\"altitude\"}"));
+        items.add(new FieldSemantic("h2", "{\"role\":\"altitude\"}"));
+        Result result = validator.validate("t", columns("h1", "h2"), null, items, null);
+        assertTrue(result.isRejected());
+        assertTrue(hasError(result, "无法区分各自归属"));
+    }
+
+    @Test
+    void explicitQualifierDisambiguatesArbitraryColumns() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("h1",
+                "{\"role\":\"altitude\",\"qualifier\":\"killer\"}"));
+        items.add(new FieldSemantic("h2",
+                "{\"role\":\"altitude\",\"qualifier\":\"victim\"}"));
+        Result result = validator.validate("t", columns("h1", "h2"), null, items, null);
+        assertFalse(result.isRejected(), String.join("；", result.getErrors()));
+    }
+
+    @Test
+    void duplicateQualifierIsRejected() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("killer_alt", "{\"role\":\"altitude\"}"));
+        items.add(new FieldSemantic("attacker_alt",
+                "{\"role\":\"altitude\",\"qualifier\":\"KILLER\"}"));
+        Result result = validator.validate("t",
+                columns("killer_alt", "attacker_alt"), null, items, null);
+        assertTrue(result.isRejected());
+        assertTrue(hasError(result, "区分键 killer"));
+    }
+
+    @Test
+    void multipleAltitudeWithoutCoordGroupWarns() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("killer_alt", "{\"role\":\"altitude\"}"));
+        items.add(new FieldSemantic("victim_alt", "{\"role\":\"altitude\"}"));
+        Result result = validator.validate("t",
+                columns("killer_alt", "victim_alt"), null, items, null);
+        assertFalse(result.isRejected(), String.join("；", result.getErrors()));
+        assertTrue(hasWarning(result, "均未匹配到坐标组"));
+    }
+
+    @Test
+    void multipleSpeedHeadingStatusWithPrefixPass() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("KILLER_SPEED", "{\"role\":\"speed\"}"));
+        items.add(new FieldSemantic("VICTIM_SPEED", "{\"role\":\"speed\"}"));
+        items.add(new FieldSemantic("KILLER_HEADING", "{\"role\":\"heading\"}"));
+        items.add(new FieldSemantic("VICTIM_HEADING", "{\"role\":\"heading\"}"));
+        items.add(new FieldSemantic("KILLER_STATUS", "{\"role\":\"status\"}"));
+        items.add(new FieldSemantic("VICTIM_STATUS", "{\"role\":\"status\"}"));
+        Result result = validator.validate("t",
+                columns("KILLER_SPEED", "VICTIM_SPEED", "KILLER_HEADING", "VICTIM_HEADING",
+                        "KILLER_STATUS", "VICTIM_STATUS"), null, items, null);
+        assertFalse(result.isRejected(), String.join("；", result.getErrors()));
+    }
+
+    // ── R6.3：其它角色可多列并用 qualifier 归属（兼容存量不强制造键）────
+
+    @Test
+    void multipleRadiusWithDistinctPrefixPasses() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("KILLER_STRIKE_RADIUS", "{\"role\":\"radius\",\"radiusKind\":\"strike\"}"));
+        items.add(new FieldSemantic("VICTIM_STRIKE_RADIUS", "{\"role\":\"radius\",\"radiusKind\":\"strike\"}"));
+        Result result = validator.validate("t",
+                columns("KILLER_STRIKE_RADIUS", "VICTIM_STRIKE_RADIUS"), null, items, null);
+        assertFalse(result.isRejected(), String.join("；", result.getErrors()));
+    }
+
+    @Test
+    void duplicateExplicitQualifierOnOtherRoleRejected() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("r1", "{\"role\":\"radius\",\"qualifier\":\"killer\"}"));
+        items.add(new FieldSemantic("r2", "{\"role\":\"radius\",\"qualifier\":\"KILLER\"}"));
+        Result result = validator.validate("t", columns("r1", "r2"), null, items, null);
+        assertTrue(result.isRejected());
+        assertTrue(hasError(result, "区分键 killer"));
+    }
+
+    @Test
+    void legacyMultipleTimeColumnsStillAllowed() {
+        List<FieldSemantic> items = new ArrayList<>();
+        items.add(new FieldSemantic("publish_time", "{\"role\":\"time\"}"));
+        items.add(new FieldSemantic("end_time", "{\"role\":\"time\"}"));
+        Result result = validator.validate("t",
+                columns("publish_time", "end_time"), null, items, null);
+        assertFalse(result.isRejected(), String.join("；", result.getErrors()));
+    }
+
     // ── 结构指纹 ───────────────────────────────────────────────────
 
     @Test

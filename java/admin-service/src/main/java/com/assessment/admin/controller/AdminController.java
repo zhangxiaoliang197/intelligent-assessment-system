@@ -578,6 +578,9 @@ public class AdminController {
         ds.setAllowedColumns((String) body.getOrDefault("allowedColumns", ""));
         ds.setSensitiveColumns((String) body.getOrDefault("sensitiveColumns", ""));
         ds.setSchemaVersion(1);
+        // 注册时统计物理表记录数写入 records；统计失败保持 0，不阻断注册
+        Integer records = sqlExecutionService.countDatasetRows(ds);
+        ds.setRecords(records != null ? records : 0);
         datasetRepo.save(ds);
         // 注册闭环：无注解时按物理表结构预生成字段注解初稿（失败不阻塞注册）
         prefillFieldAnnotations(ds);
@@ -607,6 +610,9 @@ public class AdminController {
         if (body.containsKey("allowedColumns")) ds.setAllowedColumns((String) body.get("allowedColumns"));
         if (body.containsKey("sensitiveColumns")) ds.setSensitiveColumns((String) body.get("sensitiveColumns"));
         ds.setSchemaVersion((ds.getSchemaVersion() != null ? ds.getSchemaVersion() : 1) + 1);
+        // 编辑时重新统计物理表记录数；统计失败重置为 0，避免展示过期值
+        Integer records = sqlExecutionService.countDatasetRows(ds);
+        ds.setRecords(records != null ? records : 0);
         datasetRepo.save(ds);
         return ResponseEntity.ok(Map.of("success", true, "message", "数据集已更新"));
     }
@@ -1450,6 +1456,7 @@ public class AdminController {
             fa.setDataCategory((String) item.get("dataCategory"));
             fa.setValueRange(Objects.toString(item.get("valueRange"), ""));
             fa.setDataSample(Objects.toString(item.get("dataSample"), ""));
+            fa.setProvenanceJson(Objects.toString(item.get("provenanceJson"), ""));
             fa.setSemanticJson(Objects.toString(item.get("semanticJson"), null));
             fieldAnnotationRepo.save(fa);
         }
@@ -1772,6 +1779,7 @@ public class AdminController {
         if (body.containsKey("dataCategory")) fa.setDataCategory((String) body.get("dataCategory"));
         if (body.containsKey("valueRange")) fa.setValueRange(Objects.toString(body.get("valueRange"), ""));
         if (body.containsKey("dataSample")) fa.setDataSample(Objects.toString(body.get("dataSample"), ""));
+        if (body.containsKey("provenanceJson")) fa.setProvenanceJson(Objects.toString(body.get("provenanceJson"), ""));
         if (body.containsKey("semanticJson")) {
             String semantic = Objects.toString(body.get("semanticJson"), null);
             if (!semanticSchemaValidator.isAvailable()) {

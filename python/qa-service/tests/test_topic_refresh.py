@@ -425,6 +425,149 @@ class TopicRefreshTest(unittest.TestCase):
         self.assertTrue(out["stale"])
         self.assertEqual(len(out["geoPoints"]), 2)
 
+    def _ratio_block(self, sql_source: str = "generated"):
+        """构造含比率列的板块，用于验证刷新越界拦截。"""
+        block = _base_block()
+        block["type"] = "bar_h"
+        block["template"] = "bar_h"
+        block["title"] = "两类体系毁伤任务完成度"
+        block["rows"] = [{"体系类别": "军事体", "任务完成度(%)": 62.83}]
+        block["columns"] = ["体系类别", "任务完成度(%)"]
+        block["config"] = {"xField": "体系类别", "yField": "任务完成度(%)", "unit": "%"}
+        block["querySpec"].update({
+            "sqlSource": sql_source,
+            "builderKey": "",
+            "metric": None,
+            "question": "展示两类体系毁伤任务完成度横向柱形图",
+            "sql": "SELECT bad",
+            "schemaFingerprint": "sha1:abc123",
+            "resultMapping": {
+                "columns": ["体系类别", "任务完成度(%)"],
+                "xField": "体系类别",
+                "yField": "任务完成度(%)",
+                "template": "bar_h",
+                "resultKind": "numeric",
+            },
+            "template": "bar_h",
+        })
+        return block
+
+    def test_generated_refresh_ratio_out_of_range_preserves_old_data(self):
+        """生成型板块刷新结果超过 100% 时重试用尽报错并保留旧数据。"""
+        block = self._ratio_block("generated")
+        fake_ctx = FakeCtx(rows=[{"体系类别": "军事体", "任务完成度(%)": 123.26}])
+        with patch.object(topic_refresh, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_refresh, "generate_sql",
+                             return_value={"ok": True, "sql": "SELECT bad", "error": ""}) as mock_gen:
+            res = topic_refresh.refresh_block(block)
+        self.assertFalse(res["ok"])
+        self.assertIn("超出合理范围", res["error"])
+        self.assertIn("保留原有数据", res["error"])
+        self.assertGreaterEqual(mock_gen.call_count, 1)
+
+    def test_custom_refresh_ratio_out_of_range_rejected(self):
+        """自定义 SQL 刷新越界时拒绝覆盖旧数据且不自动改写用户 SQL。"""
+        block = self._ratio_block("custom")
+        fake_ctx = FakeCtx(rows=[{"体系类别": "军事体", "任务完成度(%)": 123.26}])
+        with patch.object(topic_refresh, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_refresh, "generate_sql") as mock_gen:
+            res = topic_refresh.refresh_block(block)
+        self.assertFalse(res["ok"])
+        self.assertIn("超出合理范围", res["error"])
+        self.assertIn("保留原有数据", res["error"])
+        mock_gen.assert_not_called()
+
+    def _hierarchy_block(self, sql_source: str = "generated"):
+        """构造带层级展开配置的板块，用于验证父级未汇总拦截。"""
+        block = _base_block()
+        block["type"] = "bar_h"
+        block["template"] = "bar_h"
+        block["title"] = "两类体系毁伤任务完成度"
+        block["rows"] = [{"体系类型": "军事体", "完成度百分比": 62.83}]
+        block["columns"] = ["体系类型", "完成度百分比"]
+        block["config"] = {"xField": "体系类型", "yField": "完成度百分比", "unit": "%"}
+        block["querySpec"].update({
+            "sqlSource": sql_source,
+            "builderKey": "",
+            "metric": None,
+            "question": "展示两类体系毁伤任务完成度横向柱形图，可按层级展开",
+            "sql": "SELECT bad",
+            "schemaFingerprint": "sha1:abc123",
+            "resultMapping": {
+                "columns": ["体系类型", "完成度百分比"],
+                "xField": "体系类型",
+                "yField": "完成度百分比",
+                "template": "bar_h",
+                "resultKind": "numeric",
+            },
+            "expandable": {
+                "enabled": True,
+                "parentField": "体系类型",
+                "childField": "体系子类",
+                "levelField": "__expand_level",
+                "defaultExpanded": False,
+            },
+            "template": "bar_h",
+        })
+        return block
+
+    def test_refresh_uppercase_level_column_normalized(self):
+        """刷新结果中的大写 __EXPAND_LEVEL 应被识别为层级并规范为小写，配置继承父级维度列。"""
+        rows = [
+            {"体系类型": "军事体", "体系子类": None, "完成度百分比": 62.83, "__EXPAND_LEVEL": 0},
+            {"体系类型": "社会体", "体系子类": None, "完成度百分比": 74.11, "__EXPAND_LEVEL": 0},
+            {"体系类型": "军事体", "体系子类": "军事类型1", "完成度百分比": 64.10, "__EXPAND_LEVEL": 1},
+            {"体系类型": "社会体", "体系子类": "社会类型1", "完成度百分比": 74.11, "__EXPAND_LEVEL": 1},
+        ]
+        block = self._hierarchy_block("generated")
+        fake_ctx = FakeCtx(rows=rows)
+        with patch.object(topic_refresh, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_refresh, "generate_sql",
+                             return_value={"ok": True, "sql": "SELECT good", "error": ""}), \
+                patch.object(topic_refresh, "generate_summary_text", return_value=""):
+            res = topic_refresh.refresh_block(block)
+        self.assertTrue(res["ok"], res.get("error"))
+        refreshed = res["block"]
+        self.assertTrue(all("__expand_level" in r for r in refreshed["rows"]))
+        self.assertTrue(all("__EXPAND_LEVEL" not in r for r in refreshed["rows"]))
+        self.assertEqual(refreshed["querySpec"]["expandable"]["levelField"], "__expand_level")
+        self.assertEqual(refreshed["config"]["xField"], "体系类型")
+
+    def test_generated_refresh_parent_not_rolled_up_preserves_old_data(self):
+        """刷新层级结果中父行为 0 而下级正值时，重试用尽报错并保留旧数据。"""
+        bad_rows = [
+            {"体系类型": "军事体", "体系子类": None, "完成度百分比": 0, "__expand_level": 0},
+            {"体系类型": "军事体", "体系子类": "军事类型1", "完成度百分比": 64.10, "__expand_level": 1},
+        ]
+        block = self._hierarchy_block("generated")
+        fake_ctx = FakeCtx(rows=bad_rows)
+        with patch.object(topic_refresh, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_refresh, "generate_sql",
+                             return_value={"ok": True, "sql": "SELECT bad", "error": ""}) as mock_gen:
+            res = topic_refresh.refresh_block(block)
+        self.assertFalse(res["ok"])
+        self.assertIn("层级汇总异常", res["error"])
+        self.assertIn("保留原有数据", res["error"])
+        self.assertGreaterEqual(mock_gen.call_count, 1)
+        note = mock_gen.call_args.kwargs.get("previous_note", "")
+        self.assertIn("父级汇总行未汇总下级数据", note)
+
+    def test_custom_refresh_parent_not_rolled_up_rejected(self):
+        """自定义 SQL 刷新出现父级未汇总时拒绝覆盖旧数据，不自动改写用户 SQL。"""
+        bad_rows = [
+            {"体系类型": "军事体", "体系子类": None, "完成度百分比": 0, "__expand_level": 0},
+            {"体系类型": "军事体", "体系子类": "军事类型1", "完成度百分比": 64.10, "__expand_level": 1},
+        ]
+        block = self._hierarchy_block("custom")
+        fake_ctx = FakeCtx(rows=bad_rows)
+        with patch.object(topic_refresh, "resolve_context", return_value=fake_ctx), \
+                patch.object(topic_refresh, "generate_sql") as mock_gen:
+            res = topic_refresh.refresh_block(block)
+        self.assertFalse(res["ok"])
+        self.assertIn("层级汇总异常", res["error"])
+        self.assertIn("保留原有数据", res["error"])
+        mock_gen.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

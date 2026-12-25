@@ -403,15 +403,39 @@ async def run_text_to_sql(state: EvaluationState, llm_call_fn, max_retries: int 
     return state
 
 
+# 显式 sql 标记代码块：容忍模型在前面多写未闭合围栏/映射说明后再跟 ```sql 块
+_SQL_FENCE_BLOCK_RE = re.compile(
+    r"```[ \t]*sql\b[^\r\n]*(?:\r?\n)?(.*?)(?:^[ \t]*```[ \t]*$|\Z)",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
+)
+
+
+def _strip_fence_artifacts(sql: str) -> str:
+    """移除误混入 SQL 的 Markdown 代码围栏行与行尾 ```，避免被当作反引号标识符校验失败。"""
+    result: list[str] = []
+    for line in str(sql or "").split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            # 围栏行本身不是 SQL；若同行后面还有内容（如 ```sql SELECT ...），保留围栏后的部分
+            trailing = re.sub(r"^```[ \t]*[A-Za-z0-9_+-]*[ \t]*", "", stripped)
+            if trailing:
+                result.append(trailing)
+            continue
+        # 处理 SQL 行尾粘着的 ```（模型未换行输出结束围栏）
+        result.append(re.sub(r"[ \t]*```[ \t]*$", "", line))
+    return "\n".join(result).strip()
+
+
 def _extract_sql(response_text: str) -> str:
     """
     从 LLM 响应文本中提取 SQL 语句。
 
     提取策略：
-    1. 解析全部代码块（语言标记大小写不敏感，兼容未闭合的最后一个代码块）；
-    2. 优先选择语言标记为 sql 且清理注释后以 SELECT/WITH 开头的代码块，
-       其次选择任意包含 SELECT/WITH 的代码块，跳过仅含注释或空白说明的代码块；
-    3. 没有可用代码块时，用正则从全文兜底匹配 SELECT/WITH 开头的语句。
+    1. 优先用显式 ```sql 代码块匹配 SQL：兼容模型先输出未闭合的说明围栏（如
+       “``` 指标字段映射 ... ```sql ... ```”）导致普通围栏配对错位的情况；
+    2. 其次解析普通代码块，选择清理注释后以 SELECT/WITH 开头的内容；
+    3. 无可用代码块时，用正则从全文兜底匹配 SELECT/WITH 语句，并清理残留的
+       Markdown 围栏，避免 ``` 被当成反引号标识符。
 
     Args:
         response_text: LLM 返回的原始文本
@@ -423,49 +447,52 @@ def _extract_sql(response_text: str) -> str:
     if not text:
         return ""
 
-    # ── 1. 逐行解析代码块，兼容大小写语言标记与未闭合代码块 ──
-    blocks: list[tuple[str, str]] = []
-    in_block = False
-    block_lang = ""
-    block_lines: list[str] = []
-    for line in text.split("\n"):
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            if in_block:
-                blocks.append((block_lang, "\n".join(block_lines).strip()))
-                in_block, block_lang, block_lines = False, "", []
-            else:
-                in_block = True
-                block_lang = stripped[3:].strip().lower()
-                block_lines = []
-            continue
-        if in_block:
-            block_lines.append(line)
-    if in_block:
-        blocks.append((block_lang, "\n".join(block_lines).strip()))
-
     def _is_sql_block(content: str) -> bool:
-        """清理注释后以 SELECT/WITH 开头的代码块才视为可用 SQL 块。"""
-        cleaned = _clean_sql(content)
+        """清理注释与围栏残留后以 SELECT/WITH 开头的代码块才视为可用 SQL 块。"""
+        cleaned = _clean_sql(_strip_fence_artifacts(content))
         return bool(re.match(r"^(?:SELECT|WITH)\b", cleaned, flags=re.IGNORECASE))
 
-    # ── 2. 优先 sql 标记代码块，其次任意含 SQL 的代码块 ──
+    # ── 1. 优先匹配显式 ```sql 围栏，兼容错位/未闭合的说明围栏 ──
     sql = ""
-    for require_sql_lang in (True, False):
-        for lang, content in blocks:
-            if require_sql_lang and not lang.startswith("sql"):
-                continue
-            if _is_sql_block(content):
-                sql = content
-                break
-        if sql:
+    for match in _SQL_FENCE_BLOCK_RE.finditer(text):
+        candidate = _strip_fence_artifacts(match.group(1))
+        if _is_sql_block(candidate):
+            sql = candidate
             break
+
+    # ── 2. 普通代码块解析（保留原能力：无 sql 语言标记但内容就是 SQL 的代码块） ──
+    if not sql:
+        blocks: list[tuple[str, str]] = []
+        in_block = False
+        block_lang = ""
+        block_lines: list[str] = []
+        for line in text.split("\n"):
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                if in_block:
+                    blocks.append((block_lang, "\n".join(block_lines).strip()))
+                    in_block, block_lang, block_lines = False, "", []
+                else:
+                    in_block = True
+                    block_lang = stripped[3:].strip().lower()
+                    block_lines = []
+                continue
+            if in_block:
+                block_lines.append(line)
+        if in_block:
+            blocks.append((block_lang, "\n".join(block_lines).strip()))
+
+        for _lang, content in blocks:
+            candidate = _strip_fence_artifacts(content)
+            if _is_sql_block(candidate):
+                sql = candidate
+                break
 
     # ── 3. 无可用代码块时，用正则从全文兜底匹配 SELECT/WITH 语句 ──
     if not sql:
         select_match = re.search(r'((?:SELECT|WITH)\b.+?(?:;|$))', text, re.IGNORECASE | re.DOTALL)
         if select_match:
-            sql = select_match.group(1).strip()
+            sql = _strip_fence_artifacts(select_match.group(1))
 
     # 统一去除末尾分号和特殊字符（Oracle 等数据库对分号敏感）
     return _sanitize_sql_ending(sql)

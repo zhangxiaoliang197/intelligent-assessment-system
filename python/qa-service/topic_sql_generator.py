@@ -71,6 +71,10 @@ def _load_llm_config() -> dict[str, str] | None:
 def _post_llm(cfg: dict[str, str], body: dict[str, Any], timeout: int = 30) -> dict[str, Any] | None:
     payload = dict(body)
     payload["model"] = cfg["model"]
+    # 专题 SQL/总结只需要结构化输出，按配置注入 thinking 开关，避免推理 token 挤占输出上限
+    thinking = topic_config.llm_thinking_payload()
+    if thinking and "thinking" not in payload:
+        payload["thinking"] = thinking
     req = urllib.request.Request(
         f"{cfg['apiUrl']}/chat/completions",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -571,11 +575,12 @@ def generate_sql(
             chart_context=chart_context,
             previous_error=error_context,
         )
-        # 通用 text_to_sql 提示词第 6 条要求"不要添加 LIMIT"，专题定制需要按上限取数，这里显式覆盖
+        # 通用 text_to_sql 提示词第 6 条要求"不要添加 LIMIT"、第 8 条要求先输出指标字段映射，专题定制需要覆盖这两条
         system_prompt += (
-            "\n\n## 专题定制补充规则（优先于上方规则 6）\n"
+            "\n\n## 专题定制补充规则（优先于上方规则 6、规则 8）\n"
             f"- 必须按图表/过滤要求限制返回行数，不超过 {row_limit} 行，使用当前数据库方言支持的分页/行数限制语法。\n"
-            "- 只输出一条可执行 SQL，不要输出指标字段映射、解释说明或多个代码块，SQL 必须放在 ```sql 代码块中。\n"
+            "- 只输出一个 ```sql 代码块，代码块内只放一条可执行 SELECT/WITH；"
+            "禁止输出指标字段映射、解释说明或额外代码块，代码块外不要有任何文字。\n"
             "- WHERE 条件的取值常量（阵营、状态、类型、编号等）必须来自表结构语义、过滤提示或数据集实际取值，"
             "禁止臆测编号/ID 类常量（如 case_id='xxx'）；描述性中文取值（如红方/蓝方）必须与列实际存储值一致，"
             "过滤提示中给出了实际取值时必须使用实际取值。\n"
@@ -585,6 +590,12 @@ def generate_sql(
             "有效毁伤记录数），保证图表坐标轴、图例与提示直接可读；不要用英文编码列作图表分类轴，优先输出名称列。\n"
             "- 只输出回答问题的维度列与目标指标列；除问题明确要求外，不要附带分子、分母、任务数等辅助计算列，"
             "避免图表把辅助列误当成展示指标。\n"
+            "- 计算完成度/占比/达成率等比率指标时，必须明确分子与分母口径；分子是数量或金额合计时，"
+            "分母必须是对应的计划量、目标量或总量字段，禁止直接用 COUNT(*) 记录条数或行数作为分母。\n"
+            "- 多表关联计算比率时，先按主键聚合基数表（如任务/计划表）再与明细表关联，"
+            "避免连接扇出放大分母或分子。\n"
+            "- 若问题询问完成度/进度，但表结构中没有计划量/目标量/总量字段，不要自行编造分母；"
+            "优先返回已有的数量合计与计划量原始指标，或选择字段语义最接近的计划字段并在别名中体现口径。\n"
         )
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "sql": "", "error": f"构建 SQL 提示词失败：{str(exc)[:200]}"}
@@ -676,7 +687,9 @@ def generate_sql(
     # Harness 静态校验：对照数据库语义索引检查表/列/低基数列取值是否真实存在
     if topic_sql_harness.harness_enabled():
         try:
-            validation = topic_sql_validator.validate_sql_against_schema(ctx, sql)
+            validation = topic_sql_validator.validate_sql_against_schema(
+                ctx, sql, question=question,
+            )
         except Exception as exc:  # noqa: BLE001
             logger.info("SQL 结构校验异常，已跳过（fail-open）: %s", exc)
             validation = {"checked": False, "issues": [], "reason": str(exc)}

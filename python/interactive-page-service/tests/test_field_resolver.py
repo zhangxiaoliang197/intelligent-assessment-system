@@ -278,5 +278,39 @@ class ExplicitSemanticTest(unittest.TestCase):
         self.assertEqual("cust_ref", resolver.key_column())
 
 
+class MultiInstanceRoleTest(unittest.TestCase):
+    """同类属性多列（如攻击方/被攻击方高度）：按限定键区分并与坐标组绑定。"""
+
+    def _spec(self):
+        return _spec("kill_event", {
+            "KILLER_LNG": ("decimal", "攻击方经度", {"role": "lng"}),
+            "KILLER_LAT": ("decimal", "攻击方纬度", {"role": "lat"}),
+            "VICTIM_LNG": ("decimal", "被攻击方经度", {"role": "lng"}),
+            "VICTIM_LAT": ("decimal", "被攻击方纬度", {"role": "lat"}),
+            "KILLER_ALT": ("int", "攻击方高度", {"role": "altitude"}),
+            "VICTIM_ALT": ("int", "被攻击方高度", {"role": "altitude"}),
+        }, {"entityKind": "event"})
+
+    def test_prefix_derived_qualifier_matches_coord_group(self):
+        spec = self._spec()
+        resolver = FieldResolver(spec, list(spec.columns.keys()), "kill_event")
+        self.assertEqual(
+            resolver.role_qualified_columns("altitude"),
+            [("killer", "KILLER_ALT"), ("victim", "VICTIM_ALT")])
+        self.assertEqual(resolver.altitude_column("killer"), "KILLER_ALT")
+        self.assertEqual(resolver.altitude_column("victim"), "VICTIM_ALT")
+        # 未给组名时取第一个（兼容旧行为）
+        self.assertEqual(resolver.altitude_column(), "KILLER_ALT")
+
+    def test_explicit_qualifier_overrides_prefix(self):
+        spec = _spec("t", {
+            "h1": ("int", "", {"role": "altitude", "qualifier": "killer"}),
+            "h2": ("int", "", {"role": "altitude", "qualifier": "victim"}),
+        })
+        resolver = FieldResolver(spec, ["h1", "h2"], "t")
+        self.assertEqual(resolver.altitude_column("victim"), "h2")
+        self.assertEqual(resolver.altitude_column("killer"), "h1")
+
+
 if __name__ == "__main__":
     unittest.main()

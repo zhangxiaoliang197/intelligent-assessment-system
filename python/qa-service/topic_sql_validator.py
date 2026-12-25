@@ -21,6 +21,8 @@ from sqlglot.optimizer.scope import traverse_scope
 
 import topic_config
 import topic_datasource as ds
+import topic_metric_guard as metric_guard
+from agents.sql_caliber import extract_caliber_text
 
 logger = logging.getLogger("topic.sql_validator")
 
@@ -133,11 +135,261 @@ def _literal_text(node: Any) -> str | None:
     return None
 
 
+# ── 比率指标口径静态校验（按 AST 结构识别量纲与分母语义） ──
+
+_RATIO_WRAPPERS = (exp.Paren, exp.Cast, exp.TryCast, exp.Round)
+
+
+def _strip_ratio_wrappers(node: Any, *, strip_null_guard: bool = False) -> Any:
+    """剥离比率表达式外层包装，可选剥离 NULLIF/COALESCE 这类除零保护。"""
+    current = node
+    while isinstance(current, _RATIO_WRAPPERS):
+        current = current.this
+    if strip_null_guard:
+        while isinstance(current, (exp.Nullif, exp.Coalesce)):
+            if isinstance(current, exp.Nullif):
+                current = current.this
+            else:
+                current = current.this or (current.expressions[0] if current.expressions else None)
+            current = _strip_ratio_wrappers(current) if current is not None else None
+    return current
+
+
+def _find_division(node: Any) -> Any:
+    """在投影表达式中查找除法节点（兼容 ``SUM(x)/COUNT(*)*100`` 这类外层乘法）。"""
+    current = _strip_ratio_wrappers(node)
+    if current is None:
+        return None
+    if isinstance(current, exp.Div):
+        return current
+    if isinstance(current, (exp.Mul, exp.Add, exp.Sub)):
+        for child in current.iter_expressions():
+            found = _find_division(child)
+            if found is not None:
+                return found
+    return None
+
+
+def _flatten_mul_factors(node: Any) -> list[Any]:
+    """把乘法表达式展开为因子列表（用于提取 ``SUM(x) * 100.0`` 中的聚合）。"""
+    current = _strip_ratio_wrappers(node)
+    if isinstance(current, exp.Mul):
+        return _flatten_mul_factors(current.this) + _flatten_mul_factors(current.expression)
+    return [current]
+
+
+def _value_expr_has_column(node: Any) -> bool:
+    """判断聚合参数的结果分支里是否引用了真实列（区分数量合计与 CASE 计数）。"""
+    if node is None:
+        return False
+    current = _strip_ratio_wrappers(node)
+    if isinstance(current, exp.Column):
+        return True
+    if isinstance(current, exp.Literal) or isinstance(current, exp.Star):
+        return False
+    if isinstance(current, exp.Case):
+        for branch in current.args.get("ifs") or []:
+            if _value_expr_has_column(branch.args.get("true")):
+                return True
+        return _value_expr_has_column(current.args.get("default"))
+    if isinstance(current, (exp.Distinct,)):
+        return False
+    return any(_value_expr_has_column(child) for child in current.iter_expressions())
+
+
+def _agg_info(node: Any) -> dict[str, Any]:
+    """解析聚合节点信息：聚合类型、字段引用、COUNT 特性、窗口/子查询标记。"""
+    info: dict[str, Any] = {
+        "agg": "",
+        "columns": [],
+        "count_star": False,
+        "distinct": False,
+        "window": False,
+        "measure_like": False,
+        "has_subquery": False,
+    }
+    if node is None:
+        return info
+    current = node
+    if isinstance(current, exp.Window):
+        info["window"] = True
+        current = current.this
+    current = _strip_ratio_wrappers(current, strip_null_guard=True)
+    if current is None:
+        return info
+    try:
+        info["has_subquery"] = current.find(exp.Subquery) is not None or current.find(exp.Select) is not None
+    except Exception:  # noqa: BLE001
+        info["has_subquery"] = False
+    columns = [str(c.name or "").strip() for c in current.find_all(exp.Column) if str(c.name or "").strip()]
+    info["columns"] = list(dict.fromkeys(columns))
+    if isinstance(current, exp.Count):
+        info["agg"] = "COUNT"
+        arg = current.this
+        if arg is None or isinstance(arg, exp.Star):
+            info["count_star"] = True
+        elif isinstance(arg, exp.Distinct):
+            info["distinct"] = True
+        elif isinstance(arg, exp.Literal):
+            # COUNT(1) 等价 COUNT(*)
+            info["count_star"] = True
+        return info
+    if isinstance(current, (exp.Sum, exp.Avg, exp.Min, exp.Max)):
+        info["agg"] = type(current).__name__.upper()
+        info["measure_like"] = _value_expr_has_column(current.this)
+        return info
+    return info
+
+
+def _ratio_operands(expr: Any) -> tuple[Any, Any, dict[str, Any], dict[str, Any]] | None:
+    """从投影表达式提取比率的分子节点、分母节点及其聚合信息。"""
+    division = _find_division(expr)
+    if division is None or not isinstance(division, exp.Div):
+        return None
+    numerator = None
+    for factor in _flatten_mul_factors(division.this):
+        if _agg_info(factor).get("agg"):
+            numerator = factor
+            break
+    if numerator is None:
+        numerator = _strip_ratio_wrappers(division.this)
+    denominator = _strip_ratio_wrappers(division.expression, strip_null_guard=True)
+    return numerator, denominator, _agg_info(numerator), _agg_info(denominator)
+
+
+def _resolve_source_field(column_node: Any, sources: dict[str, dict[str, Any]]) -> Any:
+    """在作用域来源表中解析列引用对应的字段对象；无法解析返回 None。"""
+    col_name = str(getattr(column_node, "name", "") or "").strip()
+    if not col_name:
+        return None
+    qualifier = str(getattr(column_node, "table", "") or "").strip().lower()
+    if qualifier:
+        source = sources.get(qualifier)
+        if source and source.get("table") is not None:
+            return _find_field(source["table"], col_name)
+    for source in sources.values():
+        if source.get("table") is not None:
+            found = _find_field(source["table"], col_name)
+            if found is not None:
+                return found
+    return None
+
+
+def _caliber_declares_ratio(scope_tables: list[Any], label: str, question: str) -> bool:
+    """判断作用域内数据集描述的口径是否已显式声明该比率公式。"""
+    combined = f"{label} {question}"
+    keywords = [kw for kw in metric_guard.BOUNDED_RATIO_KEYWORDS if kw in combined]
+    if not keywords:
+        return False
+    for table in scope_tables:
+        caliber = extract_caliber_text(getattr(table, "description", ""))
+        if not caliber:
+            continue
+        if any(kw in caliber for kw in keywords) and any(ch in caliber for ch in ("=", "＝", "÷", "/")):
+            return True
+    return False
+
+
+def _check_scope_ratio_metrics(
+    scope: Any,
+    sources: dict[str, dict[str, Any]],
+    tables: list[Any],
+    question: str,
+    issues: list[dict[str, Any]],
+    seen: set[tuple[str, str, str, str]],
+) -> None:
+    """对单个作用域的 SELECT 投影执行比率分母量纲与语义校验。"""
+    selects = list(getattr(getattr(scope, "expression", None), "selects", None) or [])
+    if not selects:
+        return
+    scope_tables = [
+        src.get("table") for src in sources.values() if src.get("table") is not None
+    ]
+    referenced_names = [
+        str(getattr(t, "table_name", "") or "") for t in scope_tables if getattr(t, "table_name", "")
+    ]
+    candidates = metric_guard.plan_like_candidates_from_tables(tables, referenced_names)
+    cand_text = f"；候选分母字段：{'、'.join(candidates)}" if candidates else ""
+    for sel in selects:
+        try:
+            if isinstance(sel, exp.Star) or isinstance(getattr(sel, "this", None), exp.Star):
+                continue
+            alias = str(getattr(sel, "alias", "") or "").strip()
+            label = alias or (question if metric_guard.is_bounded_ratio_text(question) else "")
+            if not label or not metric_guard.is_bounded_ratio_column(label, question):
+                continue
+            if _caliber_declares_ratio(scope_tables, label, question):
+                continue
+            operands = _ratio_operands(getattr(sel, "this", None))
+            if operands is None:
+                continue
+            num_node, den_node, num_info, den_info = operands
+            # 分子与分母都是计数（如完成数/总数、完成任务数/总任务数）属于合法计数比率
+            if num_info.get("agg") == "COUNT" and den_info.get("agg") == "COUNT":
+                continue
+            expr_preview = f"{num_node.sql()} / {den_node.sql()}"[:180]
+            table_label = ",".join(referenced_names[:3])
+            # 规则 A：数量合计 ÷ 记录条数，量纲不一致
+            if (
+                num_info.get("agg") in ("SUM", "AVG")
+                and num_info.get("measure_like")
+                and den_info.get("agg") == "COUNT"
+                and not den_info.get("distinct")
+            ):
+                message = (
+                    f"比率列「{label}」的表达式 {expr_preview} 使用数量合计除以记录条数 COUNT，"
+                    "分子是数量/金额量纲、分母是记录条数量纲，结果可能超过 100%；"
+                    "请改用计划量、目标量或总量字段作为分母，并在关联明细前先按主键聚合基数表，"
+                    f"避免连接扇出放大分母或分子{cand_text}。"
+                )
+                _add_issue(
+                    issues, seen, code="RATIO_UNIT_MISMATCH",
+                    table=table_label, column=label,
+                    message=message, suggestion="、".join(candidates),
+                )
+                continue
+            # 规则 B：完成度/进度类比率的分母聚合字段缺少计划/目标/总量语义
+            if (
+                metric_guard.is_completion_text(f"{label} {question}")
+                and den_info.get("agg") in ("SUM", "AVG")
+                and den_info.get("columns")
+                and not den_info.get("window")
+                and not den_info.get("has_subquery")
+            ):
+                den_fields: list[Any] = []
+                unresolved = 0
+                for col_node in den_node.find_all(exp.Column):
+                    field_obj = _resolve_source_field(col_node, sources)
+                    if field_obj is None:
+                        unresolved += 1
+                    else:
+                        den_fields.append(field_obj)
+                if not den_fields or unresolved > 0:
+                    # 无法解析分母字段来源（如 CTE 派生列）时保守跳过，交给执行后结果校验兜底
+                    continue
+                if any(metric_guard.is_plan_like_field(f) for f in den_fields):
+                    continue
+                message = (
+                    f"比率列「{label}」的计算表达式 {expr_preview} 中，分母聚合字段不具备计划/目标/总量语义；"
+                    "完成度/进度类指标应以计划量、目标量或总量字段作分母，"
+                    f"并先按主键聚合后关联明细，避免口径或数量放大错误{cand_text}。"
+                )
+                _add_issue(
+                    issues, seen, code="RATIO_DENOMINATOR_UNBOUNDED",
+                    table=table_label, column=label,
+                    message=message, suggestion="、".join(candidates),
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("单投影比率口径解析异常已跳过: %s", exc)
+            continue
+
+
 def validate_sql_against_schema(
     ctx: Any,
     sql: str,
     *,
     check_values: bool = True,
+    question: str = "",
 ) -> dict[str, Any]:
     """把 SQL 与数据源语义索引对照校验。
 
@@ -145,11 +397,12 @@ def validate_sql_against_schema(
         ctx: 数据源上下文（需提供 index() 与 execute()）。
         sql: 待校验的只读 SQL。
         check_values: 是否校验低基数列的 WHERE 比较常量。
+        question: 用户原始问题，用于识别比率指标并校验分母语义（可为空）。
 
     Returns:
         {"checked": bool, "issues": list[dict], "reason": str}
         - checked=False 表示解析失败或索引不可用，调用方应跳过拦截（fail-open）；
-        - issues 非空表示存在表/列/取值域问题。
+        - issues 非空表示存在表/列/取值域问题或比率口径问题。
     """
     text = str(sql or "").strip()
     if not text:
@@ -344,6 +597,13 @@ def validate_sql_against_schema(
                 # 单列解析异常不影响其余校验，保守跳过
                 logger.debug("列校验异常已跳过: %s", exc)
                 continue
+
+        # 2.5) 比率指标口径校验：数量合计/记录条数量纲与完成度分母语义
+        if bool(getattr(topic_config, "TOPIC_METRIC_GUARD_ENABLED", True)):
+            try:
+                _check_scope_ratio_metrics(scope, sources, tables, question, issues, seen)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("比率口径校验异常已跳过: %s", exc)
 
     # 3) 比较常量值域校验（仅低基数列 + 字面量等值/IN）
     if check_values:

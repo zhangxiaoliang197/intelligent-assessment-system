@@ -20,8 +20,10 @@ import cache_registry
 from llm_client import call_llm_json
 from agent import prompts
 from agent import field_resolver
+from agent import group_filter as group_filter_mod
 from agent import path_sniff
 from agent import profiler
+from agent import semantic_view
 from agent import sql_dialect
 from agent.dimension_graph import DimensionGraph
 from agent.field_resolver import FieldResolver, build_resolver
@@ -222,18 +224,25 @@ def _ordered_key(value: Any) -> Tuple[int, float, str]:
     return (0, 0.0, str(value))
 
 
-def _pick_coord_pair(pairs: List[Tuple[str, str, str]], prefer_prefixes: Tuple[str, ...] = ()) -> Optional[Tuple[str, str]]:
-    """按偏好前缀挑选坐标对（航迹优先 track 前缀）。"""
+def _pick_coord_pair_entry(pairs: List[Tuple[str, str, str]],
+                           prefer_prefixes: Tuple[str, ...] = ()) -> Optional[Tuple[str, str, str]]:
+    """按偏好前缀挑选坐标组条目 (组名, lng列, lat列)；组名用于绑定同实体属性。"""
     if not pairs:
         return None
     for prefer in prefer_prefixes:
-        for prefix, lng, lat in pairs:
-            if prefix == prefer:
-                return lng, lat
-    for prefix, lng, lat in pairs:
-        if "track" in prefix:
-            return lng, lat
-    return pairs[0][1], pairs[0][2]
+        for entry in pairs:
+            if entry[0] == prefer:
+                return entry
+    for entry in pairs:
+        if "track" in entry[0]:
+            return entry
+    return pairs[0]
+
+
+def _pick_coord_pair(pairs: List[Tuple[str, str, str]], prefer_prefixes: Tuple[str, ...] = ()) -> Optional[Tuple[str, str]]:
+    """按偏好前缀挑选坐标对（航迹优先 track 前缀）。"""
+    entry = _pick_coord_pair_entry(pairs, prefer_prefixes)
+    return (entry[1], entry[2]) if entry else None
 
 
 def _meta_database_key(meta: Dict[str, Any]) -> str:
@@ -585,27 +594,76 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                        geo_kind_hint: str, table_name: str = "",
                        aircraft_index: Optional[Dict[str, Dict[str, Any]]] = None,
                        resolver: Optional[FieldResolver] = None,
-                       path_spec_hint: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                       path_spec_hint: Optional[Dict[str, Any]] = None,
+                       group_filter: Optional[List[str]] = None) -> Dict[str, Any]:
     """把明细行预整形为 SitMap 直接消费的地理特征。
 
     resolver 为字段解析器（注解优先、业务含义文本次之、列名启发式兜底）。
     不传时按"无注解"构造 —— 输出与改造前逐字一致（零回归的构造性保证）。
+    group_filter 为实体组过滤（只整形指定组，空表示全部组）。
 
     Returns:
         {"kind": "tracks|points|circles|none", "tracks": [], "points": [], "circles": []}
     """
     table = str(table_name or "").lower()
     resolver = resolver or FieldResolver(None, columns, table_name)
+    # 语义视图：实体组字典（坐标组 + 按 qualifier 归属的属性）+ 字段注解
+    view = resolver.annotation_view() if hasattr(resolver, "annotation_view") else {}
+    view_groups = [g for g in (view.get("groups") or []) if isinstance(g, dict)]
+    requested_group_filter = [str(item).strip() for item in (group_filter or [])
+                              if str(item or "").strip()]
+    selected_groups = semantic_view.resolve_groups(view, requested_group_filter) \
+        if requested_group_filter else list(view_groups)
+    multi_group_dataset = len(view_groups) >= 2
+    group_mode = bool(
+        multi_group_dataset
+        or requested_group_filter
+        or any(str(g.get("key") or "").strip() for g in selected_groups))
+    extra_warnings: List[str] = []
     # 显式轨迹几何声明（pathSpec）：即使没有 lng/lat 坐标对，也可能从 JSON/WKT/GeoJSON 展开轨迹
     annotated_spec = resolver.path_spec()
     path_spec = path_spec_hint or annotated_spec
     path_source = "annotation" if annotated_spec else ("sniff" if path_spec_hint else "")
     table_unit_kind = resolver.unit_kind()
+    column_index = {str(col).lower(): str(col) for col in columns or []}
+
+    def existing_col(name: Any) -> str:
+        """把注解里的列名解析为结果集中真实存在的列名（大小写不敏感）。"""
+        text = str(name or "").strip()
+        if not text:
+            return ""
+        if text in columns:
+            return text
+        return column_index.get(text.lower(), "")
+
+    # 解析后的实体组（带结果集中真实存在的坐标列）
+    active_groups: List[Dict[str, Any]] = []
+    for group in selected_groups:
+        fields = group.get("fields") or {}
+        lng_col = existing_col(fields.get("lng"))
+        lat_col = existing_col(fields.get("lat"))
+        if lng_col and lat_col and lng_col != lat_col:
+            active_groups.append({
+                "key": str(group.get("key") or ""),
+                "label": str(group.get("label") or ""),
+                "color": str(group.get("color") or ""),
+                "lng": lng_col,
+                "lat": lat_col,
+                "group": group,
+            })
 
     def done(payload: Dict[str, Any]) -> Dict[str, Any]:
-        """附带轨迹来源信息（调用方用于 warnings/sql_log，随后从数据包条目中剥离）。"""
+        """附带轨迹来源/告警/实体组过滤信息（调用方剥离后写入 warnings/sql_log）。"""
         payload["_pathSource"] = path_source
         payload["_pathColumn"] = str((path_spec or {}).get("column") or "")
+        if extra_warnings:
+            payload["_warnings"] = list(dict.fromkeys(extra_warnings))
+        if requested_group_filter or group_mode:
+            payload["_groupFilterInfo"] = {
+                "requested": list(requested_group_filter),
+                "selected": [str(g.get("key") or "") for g in selected_groups],
+                "applied": [g["key"] for g in active_groups],
+            }
         return payload
     aircraft_index = aircraft_index or {}
     # 呼号反向索引：明细 SQL 未投影实体编号时，分组键会退化成任务号/名称，
@@ -639,6 +697,12 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
         pairs = [("", profile_pair[0], profile_pair[1])]
     else:
         pairs = _find_coord_pairs(columns)
+    # 实体组模式：以语义视图的组（含中文标签/颜色）作为坐标组来源
+    if group_mode and active_groups:
+        pairs = [(g["key"], g["lng"], g["lat"]) for g in active_groups]
+    elif requested_group_filter and view_groups and not active_groups:
+        extra_warnings.append("指定的实体组未在结果集中找到可用坐标，已返回空态")
+        return done({**empty, "kind": geo_kind_hint if geo_kind_hint in ("points", "tracks", "circles") else "points"})
     # 没有注解 pathSpec、也没有坐标对时，才按真实取值嗅探轨迹几何列（宁可空白，不画错）
     if not pairs and not path_spec:
         sniffed = path_sniff.detect_path_spec(rows, columns)
@@ -651,9 +715,6 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
     seq_field = resolver.seq_column()
     time_field = resolver.event_time_column()
     mission_field = _find_field(columns, ("mission_id", "mission"))
-    alt_field = resolver.altitude_column()
-    speed_field = resolver.speed_column()
-    heading_field = resolver.heading_column()
     name_fields = [
         c for c in columns
         if any(tok in str(c).lower()
@@ -679,16 +740,86 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
     faction_column = resolver.faction_column()
     # 象形符号：字段注解 symbol 优先，其次数据集 symbolDefault；无注解返回空（前端走原推断）
     symbol_hint = resolver.symbol(type_field or "")
+    # 同角色列解析缓存：(role, 坐标组名) → 列名，避免逐行重复扫描与重复写缺列提示
+    role_column_cache: Dict[Tuple[str, str], Optional[str]] = {}
 
-    def resolve_faction(row: Dict[str, Any], acid: str = "") -> Tuple[str, str]:
+    def role_field(role: str, group_hint: str = "") -> Optional[str]:
+        """解析某角色在指定坐标组下的列（带缓存）。"""
+        cache_key = (role, str(group_hint or ""))
+        if cache_key not in role_column_cache:
+            role_column_cache[cache_key] = resolver.column_for_role(role, group_hint)
+        return role_column_cache[cache_key]
+
+    # 航迹拆分键（提前计算：多实体组规划为 tracks 时用于判断是否存在时序串轨条件）
+    track_group_cols = resolver.track_group_columns(
+        id_field, mission_field, name_fields[0] if name_fields else None)
+    sort_field = seq_field or time_field
+    multi_group_dataset = len(view_groups) >= 2
+
+    def group_by_key(key: str = "", label: str = "") -> Optional[Dict[str, Any]]:
+        """按组键或组标签查找活跃实体组。"""
+        norm_key = semantic_view.normalize_key(key)
+        norm_label = semantic_view.normalize_key(label)
+        for entry in active_groups:
+            if norm_key and semantic_view.normalize_key(entry.get("key")) == norm_key:
+                return entry
+            if norm_label and semantic_view.normalize_key(entry.get("label")) == norm_label:
+                return entry
+        return None
+
+    def group_fields_of(entry: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """取实体组绑定的字段映射（role → column / radius 列表）。"""
+        if not entry:
+            return {}
+        return dict(((entry.get("group") or {}).get("fields") or {}))
+
+    def attach_group_meta(item: Dict[str, Any], entry: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """写入要素的实体组标识（组键/中文标签/颜色）。"""
+        if not entry:
+            return item
+        key = str(entry.get("key") or "")
+        label = str(entry.get("label") or key)
+        if key or label:
+            item["groupKey"] = key
+            item["groupLabel"] = label
+        if entry.get("color"):
+            item["groupColor"] = entry["color"]
+        return item
+
+    def attach_attrs(item: Dict[str, Any], row: Dict[str, Any], group_key: str = "") -> Dict[str, Any]:
+        """写入注解属性列表（中文标签/单位/规范值）；无注解数据不产生该字段（零回归）。"""
+        attrs = semantic_view.build_attrs(view, row, group_key)
+        if attrs:
+            item["attrs"] = attrs
+        return item
+
+    def attach_group_measures(item: Dict[str, Any], row: Dict[str, Any],
+                              entry: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """按实体组字段映射写入高度/速度/航向（组字段不存在时回落角色解析）。"""
+        fields = group_fields_of(entry)
+        group_key = str((entry or {}).get("key") or "")
+        for key, role in (("alt", "altitude"), ("speed", "speed"), ("heading", "heading")):
+            column = existing_col(fields.get(role))
+            if column:
+                item[key] = row.get(column)
+            else:
+                field = role_field(role, group_key)
+                if field:
+                    item[key] = row.get(field)
+        return item
+
+    def resolve_faction(row: Dict[str, Any], acid: str = "",
+                        group_entry: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
         """阵营解析：注解值映射优先，兜底行值 → 飞机档案索引 → 表名（enemy 表为敌方=蓝方）。"""
-        return resolver.faction_of(row, column=faction_column,
+        column = existing_col(group_fields_of(group_entry).get("faction")) or faction_column
+        return resolver.faction_of(row, column=column,
                                    fallback_unit="蓝方" if "enemy" in table else "",
                                    aircraft_index=aircraft_index, track_id=acid)
 
-    def attach_faction(item: Dict[str, Any], row: Dict[str, Any], acid: str = "") -> Dict[str, Any]:
+    def attach_faction(item: Dict[str, Any], row: Dict[str, Any], acid: str = "",
+                       group_entry: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """写入阵营；颜色仅在由注解值映射推导时出现（无注解时字段不出现，保证零回归）。"""
-        faction, color = resolve_faction(row, acid)
+        faction, color = resolve_faction(row, acid, group_entry)
         item["faction"] = faction
         if color:
             item["factionColor"] = color
@@ -700,10 +831,12 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
             item["symbol"] = symbol_hint
         return item
 
-    def attach_status_key(item: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
-        """写入状态规范键与可选的注解样式（statusStyle），供前端优先使用。"""
-        if status_field:
-            key = resolver.status_key(status_field, row.get(status_field))
+    def attach_status_key(item: Dict[str, Any], row: Dict[str, Any],
+                          group_hint: str = "") -> Dict[str, Any]:
+        """写入状态规范键与可选的注解样式（statusStyle）；多状态列按坐标组名绑定。"""
+        field = role_field("status", group_hint) or status_field
+        if field:
+            key = resolver.status_key(field, row.get(field))
             if key:
                 item["statusKey"] = key
                 styles = resolver.value_styles().get("status")
@@ -711,6 +844,19 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                     style = styles.get(key)
                     if isinstance(style, dict):
                         item["statusStyle"] = style
+        return item
+
+    def attach_measures(item: Dict[str, Any], row: Dict[str, Any],
+                        group_hint: str = "") -> Dict[str, Any]:
+        """按坐标组名写入实体属性（高度/速度/航向）。
+
+        只消费显式 role 注解的列：无注解数据集输出与改造前一致（零回归），
+        多列同角色时按限定键匹配当前坐标组，未匹配回落该类主值。
+        """
+        for key, role in (("alt", "altitude"), ("speed", "speed"), ("heading", "heading")):
+            field = role_field(role, group_hint)
+            if field:
+                item[key] = row.get(field)
         return item
 
     def build_path_tracks(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -779,10 +925,10 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
             return done({"kind": "tracks", "tracks": path_tracks, "points": [],
                          "units": [], "circles": []})
 
-    # 多坐标组 + 规划为航迹：把首两组坐标连成起终点线段（无轨迹几何列时的通用兜底）
-    if geo_kind_hint == "tracks" and len(pairs) >= 2:
-        pair_a, pair_b = pairs[0], pairs[1]
-        ft_tracks = []
+    def build_from_to_tracks(pair_a: Tuple[str, str, str],
+                             pair_b: Tuple[str, str, str]) -> List[Dict[str, Any]]:
+        """把起终点两组坐标连成一条线段（仅用于起终点/显式 from_to 语义）。"""
+        ft_tracks: List[Dict[str, Any]] = []
         for idx, row in enumerate(rows):
             lng1, lat1 = _to_float(row.get(pair_a[1])), _to_float(row.get(pair_a[2]))
             lng2, lat2 = _to_float(row.get(pair_b[1])), _to_float(row.get(pair_b[2]))
@@ -803,155 +949,259 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
             ft_tracks.append(track)
             if len(ft_tracks) >= config.IPAGE_MAP_POINT_LIMIT:
                 break
+        return ft_tracks
+
+    def start_end_entries(entries: List[Dict[str, Any]]) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+        """判断实体组是否具备起终点语义（用于保留 origin/dest 路线连线能力）。"""
+        start_hints = ("origin", "start", "from", "src", "source", "begin",
+                       "起点", "始发", "出发", "源")
+        end_hints = ("dest", "destination", "end", "to", "target", "终点", "到达", "目的")
+        start_entry = end_entry = None
+        for entry in entries:
+            text = (str(entry.get("key") or "") + str(entry.get("label") or "")).lower()
+            if any(hint in text for hint in start_hints) and start_entry is None:
+                start_entry = entry
+            if any(hint in text for hint in end_hints) and end_entry is None:
+                end_entry = entry
+        if start_entry and end_entry and start_entry is not end_entry:
+            return start_entry, end_entry
+        return None
+
+    effective_hint = geo_kind_hint
+    # 多坐标组 + 规划为航迹：仅起终点语义（或旧无注解多组）连成起终点线段；
+    # 多实体组必须按组分别串轨；无时序条件则降级为 points，绝不画误导性假航迹。
+    if geo_kind_hint == "tracks" and multi_group_dataset:
+        start_end = start_end_entries(active_groups)
+        has_temporal_tracks = bool(sort_field and track_group_cols and active_groups)
+        if start_end and len(active_groups) >= 2:
+            pair_a = ("", start_end[0]["lng"], start_end[0]["lat"])
+            pair_b = ("", start_end[1]["lng"], start_end[1]["lat"])
+            ft_tracks = build_from_to_tracks(pair_a, pair_b)
+            if ft_tracks:
+                return done({"kind": "tracks", "tracks": ft_tracks, "points": [],
+                             "units": [], "circles": []})
+        elif not has_temporal_tracks:
+            effective_hint = "points"
+            extra_warnings.append("多实体组数据未检测到时间/序号或实体分组列，无法按组分别串联轨迹，已按点位展示")
+    elif geo_kind_hint == "tracks" and len(pairs) >= 2:
+        # 兼容旧的无注解多坐标组：仍按起终点线段展示
+        ft_tracks = build_from_to_tracks(pairs[0], pairs[1])
         if ft_tracks:
             return done({"kind": "tracks", "tracks": ft_tracks, "points": [],
                          "units": [], "circles": []})
 
-    hint = geo_kind_hint if geo_kind_hint in ("tracks", "points", "circles") else "points"
+    hint = effective_hint if effective_hint in ("tracks", "points", "circles") else "points"
 
     # ── 范围圈：静态阵地/目标的固定范围圈 ──
     # 一表可含多根半径列（探测/侦察 + 打击），每根半径各自成圈、类型与半径严格配对；
     # 同时输出圆心处的单位符号，避免地图上只剩一个"孤零零的圈"。
     radius_cols = resolver.radius_columns()
+    if group_mode and active_groups:
+        grouped_radius_cols: List[str] = []
+        for item in active_groups:
+            for radius_item in ((item.get("group") or {}).get("radius") or []):
+                col = existing_col(radius_item.get("column"))
+                if col and col not in grouped_radius_cols:
+                    grouped_radius_cols.append(col)
+        if grouped_radius_cols:
+            radius_cols = grouped_radius_cols
     if hint == "circles" and radius_cols:
         circles = []
         circle_units = []
         for row in rows:
-            pair = _pick_coord_pair(pairs)
-            if not pair:
-                continue
-            lng, lat = _to_float(row.get(pair[0])), _to_float(row.get(pair[1]))
-            if lng is None or lat is None:
-                continue
-            name = str(row.get(name_field) or
-                       (row.get(name_fields[0]) if name_fields else "") or "")
-            faction, faction_color = resolve_faction(row)
-            row_range_type = str(row.get("range_type") or "")
-            multi_radius = len(radius_cols) > 1
-            for rc in radius_cols:
-                radius = _to_float(row.get(rc))
-                if radius is None or radius <= 0:
-                    continue
-                col_kind = resolver.radius_kind_of(rc)
-                if col_kind:
-                    # 列名/注解已说明半径含义 → 类型随列走，不再被别的半径列带偏
-                    kind = col_kind
-                    range_type = "打击范围" if kind == "strike" else "侦察范围"
+            sources = active_groups if (group_mode and active_groups) else [None]
+            for source in sources:
+                if source:
+                    group_hint = str(source.get("key") or "")
+                    lng_field, lat_field = source["lng"], source["lat"]
+                    ge = group_by_key(group_hint)
+                    group_radius_cols = [
+                        existing_col(radius_item.get("column"))
+                        for radius_item in (((ge or {}).get("group") or {}).get("radius") or [])
+                    ]
+                    group_radius_cols = [col for col in group_radius_cols if col]
+                    use_radius_cols = group_radius_cols or radius_cols
                 else:
-                    # 无线索（如单一 radius_km）→ 沿用 range_type 列判定，兜底侦察圈
-                    kind = "strike" if "打击" in row_range_type else "recon"
-                    range_type = row_range_type or ("打击范围" if kind == "strike" else "侦察范围")
-                circle = {
-                    "lng": lng, "lat": lat, "radiusKm": radius,
-                    # 多根半径时圈名加范围后缀，便于图例/弹窗区分（探测一个、打击一个）
-                    "name": (name + "·" + range_type) if multi_radius else name,
-                    "faction": faction,
-                    "rangeType": range_type,
-                    "kind": kind,
-                }
-                if faction_color:
-                    circle["factionColor"] = faction_color
-                circles.append(circle)
-            if table_unit_kind:
-                unit = {
-                    "lng": lng, "lat": lat, "name": name, "unitKind": table_unit_kind,
-                    "type": str(row.get(type_field) or "") if type_field else "",
-                    "status": str(row.get(status_field) or "") if status_field else "",
-                }
-                attach_symbol(unit)
-                attach_faction(unit, row)
-                attach_status_key(unit, row)
-                circle_units.append(unit)
+                    entry = _pick_coord_pair_entry(pairs)
+                    if not entry:
+                        continue
+                    group_hint, lng_field, lat_field = entry
+                    ge = group_by_key(group_hint)
+                    use_radius_cols = radius_cols
+                lng, lat = _to_float(row.get(lng_field)), _to_float(row.get(lat_field))
+                if lng is None or lat is None:
+                    continue
+                fields = group_fields_of(ge)
+                name = str(row.get(existing_col(fields.get("name")) or name_field) or
+                           (row.get(name_fields[0]) if name_fields else "") or "")
+                faction, faction_color = resolve_faction(row, group_entry=ge)
+                row_range_type = str(row.get("range_type") or "")
+                multi_radius = len(use_radius_cols) > 1
+                for rc in use_radius_cols:
+                    radius = _to_float(row.get(rc))
+                    if radius is None or radius <= 0:
+                        continue
+                    col_kind = resolver.radius_kind_of(rc)
+                    if col_kind:
+                        # 列名/注解已说明半径含义 → 类型随列走，不再被别的半径列带偏
+                        kind = col_kind
+                        range_type = "打击范围" if kind == "strike" else "侦察范围"
+                    else:
+                        # 无线索（如单一 radius_km）→ 沿用 range_type 列判定，兜底侦察圈
+                        kind = "strike" if "打击" in row_range_type else "recon"
+                        range_type = row_range_type or ("打击范围" if kind == "strike" else "侦察范围")
+                    circle = {
+                        "lng": lng, "lat": lat, "radiusKm": radius,
+                        # 多根半径时圈名加范围后缀，便于图例/弹窗区分（探测一个、打击一个）
+                        "name": (name + "·" + range_type) if multi_radius else name,
+                        "faction": faction,
+                        "rangeType": range_type,
+                        "kind": kind,
+                    }
+                    if faction_color:
+                        circle["factionColor"] = faction_color
+                    if ge:
+                        attach_group_meta(circle, ge)
+                    attach_attrs(circle, row, group_hint)
+                    circles.append(circle)
+                if table_unit_kind:
+                    unit_status_field = existing_col(fields.get("status")) \
+                        or role_field("status", group_hint) or status_field
+                    unit = {
+                        "lng": lng, "lat": lat, "name": name, "unitKind": table_unit_kind,
+                        "type": str(row.get(type_field) or "") if type_field else "",
+                        "status": str(row.get(unit_status_field) or "") if unit_status_field else "",
+                    }
+                    attach_symbol(unit)
+                    attach_group_measures(unit, row, ge)
+                    if ge:
+                        attach_group_meta(unit, ge)
+                    attach_attrs(unit, row, group_hint)
+                    attach_faction(unit, row, group_entry=ge)
+                    attach_status_key(unit, row, group_hint)
+                    circle_units.append(unit)
         if circles:
             limit = config.IPAGE_MAP_POINT_LIMIT
             return done({"kind": "circles", "tracks": [], "points": [],
                          "units": circle_units[:limit], "circles": circles[:limit]})
 
     # ── 航迹：按(实体,任务)分组 + seq/time 排序 + 每航迹抽稀 ──
-    # 同一飞机多个任务必须按 mission 拆成独立航迹，否则跨任务点会交叉连线
+    # 多实体组时序数据按组分别串轨；单组/无注解数据保持原逻辑
     if hint == "tracks":
-        pair = _pick_coord_pair(pairs, ("track",))
-        # 拆分键：注解 trackGroupKey 优先（须全部命中），否则历史口径（实体列 + 任务列）
-        group_cols = resolver.track_group_columns(
-            id_field, mission_field, name_fields[0] if name_fields else None)
-        if pair and group_cols:
-            lng_field, lat_field = pair
-            groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
-            for row in rows:
-                lng, lat = _to_float(row.get(lng_field)), _to_float(row.get(lat_field))
-                if lng is None or lat is None:
-                    continue
-                key = tuple(str(row.get(col) or "") for col in group_cols)
-                groups.setdefault(key, []).append(row)
+        track_sources: List[Tuple[str, str, str, Optional[Dict[str, Any]]]] = []
+        if multi_group_dataset and active_groups:
+            for item in active_groups:
+                track_sources.append((
+                    item["key"], item["lng"], item["lat"], group_by_key(item["key"])))
+        else:
+            entry = _pick_coord_pair_entry(pairs, ("track",))
+            if entry:
+                coord_group, lng_field, lat_field = entry
+                track_sources.append((
+                    coord_group, lng_field, lat_field, group_by_key(coord_group)))
+        if track_sources and track_group_cols:
             tracks = []
             lone_points = []
             point_budget = config.IPAGE_MAP_POINT_LIMIT
-            per_track = max(20, min(_MAX_POINTS_PER_TRACK,
-                                    point_budget // max(1, len(groups))))
             total_points = 0
-            for key, group_rows in groups.items():
-                # 首列为实体标识（无值时与历史一致记作未知目标），其余列为任务维度
-                acid = key[0] or "未知目标"
-                mission = "|".join(part for part in key[1:] if part)
-                sort_field = seq_field or time_field
-                if sort_field:
-                    # 数值字段必须按数值排序：字符串排序会使 seq 10 排到 2 前，
-                    # 整条航迹点序错乱、被连成分叉方框
-                    group_rows = sorted(group_rows,
-                                        key=lambda r: _ordered_key(r.get(sort_field)))
-                # 不足 2 点不构成航迹，作为飞机位置点标注
-                if len(group_rows) < 2:
-                    r0 = group_rows[0]
-                    lone_name = str(r0.get(name_field) or acid) if name_field else acid
-                    lone = {
-                        "lng": _to_float(r0.get(lng_field)), "lat": _to_float(r0.get(lat_field)),
-                        "name": lone_name,
-                        "kind": "aircraft", "unitKind": "aircraft",
-                        "type": aircraft_meta_of(acid, lone_name).get("category") or "",
-                        "time": str(r0.get(time_field)) if time_field and r0.get(time_field) is not None else None,
-                    }
-                    attach_symbol(lone)
-                    attach_faction(lone, r0, acid)
-                    attach_status_key(lone, r0)
-                    lone_points.append(lone)
+            multi_source = len(track_sources) > 1 or multi_group_dataset
+            for coord_group, lng_field, lat_field, group_entry in track_sources:
+                fields = group_fields_of(group_entry)
+                alt_field = existing_col(fields.get("altitude")) or resolver.altitude_column(coord_group)
+                speed_field = existing_col(fields.get("speed")) or resolver.speed_column(coord_group)
+                heading_field = existing_col(fields.get("heading")) or resolver.heading_column(coord_group)
+                group_id_field = existing_col(fields.get("id")) or id_field
+                group_name_field = existing_col(fields.get("name")) or name_field
+                groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
+                for row in rows:
+                    lng, lat = _to_float(row.get(lng_field)), _to_float(row.get(lat_field))
+                    if lng is None or lat is None:
+                        continue
+                    key = tuple(str(row.get(col) or "") for col in track_group_cols)
+                    groups.setdefault(key, []).append(row)
+                if not groups:
                     continue
-                indices = _thin_indices(len(group_rows), per_track)
-                points = []
-                for i in indices:
-                    r = group_rows[i]
-                    props = {k: v for k, v in r.items()
-                             if k not in (lng_field, lat_field)}
-                    points.append({
-                        "lng": _to_float(r.get(lng_field)),
-                        "lat": _to_float(r.get(lat_field)),
-                        "seq": r.get(seq_field) if seq_field else None,
-                        "time": str(r.get(time_field)) if time_field and r.get(time_field) is not None else None,
-                        "alt": r.get(alt_field) if alt_field else None,
-                        "speed": r.get(speed_field) if speed_field else None,
-                        "heading": r.get(heading_field) if heading_field else None,
-                        "props": props,
-                    })
-                name = acid
-                if name_field:
-                    for r in group_rows:
-                        if r.get(name_field):
-                            name = str(r.get(name_field))
-                            break
-                ac_meta = aircraft_meta_of(acid, name)
-                track = {
-                    "id": acid,
-                    "name": name,
-                    "category": ac_meta.get("category") or "",
-                    "missionId": mission,
-                    "strikeRadiusKm": ac_meta.get("strikeRadiusKm"),
-                    "reconRadiusKm": ac_meta.get("reconRadiusKm"),
-                    "points": points,
-                }
-                attach_symbol(track)
-                attach_faction(track, group_rows[0], acid)
-                attach_status_key(track, group_rows[0])
-                tracks.append(track)
-                total_points += len(points)
+                per_track = max(20, min(_MAX_POINTS_PER_TRACK,
+                                        point_budget // max(1, len(groups))))
+                for key, group_rows in groups.items():
+                    # 首列为实体标识（无值时与历史一致记作未知目标），其余列为任务维度
+                    acid = key[0] or "未知目标"
+                    mission = "|".join(part for part in key[1:] if part)
+                    if group_id_field:
+                        for r in group_rows:
+                            if r.get(group_id_field) not in (None, ""):
+                                acid = str(r.get(group_id_field))
+                                break
+                    if sort_field:
+                        # 数值字段必须按数值排序：字符串排序会使 seq 10 排到 2 前，
+                        # 整条航迹点序错乱、被连成分叉方框
+                        group_rows = sorted(group_rows,
+                                            key=lambda r: _ordered_key(r.get(sort_field)))
+                    # 不足 2 点不构成航迹，作为飞机位置点标注
+                    if len(group_rows) < 2:
+                        r0 = group_rows[0]
+                        lone_name = str(r0.get(group_name_field) or acid) \
+                            if group_name_field else acid
+                        lone = {
+                            "lng": _to_float(r0.get(lng_field)), "lat": _to_float(r0.get(lat_field)),
+                            "name": lone_name,
+                            "kind": "aircraft", "unitKind": "aircraft",
+                            "type": aircraft_meta_of(acid, lone_name).get("category") or "",
+                            "time": str(r0.get(time_field)) if time_field and r0.get(time_field) is not None else None,
+                        }
+                        attach_symbol(lone)
+                        attach_group_measures(lone, r0, group_entry)
+                        attach_group_meta(lone, group_entry)
+                        attach_attrs(lone, r0, coord_group)
+                        attach_faction(lone, r0, acid, group_entry)
+                        attach_status_key(lone, r0, coord_group)
+                        lone_points.append(lone)
+                        continue
+                    indices = _thin_indices(len(group_rows), per_track)
+                    points = []
+                    for i in indices:
+                        r = group_rows[i]
+                        props = {k: v for k, v in r.items()
+                                 if k not in (lng_field, lat_field)}
+                        point = {
+                            "lng": _to_float(r.get(lng_field)),
+                            "lat": _to_float(r.get(lat_field)),
+                            "seq": r.get(seq_field) if seq_field else None,
+                            "time": str(r.get(time_field)) if time_field and r.get(time_field) is not None else None,
+                            "alt": r.get(alt_field) if alt_field else None,
+                            "speed": r.get(speed_field) if speed_field else None,
+                            "heading": r.get(heading_field) if heading_field else None,
+                            "props": props,
+                        }
+                        attach_attrs(point, r, coord_group)
+                        points.append(point)
+                    name = acid
+                    if group_name_field:
+                        for r in group_rows:
+                            if r.get(group_name_field):
+                                name = str(r.get(group_name_field))
+                                break
+                    ac_meta = aircraft_meta_of(acid, name)
+                    track_id = f"{coord_group}::{acid}" if (multi_source and coord_group) else acid
+                    track = {
+                        "id": track_id,
+                        "name": name,
+                        "category": ac_meta.get("category") or "",
+                        "missionId": mission,
+                        "strikeRadiusKm": ac_meta.get("strikeRadiusKm"),
+                        "reconRadiusKm": ac_meta.get("reconRadiusKm"),
+                        "points": points,
+                    }
+                    if multi_source:
+                        track["entityId"] = acid
+                    attach_symbol(track)
+                    attach_group_meta(track, group_entry)
+                    attach_faction(track, group_rows[0], acid, group_entry)
+                    attach_status_key(track, group_rows[0], coord_group)
+                    tracks.append(track)
+                    total_points += len(points)
+                    if total_points >= point_budget:
+                        break
                 if total_points >= point_budget:
                     break
             if tracks:
@@ -959,12 +1209,36 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                              "units": lone_points, "circles": []})
 
     # ── 多坐标组：每组各出一批点（组名 + 组色区分，单组时不进入）──
-    if len(pairs) > 1:
+    # ── 多坐标组：每组各出一批点（组名 + 组色区分）──
+    multi_point_entries: List[Dict[str, Any]] = []
+    if group_mode and active_groups and (
+            len(active_groups) > 1 or requested_group_filter or multi_group_dataset):
+        for item in active_groups:
+            multi_point_entries.append({
+                "key": item["key"], "label": item["label"], "color": item["color"],
+                "lng": item["lng"], "lat": item["lat"],
+                "group": group_by_key(item["key"]),
+            })
+    elif len(pairs) > 1:
+        for prefix, lng, lat in pairs:
+            ge = group_by_key(prefix) if group_mode else None
+            multi_point_entries.append({
+                "key": prefix,
+                "label": (ge or {}).get("label", "") if ge else "",
+                "color": (ge or {}).get("color", "") if ge else "",
+                "lng": lng, "lat": lat, "group": ge,
+            })
+    if multi_point_entries:
         multi_units: List[Dict[str, Any]] = []
         group_colors = list(field_resolver.FACTION_PALETTE)
         seen_multi = set()
         for row in rows:
-            for gi, (group_name, lng_field, lat_field) in enumerate(pairs):
+            for gi, g_entry in enumerate(multi_point_entries):
+                group_key = str(g_entry.get("key") or "")
+                group_label = str(g_entry.get("label") or group_key)
+                lng_field = g_entry["lng"]
+                lat_field = g_entry["lat"]
+                ge = group_by_key(group_key) or g_entry.get("group")
                 lng, lat = _to_float(row.get(lng_field)), _to_float(row.get(lat_field))
                 if lng is None or lat is None:
                     continue
@@ -972,28 +1246,42 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                     dk = (round(lng, 4), round(lat, 4))
                     if dk in seen_multi:
                         continue
+                fields = group_fields_of(ge)
                 name = ""
-                for nf in name_fields[:2]:
-                    if row.get(nf):
-                        name = str(row.get(nf))
-                        break
+                group_name_col = existing_col(fields.get("name"))
+                if group_name_col and row.get(group_name_col):
+                    name = str(row.get(group_name_col))
+                if not name:
+                    for nf in name_fields[:2]:
+                        if row.get(nf):
+                            name = str(row.get(nf))
+                            break
                 props = {k: v for k, v in row.items() if k not in (lng_field, lat_field)}
                 type_val = str(row.get(type_field)) if type_field and row.get(type_field) is not None else ""
                 kind = table_unit_kind or type_val or "other"
-                acid = str(row.get(id_field) or "") if id_field else ""
+                acid = str(row.get(existing_col(fields.get("id")) or id_field) or "") \
+                    if (fields.get("id") or id_field) else ""
+                unit_status_field = existing_col(fields.get("status")) \
+                    or role_field("status", group_key) or status_field
+                display_group = group_label or group_key or f"组{gi + 1}"
                 unit = {
                     "lng": lng, "lat": lat, "name": name[:40], "kind": kind,
                     "unitKind": table_unit_kind or "other", "id": acid, "type": type_val,
-                    "status": str(row.get(status_field)) if status_field and row.get(status_field) is not None else "",
+                    "status": str(row.get(unit_status_field)) if unit_status_field and row.get(unit_status_field) is not None else "",
                     "time": None, "props": props,
-                    "group": group_name or f"组{gi + 1}",
-                    "groupColor": group_colors[gi % len(group_colors)],
+                    "group": display_group,
+                    "groupColor": str(g_entry.get("color") or
+                                      group_colors[gi % len(group_colors)]),
                 }
                 if not unit["type"]:
                     unit["type"] = unit["group"]
                 attach_symbol(unit)
-                attach_faction(unit, row, acid)
-                attach_status_key(unit, row)
+                attach_group_measures(unit, row, ge)
+                if ge:
+                    attach_group_meta(unit, ge)
+                attach_attrs(unit, row, group_key)
+                attach_faction(unit, row, acid, ge)
+                attach_status_key(unit, row, group_key)
                 if table_unit_kind == "base":
                     seen_multi.add((round(lng, 4), round(lat, 4)))
                 multi_units.append(unit)
@@ -1006,13 +1294,19 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                          "units": multi_units, "circles": []})
 
     # ── 单位点标注（tracks 条件不满足时也回落到此）──
-    pair = _pick_coord_pair(pairs, ("event", "home", ""))
-    if not pair:
-        pair = _pick_coord_pair(pairs)
-    if not pair:
+    entry = _pick_coord_pair_entry(pairs, ("event", "home", ""))
+    if not entry:
+        entry = _pick_coord_pair_entry(pairs)
+    if not entry:
         # 声明了 pathSpec/坐标注解但当前结果集没有任何可用坐标对：保留空态，不抛异常
         return done(empty)
-    lng_field, lat_field = pair
+    group_hint, lng_field, lat_field = entry
+    single_group = None
+    for item in active_groups:
+        if item["lng"] == lng_field and item["lat"] == lat_field:
+            single_group = group_by_key(item["key"])
+            break
+    single_fields = group_fields_of(single_group)
     points = []
     seen = set()  # 基地等档案表多行同坐标去重
     for row in rows:
@@ -1021,7 +1315,10 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
             continue
         # 基地语义：名称必须取驻场基地名列（callsign 是飞机呼号，会破坏基地聚合）
         name = ""
-        if table_unit_kind == "base":
+        group_name_col = existing_col(single_fields.get("name"))
+        if group_name_col and row.get(group_name_col):
+            name = str(row.get(group_name_col))
+        if not name and table_unit_kind == "base":
             base_col = next((c for c in columns
                              if "base" in str(c).lower() and "name" in str(c).lower()), None)
             if base_col and row.get(base_col):
@@ -1044,7 +1341,10 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
             type_val = ""
         # kind 兼容旧消费方：表语义优先，其次取类型列原值
         kind = table_unit_kind or type_val or "other"
-        acid = str(row.get(id_field) or "") if id_field else ""
+        id_col = existing_col(single_fields.get("id")) or id_field
+        acid = str(row.get(id_col) or "") if id_col else ""
+        unit_status_field = existing_col(single_fields.get("status")) \
+            or role_field("status", group_hint) or status_field
         unit = {
             "lng": lng, "lat": lat,
             "name": name[:40],
@@ -1052,13 +1352,17 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
             "unitKind": table_unit_kind or "other",
             "id": acid,
             "type": type_val,
-            "status": str(row.get(status_field)) if status_field and row.get(status_field) is not None else "",
+            "status": str(row.get(unit_status_field)) if unit_status_field and row.get(unit_status_field) is not None else "",
             "time": str(row.get(time_field)) if time_field and row.get(time_field) is not None else None,
             "props": props,
         }
         attach_symbol(unit)
-        attach_faction(unit, row, acid)
-        attach_status_key(unit, row)
+        attach_group_measures(unit, row, single_group)
+        if single_group:
+            attach_group_meta(unit, single_group)
+        attach_attrs(unit, row, group_hint)
+        attach_faction(unit, row, acid, single_group)
+        attach_status_key(unit, row, group_hint)
         points.append(unit)
     indices = _thin_indices(len(points), config.IPAGE_MAP_POINT_LIMIT)
     units = [points[i] for i in indices]
@@ -1556,6 +1860,25 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
         str(c).strip().lower()
         for c in (ds_meta.get("sensitiveColumns") or [])
     }
+    # 数据集语义视图（字段注解字典 + 实体组字典）；供 SQL/地图整形/页面数据包共用
+    view_for_dataset = semantic_view.build_for_meta(meta, dataset_id, table_name)
+
+    # 实体组过滤：Planner 显式 geoGroups 优先；缺省时用组标签/别名从问题确定性匹配
+    group_filter_keys: List[str] = []
+    group_filter_source = ""
+    explicit_groups = sq.get("geoGroups") if isinstance(sq.get("geoGroups"), list) else []
+    explicit_groups = [str(g).strip() for g in explicit_groups if str(g or "").strip()]
+    if view_for_dataset and len(view_for_dataset.get("groups") or []) >= 2:
+        if explicit_groups:
+            group_filter_keys = explicit_groups
+            group_filter_source = "planner"
+        else:
+            matched_keys, _group_hits = group_filter_mod.resolve_group_filter(
+                f"{query} {sq.get('question') or ''}", view_for_dataset)
+            if matched_keys:
+                group_filter_keys = matched_keys
+                group_filter_source = "query"
+    group_filter_info: Optional[Dict[str, Any]] = None
 
     # 本表实体白名单（可能含本表维度列或外键 ID 集合）
     scope = dict((entity_scope or {}).get(table_name) or {})
@@ -1644,7 +1967,8 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
         try:
             sql_result = call_llm_json(
                 prompts.build_sql_messages(sq.get("question") or query, structure, mode,
-                                           scope_hint=scope_hint),
+                                           scope_hint=scope_hint,
+                                           annotation_view=view_for_dataset),
                 temperature=0.2,
                 max_tokens=min(config.LLM_MAX_TOKENS, 4000),
                 thinking_type=config.IPAGE_STRUCT_THINKING,
@@ -1752,9 +2076,15 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
             aircraft_index = load_entity_enrich_index(meta, table_name)
         geo = build_geo_features(rows, columns, geo_hint, table_name=table_name,
                                  aircraft_index=aircraft_index, resolver=resolver,
-                                 path_spec_hint=path_hint)
+                                 path_spec_hint=path_hint,
+                                 group_filter=group_filter_keys or None)
         path_source = str(geo.pop("_pathSource", "") or "")
         path_column = str(geo.pop("_pathColumn", "") or "")
+        for geo_warning in geo.pop("_warnings", []) or []:
+            warnings.append(str(geo_warning))
+        group_filter_info = geo.pop("_groupFilterInfo", None)
+        if group_filter_info:
+            group_filter_info["source"] = group_filter_source or "query"
         if path_source:
             sql_log["pathSource"] = path_source
             sql_log["pathColumn"] = path_column
@@ -1793,8 +2123,28 @@ def execute_sub_question(sq: Dict[str, Any], meta: Dict[str, Any],
         "geoFeatures": {k: geo[k] for k in ("tracks", "points", "circles", "units")},
         "summary": build_summary(columns, rows),
         "warnings": warnings,
+        "semanticView": semantic_view.compact_view(view_for_dataset) if view_for_dataset else {},
+        "valueLabels": (view_for_dataset or {}).get("valueLabels") or {},
         "_sqlLog": sql_log,
     }
+    if group_filter_info and (group_filter_info.get("requested")
+                              or group_filter_info.get("applied")):
+        applied_keys = set(str(k) for k in (group_filter_info.get("applied") or []))
+        group_meta = [
+            {"key": str(g.get("key") or ""),
+             "label": str(g.get("label") or g.get("key") or "")}
+            for g in ((view_for_dataset or {}).get("groups") or [])
+            if str(g.get("key") or "") in applied_keys
+        ]
+        entry["groupFilter"] = {
+            "groups": group_meta,
+            "source": str(group_filter_info.get("source") or ""),
+            "requested": list(group_filter_info.get("requested") or []),
+        }
+        sql_log["entityGroups"] = {
+            "selected": sorted(applied_keys),
+            "source": str(group_filter_info.get("source") or ""),
+        }
     if filter_columns:
         entry["filterColumns"] = filter_columns
     if filter_labels:

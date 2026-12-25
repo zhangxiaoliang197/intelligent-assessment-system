@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 import config
 import cache_registry
 from llm_client import call_llm
+from agent import semantic_view
 
 logger = logging.getLogger("ipage-service")
 
@@ -143,7 +144,18 @@ def build_profile(meta: Dict[str, Any]) -> Dict[str, Any]:
         names.append(name)
         tags = _capabilities_of(_profile_of(meta, _dataset_id(schema)))
         all_tags.update(tags)
-        dataset_lines.append(f"{name}（{'、'.join(tags)}）" if tags else name)
+        # 多实体组数据集：把分组标签带给页面写作，便于按组叙事/生成筛选
+        view = semantic_view.build_semantic_view(schema)
+        group_labels = [
+            str(group.get("label") or group.get("key") or "").strip()
+            for group in (view.get("groups") or [])
+            if str(group.get("key") or "").strip() or str(group.get("label") or "").strip()
+        ]
+        extra = []
+        if len(group_labels) > 1:
+            extra.append("实体组:" + "/".join(group_labels))
+        tag_list = tags + extra
+        dataset_lines.append(f"{name}（{'、'.join(tag_list)}）" if tag_list else name)
 
     if not names:
         return {"line": "", "capabilities": [], "datasets": []}

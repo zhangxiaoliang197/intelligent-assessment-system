@@ -45,6 +45,8 @@ public class AnnotationValidator {
     /**
      * 必须唯一的字段角色：同一张表重复声明会让后者静默失效。
      *
+     * <p>目前仅 {@code seq} 仍是行级定位槽位（一行一个点序号，重复会导致排序歧义）。</p>
+     *
      * <p>time 与 radius 刻意不在其中：一张表有多个时间列（发布时间、结束时间、报告时间）
      * 或多个半径列（探测半径、打击半径）是正常建模，运行期按列顺序取第一个作为事件时间，
      * 半径则全部参与绘制。</p>
@@ -53,8 +55,29 @@ public class AnnotationValidator {
      * {@link #checkCoordinateRoles} 校验“数量相等且可按列名前缀唯一配对”，
      * 运行期按配对结果生成多坐标组（见 {@code field_resolver.role_coord_pairs}）。</p>
      */
-    private static final List<String> STRICT_ROLES = List.of(
-            "seq", "altitude", "speed", "heading", "status");
+    private static final List<String> STRICT_ROLES = List.of("seq");
+
+    /**
+     * 允许多列声明的实体属性角色：同类属性可归属不同实体（如攻击方高度 / 被攻击方高度）。
+     *
+     * <p>多列时必须能用限定键（显式 {@code qualifier} 或列名前缀推导）唯一区分，
+     * 由 {@link #checkRoleConflicts} 校验，详见
+     * {@code .trae/documents/数据集注解-多实例属性角色方案-2026.12.23.md}。</p>
+     */
+    private static final List<String> MULTI_ROLES = List.of(
+            "altitude", "speed", "heading", "status");
+
+    /** 字段角色 → 限定键推导词表（任意角色都可按实体前缀归属实体组，长词在前）。 */
+    private static final Map<String, List<String>> ROLE_QUALIFIER_TOKENS = Map.ofEntries(
+            Map.entry("altitude", List.of("altitude", "height", "alt", "高度", "海拔")),
+            Map.entry("speed", List.of("velocity", "speed", "spd", "速度", "速率", "航速")),
+            Map.entry("heading", List.of("heading", "course", "hdg", "航向", "朝向")),
+            Map.entry("status", List.of("hit_result", "hitresult", "status", "state", "damage",
+                    "状态", "结果", "受损", "毁伤")),
+            Map.entry("id", List.of("identifier", "id", "编号", "编码", "代码", "标识")),
+            Map.entry("name", List.of("callsign", "name", "呼号", "名称", "姓名")),
+            Map.entry("faction", List.of("faction", "camp", "side", "阵营", "归属", "隶属")),
+            Map.entry("radius", List.of("radius", "range", "半径", "范围")));
 
     /** 经纬度列名中的坐标词（与 Python 侧 dimension_graph.coord_role_key 保持一致）。 */
     private static final List<String> LNG_TOKENS =
@@ -163,7 +186,7 @@ public class AnnotationValidator {
             result.structureFingerprint = fingerprint(tableName, tableColumns);
             checkFieldColumns(items, columnIndex, result);
             checkDatasetReferences(datasetSemantic, columnIndex, result);
-            checkRoleConflicts(items, result);
+            checkRoleConflicts(items, datasetSemantic, result);
             if (checkCoordinatePairing) {
                 checkCoordinateRoles(items, result);
             }
@@ -267,27 +290,196 @@ public class AnnotationValidator {
         }
     }
 
-    /** R6：同一张表同一严格角色只能声明一次。 */
-    private void checkRoleConflicts(List<FieldSemantic> fields, Result result) {
-        Map<String, List<String>> byRole = new LinkedHashMap<>();
+    /**
+     * R6 / R6.2：角色唯一性校验。
+     *
+     * <p>R6：行级唯一角色（{@code seq}）只能声明一次，重复直接拒绝。</p>
+     * <p>R6.2：态势属性角色（altitude/speed/heading/status）允许重复，
+     * 但多列时每个字段必须能得到非空且两两不同的限定键（显式 qualifier 优先，
+     * 其次列名前缀推导）；无法区分则拒绝保存。</p>
+     * <p>R6.3：其它角色（id/name/faction/radius/dimension/measure/time 等）同样可用 qualifier
+     * 区分实体归属；为兼容存量注解，默认不强制填 qualifier，但两个字段声明了相同的
+     * 非空限定键时拒绝保存（避免归属冲突）。</p>
+     */
+    private void checkRoleConflicts(List<FieldSemantic> fields, String datasetSemantic,
+                                    Result result) {
+        Map<String, List<String>> strictByRole = new LinkedHashMap<>();
+        Map<String, List<FieldSemantic>> multiByRole = new LinkedHashMap<>();
+        Map<String, List<FieldSemantic>> otherByRole = new LinkedHashMap<>();
         for (FieldSemantic field : fields) {
             JsonNode node = parse(field.getSemanticJson());
             if (node == null) {
                 continue;
             }
             String role = node.path("role").asText("");
-            if (role.isBlank() || !STRICT_ROLES.contains(role)) {
+            if (role.isBlank()) {
                 continue;
             }
-            byRole.computeIfAbsent(role, k -> new ArrayList<>()).add(field.getColumn());
+            if (STRICT_ROLES.contains(role)) {
+                strictByRole.computeIfAbsent(role, k -> new ArrayList<>()).add(field.getColumn());
+            } else if (MULTI_ROLES.contains(role)) {
+                multiByRole.computeIfAbsent(role, k -> new ArrayList<>()).add(field);
+            } else if (!"lng".equals(role) && !"lat".equals(role)) {
+                otherByRole.computeIfAbsent(role, k -> new ArrayList<>()).add(field);
+            }
         }
-        for (Map.Entry<String, List<String>> entry : byRole.entrySet()) {
+        for (Map.Entry<String, List<String>> entry : strictByRole.entrySet()) {
             if (entry.getValue().size() > 1) {
                 result.errors.add("角色 " + entry.getKey() + " 被多个字段声明（"
                         + String.join("、", entry.getValue())
                         + "），运行期只会取第一个，请只保留一个");
             }
         }
+        Set<String> coordGroups = coordinateGroupNames(fields, datasetSemantic);
+        for (Map.Entry<String, List<FieldSemantic>> entry : multiByRole.entrySet()) {
+            List<FieldSemantic> list = entry.getValue();
+            if (list.size() <= 1) {
+                continue;
+            }
+            String role = entry.getKey();
+            List<String> columns = new ArrayList<>();
+            Map<String, List<String>> byQualifier = new LinkedHashMap<>();
+            boolean missingQualifier = false;
+            for (FieldSemantic field : list) {
+                columns.add(field.getColumn());
+                JsonNode node = parse(field.getSemanticJson());
+                String explicit = normalizeQualifier(
+                        node == null ? "" : node.path("qualifier").asText(""));
+                String key = explicit.isEmpty() ? deriveQualifier(role, field.getColumn()) : explicit;
+                if (key == null || key.isEmpty()) {
+                    missingQualifier = true;
+                } else if (!missingQualifier) {
+                    byQualifier.computeIfAbsent(key, k -> new ArrayList<>()).add(field.getColumn());
+                }
+            }
+            if (missingQualifier) {
+                result.errors.add("角色 " + role + " 被多个字段声明（" + String.join("、", columns)
+                        + "），无法区分各自归属；请使用带实体前缀的列名（如 KILLER_ALT/VICTIM_ALT），"
+                        + "或在字段语义中填写 qualifier 区分键");
+                continue;
+            }
+            for (Map.Entry<String, List<String>> item : byQualifier.entrySet()) {
+                if (item.getValue().size() > 1) {
+                    result.errors.add("角色 " + role + " 的区分键 " + item.getKey()
+                            + " 被多个字段声明（" + String.join("、", item.getValue())
+                            + "），请确保每个字段的区分键唯一");
+                }
+            }
+            boolean matched = byQualifier.keySet().stream().anyMatch(coordGroups::contains);
+            if (!matched) {
+                result.warnings.add("角色 " + role + " 的多个字段（" + String.join("、", columns)
+                        + "）均未匹配到坐标组" + (coordGroups.isEmpty() ? ""
+                        : "（" + String.join("、", new TreeSet<>(coordGroups)) + "）")
+                        + "，运行期主值取第一个，其余保留在属性中");
+            }
+        }
+        // R6.3：其它角色允许多列（兼容存量），但非空限定键（显式或前缀推导）不可冲突
+        for (Map.Entry<String, List<FieldSemantic>> entry : otherByRole.entrySet()) {
+            List<FieldSemantic> list = entry.getValue();
+            if (list.size() <= 1) {
+                continue;
+            }
+            String role = entry.getKey();
+            Map<String, List<String>> byQualifier = new LinkedHashMap<>();
+            for (FieldSemantic field : list) {
+                JsonNode node = parse(field.getSemanticJson());
+                String explicit = normalizeQualifier(
+                        node == null ? "" : node.path("qualifier").asText(""));
+                String key = explicit.isEmpty() ? deriveQualifier(role, field.getColumn()) : explicit;
+                if (key != null && !key.isEmpty()) {
+                    byQualifier.computeIfAbsent(key, k -> new ArrayList<>()).add(field.getColumn());
+                }
+            }
+            for (Map.Entry<String, List<String>> item : byQualifier.entrySet()) {
+                if (item.getValue().size() > 1) {
+                    result.errors.add("角色 " + role + " 的区分键 " + item.getKey()
+                            + " 被多个字段声明（" + String.join("、", item.getValue())
+                            + "），请确保每个字段的区分键唯一");
+                }
+            }
+        }
+    }
+
+    /** 归一化限定键：小写并去掉分隔符，保证与 Python 侧比较口径一致。 */
+    public static String normalizeQualifier(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.trim().toLowerCase(Locale.ROOT).replaceAll("[\\s_\\-]+", "");
+    }
+
+    /** 从列名去掉角色词后推导限定键；无法识别角色词时返回 null。 */
+    public static String deriveQualifier(String role, String column) {
+        List<String> tokens = ROLE_QUALIFIER_TOKENS.get(role == null ? "" : role.trim());
+        String low = column == null ? "" : column.trim().toLowerCase(Locale.ROOT);
+        if (tokens == null || low.isEmpty()) {
+            return null;
+        }
+        String key = null;
+        for (String token : tokens) {
+            int idx = low.indexOf(token);
+            if (idx >= 0) {
+                key = low.substring(0, idx) + low.substring(idx + token.length());
+                break;
+            }
+        }
+        if (key == null) {
+            return null;
+        }
+        return key.replaceAll("[\\s_\\-]+", "");
+    }
+
+    /** 收集坐标组名（字段角色配对组名 + geometry + coordPairs），用于软告警比对。 */
+    private Set<String> coordinateGroupNames(List<FieldSemantic> fields, String datasetSemantic) {
+        Set<String> names = new LinkedHashSet<>();
+        List<String> lngCols = new ArrayList<>();
+        List<String> latCols = new ArrayList<>();
+        for (FieldSemantic field : fields) {
+            JsonNode node = parse(field.getSemanticJson());
+            if (node == null) {
+                continue;
+            }
+            String role = node.path("role").asText("");
+            if ("lng".equals(role)) {
+                lngCols.add(field.getColumn());
+            } else if ("lat".equals(role)) {
+                latCols.add(field.getColumn());
+            }
+        }
+        if (!lngCols.isEmpty() && lngCols.size() == latCols.size()) {
+            for (String[] pair : pairCoordinateRoles(lngCols, latCols).getPairs()) {
+                if (pair[0] != null && !pair[0].isEmpty()) {
+                    names.add(pair[0]);
+                }
+            }
+        }
+        JsonNode ds = parse(datasetSemantic);
+        if (ds != null) {
+            JsonNode geometry = ds.get("geometry");
+            if (geometry != null && geometry.isObject()) {
+                String key = coordRoleKey(geometry.path("lngColumn").asText(""), false);
+                if (key != null && !key.isEmpty()) {
+                    names.add(key);
+                }
+            }
+            JsonNode coordPairs = ds.get("coordPairs");
+            if (coordPairs != null && coordPairs.isArray()) {
+                for (JsonNode pair : coordPairs) {
+                    if (pair == null || !pair.isObject()) {
+                        continue;
+                    }
+                    String name = normalizeQualifier(pair.path("name").asText(""));
+                    if (!name.isEmpty()) {
+                        names.add(name);
+                    }
+                    String key = coordRoleKey(pair.path("lngColumn").asText(""), false);
+                    if (key != null && !key.isEmpty()) {
+                        names.add(key);
+                    }
+                }
+            }
+        }
+        return names;
     }
 
     /** 角色坐标配对结果：pairs 每项为 {组名, lng列, lat列}；unmatched 为无法配对的列。 */

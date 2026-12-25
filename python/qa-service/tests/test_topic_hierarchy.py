@@ -39,6 +39,67 @@ class TopicHierarchyTest(unittest.TestCase):
         self.assertEqual(list(infer_rows[0].keys()), ["体系类型", "完成度百分比"])
         self.assertEqual([r["体系类型"] for r in infer_rows], ["社会体", "军事体"])
 
+    def test_uppercase_level_column_is_normalized(self):
+        """达梦/Oracle 将未加引号的层级别名转大写时，应兼容识别并统一规范为小写。"""
+        rows = [
+            {"体系类型": "军事体", "体系子类": None, "完成度百分比": 62.83, "__EXPAND_LEVEL": 0},
+            {"体系类型": "军事体", "体系子类": "军事类型1", "完成度百分比": 64.10, "__EXPAND_LEVEL": 1},
+        ]
+        hierarchy, error = th.parse_hierarchy_rows(rows)
+        self.assertIsNotNone(hierarchy, error)
+        self.assertEqual(hierarchy["levelField"], th.EXPAND_LEVEL_COLUMN)
+        self.assertEqual(hierarchy["config"]["levelField"], th.EXPAND_LEVEL_COLUMN)
+        for row in hierarchy["allRows"]:
+            self.assertIn(th.EXPAND_LEVEL_COLUMN, row)
+            self.assertNotIn("__EXPAND_LEVEL", row)
+        self.assertEqual(th.validate_hierarchy_rollup(hierarchy), [])
+        # 应用层级结果时，输出行必须使用小写层级列，避免前端按 levelField 读取不到
+        merged = th.apply_hierarchy_to_result({"rows": rows}, hierarchy, rows)
+        self.assertTrue(all(th.EXPAND_LEVEL_COLUMN in r for r in merged["rows"]))
+        self.assertTrue(all("__EXPAND_LEVEL" not in r for r in merged["rows"]))
+        # 降级清理辅助列时也不区分大小写
+        stripped = th.strip_expand_helpers(rows)
+        self.assertTrue(all("__EXPAND_LEVEL" not in r for r in stripped))
+
+    def test_parent_zero_with_positive_children_is_flagged(self):
+        """父级行指标为 0、子级存在正值时，识别为父级未汇总下级数据。"""
+        rows = [
+            {"体系类型": "军事体", "体系子类": None, "完成度百分比": 0, th.EXPAND_LEVEL_COLUMN: 0},
+            {"体系类型": "社会体", "体系子类": None, "完成度百分比": 74.11, th.EXPAND_LEVEL_COLUMN: 0},
+            {"体系类型": "军事体", "体系子类": "军事类型1", "完成度百分比": 64.10, th.EXPAND_LEVEL_COLUMN: 1},
+            {"体系类型": "军事体", "体系子类": "军事类型2", "完成度百分比": 66.06, th.EXPAND_LEVEL_COLUMN: 1},
+        ]
+        hierarchy, error = th.parse_hierarchy_rows(rows)
+        self.assertIsNotNone(hierarchy, error)
+        issues = th.validate_hierarchy_rollup(hierarchy)
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0]["code"], "HIERARCHY_PARENT_NOT_ROLLED_UP")
+        self.assertEqual(issues[0]["parentValue"], "军事体")
+        self.assertEqual(issues[0]["column"], "完成度百分比")
+        detail = th.describe_hierarchy_rollup_issues(issues)
+        self.assertIn("军事体", detail)
+        note = th.build_hierarchy_rollup_note(issues)
+        self.assertIn("ROOT_ID", note)
+        self.assertIn("0%", note)
+        self.assertIn("NULL", note)
+
+    def test_parent_rolled_up_passes(self):
+        """父级已汇总下级数据（62.83）时不应报异常。"""
+        rows = _hierarchy_rows()
+        hierarchy, error = th.parse_hierarchy_rows(rows)
+        self.assertIsNotNone(hierarchy, error)
+        self.assertEqual(th.validate_hierarchy_rollup(hierarchy), [])
+
+    def test_unbounded_rate_column_not_flagged(self):
+        """增长率等无界比率列允许父级为 0 而下级为正值，不做未汇总误判。"""
+        rows = [
+            {"体系类型": "军事体", "体系子类": None, "增长率": 0, th.EXPAND_LEVEL_COLUMN: 0},
+            {"体系类型": "军事体", "体系子类": "军事类型1", "增长率": 12.5, th.EXPAND_LEVEL_COLUMN: 1},
+        ]
+        hierarchy, error = th.parse_hierarchy_rows(rows)
+        self.assertIsNotNone(hierarchy, error)
+        self.assertEqual(th.validate_hierarchy_rollup(hierarchy), [])
+
     def test_missing_level_column_rejected(self):
         """缺少 __expand_level 列时必须拒绝并给出中文原因。"""
         rows = [{"体系类型": "军事体", "体系子类": "军事类型1", "完成度百分比": 64.1}]

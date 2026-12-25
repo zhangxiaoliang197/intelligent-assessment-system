@@ -27,6 +27,7 @@ from topic_datasource import (
 from topic_map_layers import combine_map_block, normalize_map_block
 import topic_config
 import topic_hierarchy
+import topic_metric_guard
 import topic_sql_harness
 from topic_result_infer import (
     CHART_TEMPLATE_LABELS,
@@ -515,7 +516,56 @@ def _refresh_generated(
                     block.get("id"), attempt, hierarchy_error[:200],
                 )
                 continue
+        if want_expand and raw_rows:
+            # 父级汇总校验不依赖 question：即使定时刷新没有用户问题，也要拦截父行未汇总下级的数据
+            loop_hierarchy, _ = topic_hierarchy.parse_hierarchy_rows(raw_rows)
+            if loop_hierarchy:
+                rollup_issues = topic_hierarchy.validate_hierarchy_rollup(loop_hierarchy)
+                if rollup_issues:
+                    rollup_detail = topic_hierarchy.describe_hierarchy_rollup_issues(rollup_issues)
+                    if question and attempt < max_attempts:
+                        pending_error = ""
+                        pending_note = topic_hierarchy.build_hierarchy_rollup_note(rollup_issues)
+                        logger.info(
+                            "专题刷新层级父级未汇总下级数据，触发 SQL 修复重试: block=%s, attempt=%s, detail=%s",
+                            block.get("id"), attempt, rollup_detail,
+                        )
+                        continue
+                    logger.warning(
+                        "专题刷新层级父级未汇总下级数据，保留原有数据: block=%s, detail=%s",
+                        block.get("id"), rollup_detail,
+                    )
+                    raise TopicDataError(
+                        f"刷新结果层级汇总异常：{rollup_detail}，已保留原有数据"
+                    )
         if raw_rows:
+            refresh_cols = list(mapping.get("columns") or [])
+            if not refresh_cols and isinstance(raw_rows[0], dict):
+                refresh_cols = [str(k) for k in raw_rows[0].keys()]
+            ratio_guard = topic_metric_guard.validate_result_ratios(
+                raw_rows, refresh_cols, question,
+            )
+            if ratio_guard.get("checked") and ratio_guard.get("issues"):
+                ratio_issues = ratio_guard["issues"]
+                ratio_detail = topic_metric_guard.describe_ratio_issues(ratio_issues)
+                if question and attempt < max_attempts:
+                    ratio_candidates = topic_metric_guard.collect_plan_like_candidates(ctx)
+                    pending_error = ""
+                    pending_note = topic_metric_guard.build_ratio_repair_note(
+                        ratio_issues, ratio_candidates,
+                    )
+                    logger.info(
+                        "专题刷新结果比率越界，触发 SQL 修复重试: block=%s, attempt=%s, detail=%s",
+                        block.get("id"), attempt, ratio_detail,
+                    )
+                    continue
+                logger.warning(
+                    "专题刷新结果比率越界，保留原有数据: block=%s, detail=%s",
+                    block.get("id"), ratio_detail,
+                )
+                raise TopicDataError(
+                    f"刷新结果比率指标超出合理范围：{ratio_detail}，已保留原有数据"
+                )
             break
         # 0 行结果：诊断 WHERE 条件列的真实取值并触发修复重试；重试用尽则报错（保留旧数据）
         diagnosis = topic_sql_harness.zero_row_diagnosis(ctx, sql)
@@ -543,7 +593,10 @@ def _refresh_generated(
     hierarchy = None
     if want_expand and raw_rows:
         hierarchy, _hierarchy_error = topic_hierarchy.parse_hierarchy_rows(raw_rows)
-        if not hierarchy:
+        if hierarchy:
+            # 使用规范化后的行（层级列统一小写），与 expandable.levelField 保持一致
+            raw_rows = hierarchy.get("allRows") or raw_rows
+        else:
             raw_rows = topic_hierarchy.strip_expand_helpers(raw_rows)
     roles, meanings, types = _column_semantics(ctx, raw_rows)
     result = normalize_generated_result(
@@ -572,7 +625,27 @@ def _refresh_custom(block: dict[str, Any], ctx: TopicDataContext) -> dict[str, A
     raw_meta = ctx.execute_meta(sql, timeout=max(1, int(topic_config.TOPIC_SQL_EXEC_TIMEOUT)))
     raw_rows = raw_meta.get("rows") or []
     mapping = qs.get("resultMapping") or {}
+    custom_question = str(qs.get("question") or block.get("query") or "").strip()
+    custom_cols = list(mapping.get("columns") or [])
+    if not custom_cols and raw_rows and isinstance(raw_rows[0], dict):
+        custom_cols = [str(k) for k in raw_rows[0].keys()]
+    ratio_guard = topic_metric_guard.validate_result_ratios(
+        raw_rows, custom_cols, custom_question,
+    )
+    if ratio_guard.get("checked") and ratio_guard.get("issues"):
+        ratio_detail = topic_metric_guard.describe_ratio_issues(ratio_guard["issues"])
+        raise TopicDataError(
+            f"刷新结果比率指标超出合理范围：{ratio_detail}，已保留原有数据"
+        )
     hierarchy, _hierarchy_error = topic_hierarchy.parse_hierarchy_rows(raw_rows)
+    if hierarchy:
+        rollup_issues = topic_hierarchy.validate_hierarchy_rollup(hierarchy)
+        if rollup_issues:
+            rollup_detail = topic_hierarchy.describe_hierarchy_rollup_issues(rollup_issues)
+            raise TopicDataError(
+                f"刷新结果层级汇总异常：{rollup_detail}，已保留原有数据"
+            )
+        raw_rows = hierarchy.get("allRows") or raw_rows
     roles, meanings, types = _column_semantics(ctx, raw_rows)
     result = normalize_generated_result(
         raw_rows, mapping, qs.get("params") or {},

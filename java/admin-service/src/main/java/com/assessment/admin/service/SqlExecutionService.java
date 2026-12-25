@@ -6,6 +6,8 @@ import com.assessment.admin.model.Driver;
 import com.assessment.admin.repository.DatabaseConfigRepository;
 import com.assessment.admin.repository.DatasetRepository;
 import com.assessment.admin.repository.DriverRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -23,6 +25,8 @@ import java.util.regex.Pattern;
  */
 @Service
 public class SqlExecutionService {
+
+    private static final Logger logger = LoggerFactory.getLogger(SqlExecutionService.class);
 
     @Autowired
     private DatasetRepository datasetRepo;
@@ -348,6 +352,54 @@ public class SqlExecutionService {
                     "message", "SQL执行失败: " + e.getMessage(),
                     "data", List.of()
             );
+        }
+    }
+
+    /**
+     * 统计数据集物理表的记录数，供数据集管理列表展示。
+     *
+     * <p>口径与运行期取数一致：只对数据集绑定的物理表执行 SELECT COUNT(*)；
+     * 表名不合法、数据库配置/驱动缺失或查询失败时返回 null，由调用方写入 0，不阻断保存。</p>
+     *
+     * @param ds 数据集（需已设置 databaseId 与 tableName）
+     * @return 记录数；无法统计时返回 null
+     */
+    public Integer countDatasetRows(Dataset ds) {
+        if (ds == null) {
+            return null;
+        }
+        String tableName = ds.getTableName() == null ? "" : ds.getTableName().trim();
+        if (tableName.isEmpty() || !SAFE_TABLE.matcher(tableName).matches()) {
+            return null;
+        }
+        if (ds.getDatabaseId() == null || ds.getDatabaseId().isBlank()) {
+            return null;
+        }
+        Optional<DatabaseConfig> optDb = dbConfigRepo.findById(ds.getDatabaseId());
+        if (optDb.isEmpty()) {
+            return null;
+        }
+        DatabaseConfig dbConfig = optDb.get();
+        Driver driver = findDriver(dbConfig.getType());
+        if (driver == null) {
+            return null;
+        }
+        String quoteStyle = quoteStyle(dbConfig);
+        String sql = "SELECT COUNT(*) FROM " + quoteQualified(quoteStyle, tableName);
+        try (Connection conn = getConnection(driver, buildJdbcUrl(driver, dbConfig),
+                dbConfig.getUsername(), dbConfig.getPassword());
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(15);
+            try (ResultSet rs = stmt.executeQuery(sql)) {
+                if (!rs.next()) {
+                    return null;
+                }
+                long count = rs.getLong(1);
+                return count > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) Math.max(0L, count);
+            }
+        } catch (Exception e) {
+            logger.warn("统计数据集记录数失败（数据集={}，表={}）：{}", ds.getId(), tableName, e.getMessage());
+            return null;
         }
     }
 

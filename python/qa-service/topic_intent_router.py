@@ -134,9 +134,14 @@ def _load_llm_config() -> dict[str, str] | None:
 
 def _make_llm_call(cfg: dict[str, str]):
     def _request(body: dict[str, Any], timeout: int) -> dict[str, Any]:
+        payload = dict(body)
+        # 路由只需要紧凑 JSON，按配置注入 thinking 开关，避免推理 token 拖慢并截断输出
+        thinking = topic_config.llm_thinking_payload()
+        if thinking and "thinking" not in payload:
+            payload["thinking"] = thinking
         req = urllib.request.Request(
             f"{cfg['apiUrl']}/chat/completions",
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             method="POST",
         )
         req.add_header("Content-Type", "application/json")

@@ -94,6 +94,11 @@
       "value": { "role": "heading", "unit": "deg" }
     },
     {
+      "name": "合法：带区分键的高度列（同角色多实例）",
+      "valid": true,
+      "value": { "role": "altitude", "qualifier": "killer", "unit": "m" }
+    },
+    {
       "name": "非法：role 不在枚举内",
       "valid": false,
       "value": { "role": "geometry" }

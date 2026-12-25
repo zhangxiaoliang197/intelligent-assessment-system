@@ -57,6 +57,13 @@ public class FieldAnnotation {
     private String dataSample;
 
     /**
+     * 单元格级来源 JSON：记录含义/身份/符号/备注/值映射/取值范围/数据示例分别由
+     * ai、manual 或 excel 填写，供界面还原“来源”与审计，不参与运行期语义判定。
+     */
+    @Column(name = "provenance_json", columnDefinition = "text")
+    private String provenanceJson;
+
+    /**
      * 字段级领域语义（JSON 文本）。
      *
      * 格式见 resources/semantic-schema.json 的 fieldSemantic；
@@ -112,6 +119,8 @@ public class FieldAnnotation {
     public void setValueRange(String valueRange) { this.valueRange = valueRange; }
     public String getDataSample() { return dataSample; }
     public void setDataSample(String dataSample) { this.dataSample = dataSample; }
+    public String getProvenanceJson() { return provenanceJson; }
+    public void setProvenanceJson(String provenanceJson) { this.provenanceJson = provenanceJson; }
     public String getSemanticJson() { return semanticJson; }
     public void setSemanticJson(String semanticJson) { this.semanticJson = semanticJson; }
     public LocalDateTime getCreateTime() { return createTime; }

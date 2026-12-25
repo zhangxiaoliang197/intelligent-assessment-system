@@ -1,10 +1,10 @@
 -- 定位：红蓝对抗案例库中的态势演示表数据（21 张：机型/飞机/航迹/任务/侦察/打击/战损/舰船/雷达/目标/威胁）。
 -- 作用：配合 01-schema.sql 恢复态势演示数据；执行前需先执行 01-schema.sql。
--- 生成时间：2026-12-22 13:34。
+-- 生成时间：2026-12-24 17:02。
 
 -- MySQL dump 10.13  Distrib 8.0.46, for Win64 (x86_64)
 --
--- Host: 127.0.0.1    Database: airpower_assessment
+-- Host: localhost    Database: airpower_assessment
 -- ------------------------------------------------------
 -- Server version	8.0.46
 
@@ -237,4 +237,4 @@ UNLOCK TABLES;
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
--- Dump completed on 2026-12-22 13:34:59
+-- Dump completed on 2026-12-24 17:02:18

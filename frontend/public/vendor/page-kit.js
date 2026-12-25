@@ -105,6 +105,7 @@
           reconRange: true, strikeRange: true,
         },
         tracks: {}, units: {}, circles: {},
+        entityGroups: {},
       };
     }
     return api._layerState;
@@ -1235,12 +1236,37 @@
     });
   }
 
+  function attrValueText(attr) {
+    var raw = attr && attr.value;
+    var val = (attr && attr.canonicalValue != null && attr.canonicalValue !== '')
+      ? attr.canonicalValue : raw;
+    if (val == null) val = '';
+    var text = String(val);
+    if (attr && attr.unit) text += ' ' + attr.unit;
+    return text;
+  }
+
+  function appendAttrRows(rows, attrs, seenLabels) {
+    (attrs || []).forEach(function (attr) {
+      if (!attr) return;
+      var label = String(attr.label || attr.key || '').trim();
+      if (!label) return;
+      var text = attrValueText(attr);
+      if (text === '') return;
+      var dedupe = label + '|' + text;
+      if (seenLabels && seenLabels[dedupe]) return;
+      if (seenLabels) seenLabels[dedupe] = 1;
+      rows.push([label, text]);
+    });
+  }
+
   function unitPopupHtml(u, v) {
     var rows = [];
     if (u.faction) rows.push(['阵营', u.faction]);
     if (v.label && v.label !== u.name) rows.push(['类型', v.label]);
     if (u.status) rows.push(['状态', u.status]);
     if (u.time) rows.push(['时间', u.time]);
+    appendAttrRows(rows, u.attrs, {});
     var html = '<b>' + esc(u.name || '军事单位') + '</b>';
     rows.forEach(function (r) { html += '<br/>' + esc(r[0]) + '：' + esc(r[1]); });
     return html;
@@ -1251,7 +1277,8 @@
     var isRecon = c.kind === 'recon' || String(c.rangeType || '').indexOf('侦察') >= 0;
     var label = c.rangeType || (isRecon ? '侦察范围' : '打击范围');
     return {
-      key: ['circle', label, String(c.faction || ''), isRecon ? 'recon' : 'strike'].join('|'),
+      key: ['circle', label, String(c.faction || ''), isRecon ? 'recon' : 'strike',
+            String(c.groupKey || '')].join('|'),
       label: label, isRecon: isRecon,
       color: c.factionColor || FACTION_COLORS[c.faction] || (isRecon ? '#d97706' : '#dc2626'),
     };
@@ -1330,7 +1357,20 @@
 
   function addLayerControl(L, map, spec, api, playbackOn) {
     var model = buildLegendModel(spec, playbackOn);
-    if (!model.groups.length && !model.units.length && !model.aircraft.length && !model.circles.length) return null;
+    var entityGroupMap = {};
+    var entityGroupList = [];
+    [].concat(spec.units || [], spec.points || [], spec.tracks || [], spec.circles || [])
+      .forEach(function (item) {
+        var gk = item && item.groupKey;
+        if (!gk) return;
+        gk = String(gk);
+        if (!entityGroupMap[gk]) {
+          entityGroupMap[gk] = { key: gk, label: String(item.groupLabel || gk) };
+          entityGroupList.push(entityGroupMap[gk]);
+        }
+      });
+    if (!model.groups.length && !model.units.length && !model.aircraft.length
+        && !model.circles.length && !entityGroupList.length) return null;
     var state = ensureLayerState(api);
 
     function trackState(key) {
@@ -1355,6 +1395,11 @@
 
     var groupRows = model.groups.map(function (g) {
       return '<div class="sit-legend-row"><label>' + cb('group', g.key, '', state.groups[g.key] !== false)
+        + '<span>' + esc(g.label) + '</span></label></div>';
+    }).join('');
+    var entityGroupRows = entityGroupList.map(function (g) {
+      return '<div class="sit-legend-row"><label>'
+        + cb('entityGroup', g.key, '', state.entityGroups[g.key] !== false)
         + '<span>' + esc(g.label) + '</span></label></div>';
     }).join('');
 
@@ -1423,6 +1468,7 @@
           + '<span class="sit-legend-toggle">收起 ▼</span></span></div>'
           + '<div class="sit-legend-body">'
           + (groupRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">图层开关</div>' + groupRows + '</div>' : '')
+          + (entityGroupRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">实体组</div>' + entityGroupRows + '</div>' : '')
           + (airRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">飞机（逐架次）</div>' + airRows + '</div>' : '')
           + (unitRows ? unitRows : '')
           + (circleRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">范围圈</div>' + circleRows + '</div>' : '')
@@ -1446,6 +1492,7 @@
           });
           Object.keys(state.units).forEach(function (k) { state.units[k] = true; });
           Object.keys(state.circles).forEach(function (k) { state.circles[k] = true; });
+          Object.keys(state.entityGroups || {}).forEach(function (k) { state.entityGroups[k] = true; });
           Array.prototype.forEach.call(box.querySelectorAll('input[type="checkbox"]'), function (el) {
             el.checked = true;
           });
@@ -1469,6 +1516,7 @@
           var part = t.getAttribute('data-part');
           var on = !!t.checked;
           if (scope === 'group') state.groups[key] = on;
+          else if (scope === 'entityGroup') state.entityGroups[key] = on;
           else if (scope === 'track') {
             var st = trackState(key);
             if (part === 'all') st.all = on; else st[part] = on;
@@ -2394,6 +2442,21 @@
       var node = resolveEl(el);
       if (!node || !window.L) { reportError('地图容器或 Leaflet 运行时不可用'); return null; }
       spec = spec || {};
+      // 可选实体组过滤：只显示指定 groupKey 的要素（无 groupKey 的要素不受影响）
+      if (Array.isArray(spec.groupFilter) && spec.groupFilter.length) {
+        var allowedGroups = {};
+        spec.groupFilter.forEach(function (key) { allowedGroups[String(key)] = true; });
+        var inAllowedGroup = function (item) {
+          if (!item || item.groupKey == null || item.groupKey === '') return true;
+          return !!allowedGroups[String(item.groupKey)];
+        };
+        spec = Object.assign({}, spec, {
+          units: (spec.units || []).filter(inAllowedGroup),
+          points: (spec.points || []).filter(inAllowedGroup),
+          tracks: (spec.tracks || []).filter(inAllowedGroup),
+          circles: (spec.circles || []).filter(inAllowedGroup),
+        });
+      }
 
       var L = window.L;
       ensureMapStyle();
@@ -2459,6 +2522,8 @@
       // 逐机图层可见性：阵营 && 总开关 && 全局组 && 子项
       api._partVisible = function (track, part) {
         if (!factionAllowed(track && track.faction)) return false;
+        var entityGroup = track && track.groupKey;
+        if (entityGroup && layerState.entityGroups[entityGroup] === false) return false;
         var key = trackKeyOf(track);
         var st = layerState.tracks[key];
         if (!st) st = layerState.tracks[key] = defaultTrackParts();
@@ -2467,13 +2532,15 @@
         if (group && layerState.groups[group] === false) return false;
         return st[part] !== false;
       };
-      api._unitVisible = function (key) {
+      api._unitVisible = function (key, groupKey) {
+        if (groupKey && layerState.entityGroups[groupKey] === false) return false;
         return !key || layerState.units[key] !== false;
       };
       // 统一应用静态图层显隐，并刷新回放当前帧
       api._applyVisibility = function () {
         refs.units.forEach(function (ref) {
-          var show = factionAllowed(ref.faction) && layerState.units[ref.key] !== false;
+          var groupOk = !ref.groupKey || layerState.entityGroups[ref.groupKey] !== false;
+          var show = factionAllowed(ref.faction) && groupOk && layerState.units[ref.key] !== false;
           try {
             if (ref.cluster) {
               if (show) ref.cluster.addLayer(ref.layer); else ref.cluster.removeLayer(ref.layer);
@@ -2500,7 +2567,8 @@
         });
         refs.circles.forEach(function (ref) {
           var groupOk = layerState.groups[ref.isRecon ? 'reconRange' : 'strikeRange'] !== false;
-          var show = factionAllowed(ref.faction) && groupOk
+          var entityOk = !ref.groupKey || layerState.entityGroups[ref.groupKey] !== false;
+          var show = factionAllowed(ref.faction) && groupOk && entityOk
             && layerState.circles[ref.key] !== false;
           try {
             if (show) { if (!map.hasLayer(ref.layer)) ref.layer.addTo(map); }
@@ -2563,7 +2631,8 @@
         var unit = {
           unitKind: p.unitKind || p.kind, name: p.name, faction: p.faction,
           type: p.type, status: p.status, time: p.time, heading: p.heading,
-          props: p.props || {},
+          props: p.props || {}, attrs: p.attrs || [],
+          groupKey: p.groupKey || '', groupLabel: p.groupLabel || '',
         };
         var visual = resolveUnitVisual(unit);
         var marker = L.marker(ll, { icon: createUnitIcon(L, unit), riseOnHover: true, keyboard: false });
@@ -2576,7 +2645,8 @@
           kind: 'unit', name: unit.name || '', faction: unit.faction || '',
           unitKind: visual.kind, type: unit.type || '', status: unit.status || '',
           time: unit.time || '', lng: toNum(p.lng), lat: toNum(p.lat),
-          props: unit.props,
+          props: unit.props, attrs: unit.attrs,
+          groupKey: unit.groupKey, groupLabel: unit.groupLabel,
         };
         marker.on('click', function () {
           clickFns.forEach(function (fn) { fn(feat); });
@@ -2591,8 +2661,10 @@
             { faction: unit.faction || '', unitKey: unitKey });
         } else {
           refs.units.push({ layer: marker, key: unitKey, faction: unit.faction || '',
-                            cluster: cluster, unit: unit });
-          var unitShow = factionAllowed(unit.faction) && layerState.units[unitKey] !== false;
+                            cluster: cluster, unit: unit, groupKey: unit.groupKey });
+          var unitShow = factionAllowed(unit.faction)
+            && (!unit.groupKey || layerState.entityGroups[unit.groupKey] !== false)
+            && layerState.units[unitKey] !== false;
           if (cluster) { if (unitShow) cluster.addLayer(marker); }
           else if (unitShow) marker.addTo(map);
         }
@@ -2622,11 +2694,15 @@
         });
         trackLines.push(line);
         var firstPoint = pts[0] || {}, lastPoint = pts[pts.length - 1] || {};
+        var trackAttrs = lastPoint.attrs || firstPoint.attrs || track.attrs || [];
+        var trackGroupKey = track.groupKey || '';
+        var trackGroupLabel = track.groupLabel || trackGroupKey;
         var feat = {
           kind: 'track', name: track.name || '', faction: track.faction || '',
           category: track.category || '', missionId: track.missionId || '',
           strikeRadiusKm: track.strikeRadiusKm, reconRadiusKm: track.reconRadiusKm,
           props: lastPoint.props || firstPoint.props || {},
+          attrs: trackAttrs, groupKey: trackGroupKey, groupLabel: trackGroupLabel,
         };
         var timeRange = firstPoint.time && lastPoint.time
           ? '<br/>' + esc(firstPoint.time) + ' ～ ' + esc(lastPoint.time) : '';
@@ -2639,9 +2715,15 @@
         if (track.reconRadiusKm != null) {
           radiusInfo += '<br/>侦察半径：' + esc(track.reconRadiusKm) + '公里';
         }
+        var trackAttrRows = [];
+        appendAttrRows(trackAttrRows, trackAttrs, {});
+        var trackAttrInfo = trackAttrRows.map(function (row) {
+          return '<br/>' + esc(row[0]) + '：' + esc(row[1]);
+        }).join('');
         line.bindPopup('<b>' + esc(track.name || '航迹') + '</b>'
           + (track.faction ? '（' + esc(track.faction) + '）' : '')
-          + catInfo + missionInfo + radiusInfo + timeRange);
+          + (trackGroupLabel ? '<br/>实体组：' + esc(trackGroupLabel) : '')
+          + catInfo + missionInfo + radiusInfo + timeRange + trackAttrInfo);
         line.on('click', function () { clickFns.forEach(function (fn) { fn(feat); }); });
         line.addTo(map);
         featureLayers.push({ layer: line, feature: feat });
@@ -2700,18 +2782,25 @@
           fillColor: color, fillOpacity: 0.03,
         });
         var feat = { kind: 'circle', name: c.name || '', faction: c.faction || '',
-                     rangeType: c.rangeType || '', props: { radiusKm: c.radiusKm } };
+                     rangeType: c.rangeType || '', props: { radiusKm: c.radiusKm },
+                     attrs: c.attrs || [], groupKey: c.groupKey || '',
+                     groupLabel: c.groupLabel || '' };
+        var circleAttrRows = [];
+        appendAttrRows(circleAttrRows, c.attrs || [], {});
+        var circleAttrInfo = circleAttrRows.map(function (row) {
+          return '<br/>' + esc(row[0]) + '：' + esc(row[1]);
+        }).join('');
         circle.bindPopup('<b>' + esc(c.name || '范围') + '</b>'
           + (c.faction ? '（' + esc(c.faction) + '）' : '')
           + '<br/>' + esc(c.rangeType || (isRecon ? '侦察范围' : '打击范围'))
-          + '<br/>半径 ' + esc(c.radiusKm) + '公里');
+          + '<br/>半径 ' + esc(c.radiusKm) + '公里' + circleAttrInfo);
         circle.on('click', function () { clickFns.forEach(function (fn) { fn(feat); }); });
         circle.addTo(map);
         featureLayers.push({ layer: circle, feature: feat });
         var circleMeta = circleMetaOf(c);
         refs.circles.push({
           layer: circle, key: circleMeta.key, faction: c.faction || '',
-          isRecon: circleMeta.isRecon, data: c,
+          isRecon: circleMeta.isRecon, data: c, groupKey: c.groupKey || '',
         });
       });
 

@@ -13,6 +13,8 @@
       <span>数据表：<b>{{ dataset?.tableName || '-' }}</b></span>
       <span>字段：<b>{{ columns.length }}</b></span>
       <span>当前状态：<b>{{ validatedText }}</b></span>
+      <el-button size="small" type="primary" :loading="dsAiSuggesting || meaningSuggesting"
+                 @click="runAiSupplement">AI 补充注解</el-button>
       <el-tag v-if="structureError" type="warning" size="small">{{ structureError }}</el-tag>
     </div>
 
@@ -23,22 +25,26 @@
         <div class="ds-meta-card">
           <div class="ds-meta-head">
             <span class="ds-meta-title">数据集信息</span>
-            <span class="wf-hint">整表级 · 首次进入自动 AI 补充缺失项</span>
-            <el-button size="small" text type="primary" :loading="dsAiSuggesting"
-                       @click="autoSuggestDataset()">AI 补充</el-button>
+            <span class="wf-hint">整表级 · 点击顶部「AI 补充注解」补充缺失项</span>
           </div>
           <div class="ds-meta-row">
             <label class="ds-meta-label">描述</label>
             <el-input v-model="dsDescription" size="small" type="textarea" :rows="2"
-                      placeholder="这张表记录什么业务事实（如：红蓝双方飞机逐点航迹明细）" />
+                      :class="{ 'wf-ai-text': dsDescriptionAi }"
+                      placeholder="这张表记录什么业务事实（如：红蓝双方飞机逐点航迹明细）"
+                      @input="clearDsDescriptionAi" />
           </div>
           <div class="ds-meta-row ds-meta-grid">
             <label class="ds-meta-label">实体大类</label>
-            <el-select v-model="dsSemantic.entityKind" size="small" clearable placeholder="未设置">
+            <el-select v-model="dsSemantic.entityKind" size="small" clearable placeholder="未设置"
+                       :class="{ 'wf-ai-text': dsSemanticAi.entityKind }"
+                       @change="clearDsSemanticAi('entityKind')">
               <el-option v-for="e in ENTITY_KIND_OPTIONS" :key="e.value" :label="e.label" :value="e.value" />
             </el-select>
             <label class="ds-meta-label">默认符号</label>
-            <el-select v-model="dsSemantic.symbolDefault" size="small" clearable placeholder="默认">
+            <el-select v-model="dsSemantic.symbolDefault" size="small" clearable placeholder="默认"
+                       :class="{ 'wf-ai-text': dsSemanticAi.symbolDefault }"
+                       @change="clearDsSemanticAi('symbolDefault')">
               <el-option-group v-for="g in SYMBOL_GROUPS" :key="g.key" :label="g.label">
                 <el-option v-for="s in g.options" :key="s.value" :label="s.label" :value="s.value" />
               </el-option-group>
@@ -46,23 +52,31 @@
           </div>
           <div class="ds-meta-row ds-meta-grid">
             <label class="ds-meta-label">轨迹几何</label>
-            <el-select v-model="dsSemantic.pathSpec.mode" size="small" placeholder="不启用">
+            <el-select v-model="dsSemantic.pathSpec.mode" size="small" placeholder="不启用"
+                       :class="{ 'wf-ai-text': dsSemanticAi.pathSpecMode }"
+                       @change="clearDsSemanticAi('pathSpecMode')">
               <el-option v-for="m in PATH_MODE_OPTIONS" :key="m.value" :label="m.label" :value="m.value" />
             </el-select>
             <template v-if="dsSemantic.pathSpec.mode && dsSemantic.pathSpec.mode !== 'from_to'">
               <label class="ds-meta-label">几何列</label>
               <el-select v-model="dsSemantic.pathSpec.column" size="small" clearable filterable
-                         placeholder="含轨迹的 JSON/WKT/GeoJSON 列">
+                         :class="{ 'wf-ai-text': dsSemanticAi.pathSpecColumn }"
+                         placeholder="含轨迹的 JSON/WKT/GeoJSON 列"
+                         @change="clearDsSemanticAi('pathSpecColumn')">
                 <el-option v-for="c in columnNames" :key="c" :label="c" :value="c" />
               </el-select>
             </template>
             <template v-if="dsSemantic.pathSpec.mode === 'json_array'">
               <label class="ds-meta-label">经度键</label>
               <el-input v-model="dsSemantic.pathSpec.pointKeys.lng" size="small"
-                        placeholder="自动识别" style="width:120px" />
+                        :class="{ 'wf-ai-text': dsSemanticAi.pointKeyLng }"
+                        placeholder="自动识别" style="width:120px"
+                        @input="clearDsSemanticAi('pointKeyLng')" />
               <label class="ds-meta-label">纬度键</label>
               <el-input v-model="dsSemantic.pathSpec.pointKeys.lat" size="small"
-                        placeholder="自动识别" style="width:120px" />
+                        :class="{ 'wf-ai-text': dsSemanticAi.pointKeyLat }"
+                        placeholder="自动识别" style="width:120px"
+                        @input="clearDsSemanticAi('pointKeyLat')" />
             </template>
           </div>
           <div v-if="dsAiSuggesting" class="wf-hint">AI 正在补充数据集描述与语义…</div>
@@ -76,17 +90,14 @@
             <el-radio-button label="all">全部字段</el-radio-button>
             <el-radio-button label="focus">需关注</el-radio-button>
           </el-radio-group>
-          <el-button size="small" :loading="meaningSuggesting" @click="refreshMeanings">
-            AI 补充缺失含义/角色
-          </el-button>
-          <el-button size="small" :loading="loading" @click="loadStructure">刷新表结构</el-button>
+          <el-button size="small" :loading="loading" @click="loadStructure()">刷新表结构</el-button>
           <el-switch v-model="showAdvancedMapping" size="small" active-text="高级：值映射"
                      style="margin-left:auto" />
-          <span v-if="meaningSuggesting" class="wf-hint">AI 正在根据字段名、现有含义与真实取值补充缺失含义/角色…</span>
+          <span v-if="meaningSuggesting" class="wf-hint">AI 正在根据字段名、现有含义与真实取值补充缺失含义/角色/符号…</span>
           <span v-else-if="profileLoading" class="wf-hint">正在采样取值范围与数据示例…</span>
         </div>
         <el-table :data="visibleColumns" row-key="columnName" size="small" stripe max-height="470" class="wf-table">
-          <el-table-column label="原始字段" width="160">
+          <el-table-column label="原始字段" width="170">
             <template #default="{ row }">
               <div style="display:flex;align-items:center;gap:4px">
                 <span>{{ row.columnName }}</span>
@@ -97,71 +108,94 @@
               <div class="wf-hint">{{ row.comment }}</div>
             </template>
           </el-table-column>
-          <el-table-column prop="dataType" label="数据类型" width="110" />
-          <el-table-column label="取值范围" width="170">
+          <el-table-column prop="dataType" label="数据类型" width="100" />
+          <el-table-column label="取值范围" width="210">
             <template #default="{ row }">
               <el-input v-model="row.valueRange" size="small" placeholder="采样取值/可修改"
                         @input="onRangeInput(row)" />
             </template>
           </el-table-column>
-          <el-table-column label="数据示例" width="170">
+          <el-table-column label="数据示例" width="190">
             <template #default="{ row }">
               <el-input v-model="row.dataSample" size="small" placeholder="采样示例/可修改"
                         @input="onSampleInput(row)" />
             </template>
           </el-table-column>
-          <el-table-column label="备注（字段解释、适用符号等）" min-width="270">
+          <el-table-column label="字段解释" min-width="190">
             <template #default="{ row }">
-              <div class="wf-note-cell">
-                <el-input v-model="row.businessMeaning" size="small" placeholder="字段解释（AI / Excel / 人工）"
-                          @input="onMeaningInput(row)" />
-                <div class="wf-note-line">
-                  <el-select v-model="row.symbol" size="small" clearable placeholder="适用符号"
-                             style="width:128px" @change="onSymbolChange(row)">
-                    <el-option-group v-for="g in SYMBOL_GROUPS" :key="g.key" :label="g.label">
-                      <el-option v-for="s in g.options" :key="s.value" :label="s.label" :value="s.value" />
-                    </el-option-group>
-                  </el-select>
-                  <el-input v-model="row.annotation" size="small" placeholder="补充备注（可选）"
-                            @input="onRemarkInput(row)" />
-                </div>
-              </div>
+              <el-input v-model="row.businessMeaning" size="small" placeholder="字段解释（AI / Excel / 人工）"
+                        :class="{ 'wf-ai-text': row.meaningOrigin === 'ai' }"
+                        :title="row.meaningOrigin === 'ai' ? (row.aiReason || 'AI 依据未记录') : ''"
+                        @input="onMeaningInput(row)" />
             </template>
           </el-table-column>
-          <el-table-column v-if="showMappingColumn" label="值映射" width="90">
-            <template #default="{ row }">
-              <el-button v-if="isMappingCandidate(row)" size="small" text type="primary" @click="openMapping(row)">
-                编辑<template v-if="Object.keys(row.values).length">（{{ Object.keys(row.values).length }}）</template>
-              </el-button>
-              <span v-else class="wf-hint">不适用</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="身份" width="250">
+          <el-table-column label="身份" :width="identityColumnWidth">
             <template #default="{ row }">
               <div class="wf-identity-cell" :title="roleDesc(row.role)">
                 <el-select v-model="row.identity" size="small" clearable placeholder="未设置"
-                           style="width:92px" @change="onIdentityChange(row)">
+                           style="width:92px;flex:none" :class="{ 'wf-ai-text': row.roleOrigin === 'ai' }"
+                           :title="row.roleOrigin === 'ai' ? (row.aiReason || 'AI 依据未记录') : ''"
+                           @change="onIdentityChange(row)">
                   <el-option v-for="i in IDENTITY_OPTIONS" :key="i.value" :label="i.label" :value="i.value" />
                 </el-select>
                 <el-select v-if="identitySubtypes(row.identity).length" v-model="row.roleSubtype" size="small"
-                           placeholder="细分" style="width:92px" @change="onRoleSubtypeChange(row)">
+                           placeholder="细分" style="width:92px;flex:none"
+                           :class="{ 'wf-ai-text': row.roleOrigin === 'ai' }"
+                           :title="row.roleOrigin === 'ai' ? (row.aiReason || 'AI 依据未记录') : ''"
+                           @change="onRoleSubtypeChange(row)">
                   <el-option v-for="s in identitySubtypes(row.identity)" :key="s.role || 'none'"
                              :label="s.label" :value="s.role" />
                 </el-select>
                 <el-select v-if="row.role === 'radius'" v-model="row.radiusKind" size="small"
-                           clearable placeholder="圈类型" style="width:84px" @change="onRoleChange(row)">
+                           clearable placeholder="圈类型" style="width:84px;flex:none"
+                           :class="{ 'wf-ai-text': row.roleOrigin === 'ai' }"
+                           :title="row.roleOrigin === 'ai' ? (row.aiReason || 'AI 依据未记录') : ''"
+                           @change="onRoleChange(row)">
                   <el-option label="打击范围" value="strike" />
                   <el-option label="侦察范围" value="recon" />
                 </el-select>
+                <el-input v-if="isMultiRole(row.role)" v-model="row.qualifier" size="small"
+                          clearable placeholder="区分键(可选)" title="同一实体组归属键，如 killer/victim；不填按列名前缀推导"
+                          style="width:104px;flex:none" @input="onQualifierInput(row)" />
+                <el-input v-if="row.role" v-model="row.unit" size="small"
+                          clearable placeholder="单位" title="字段单位（如 m、km/h、deg），页面弹窗与表头会展示"
+                          style="width:68px;flex:none" @input="onUnitInput(row)" />
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="来源" width="86">
+          <el-table-column label="适用符号" width="150">
+            <template #default="{ row }">
+              <el-select v-model="row.symbol" size="small" clearable placeholder="适用符号"
+                         style="width:100%" :class="{ 'wf-ai-text': row.symbolOrigin === 'ai' }"
+                         :title="row.symbolOrigin === 'ai' ? (row.aiReason || 'AI 依据未记录') : ''"
+                         @change="onSymbolChange(row)">
+                <el-option-group v-for="g in SYMBOL_GROUPS" :key="g.key" :label="g.label">
+                  <el-option v-for="s in g.options" :key="s.value" :label="s.label" :value="s.value" />
+                </el-option-group>
+              </el-select>
+            </template>
+          </el-table-column>
+          <el-table-column label="来源" width="84">
             <template #default="{ row }">
               <el-tag size="small" effect="plain" :type="sourceTagType(rowSource(row))"
                       :title="rowSource(row) === 'ai' ? (row.aiReason || 'AI 依据未记录') : ''">
                 {{ sourceLabel(rowSource(row)) }}
               </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="补充备注" min-width="180">
+            <template #default="{ row }">
+              <el-input v-model="row.annotation" size="small" placeholder="补充备注（可选）"
+                        :class="{ 'wf-ai-text': row.remarkOrigin === 'ai' }"
+                        @input="onRemarkInput(row)" />
+            </template>
+          </el-table-column>
+          <el-table-column v-if="showMappingColumn" label="值映射" width="96">
+            <template #default="{ row }">
+              <el-button v-if="isMappingCandidate(row)" size="small" text type="primary" @click="openMapping(row)">
+                编辑<template v-if="Object.keys(row.values).length">（{{ Object.keys(row.values).length }}）</template>
+              </el-button>
+              <span v-else class="wf-hint">不适用</span>
             </template>
           </el-table-column>
         </el-table>
@@ -218,8 +252,8 @@
 
 <script setup lang="ts">
 // 数据集注解工作流：3 步（识别可跳过）→ 注解 → 校验保存。
-// 打开时不自动调用 AI；AI 建议只写入本地表单，不直接生效。
-import { computed, ref, watch } from 'vue'
+// 打开时不自动调用 AI；点击顶部「AI 补充注解」时只把建议写入本地表单，用户确认后点「应用」才生效。
+import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '@/services/api'
 import { SYMBOL_GROUPS, ENTITY_KIND_OPTIONS } from '@/utils/symbolCatalog'
@@ -246,12 +280,17 @@ const ROLE_OPTIONS = [
   { label: '度量', value: 'measure', desc: '数值度量：可聚合的指标值（如得分、数量、命中率）' },
   { label: '维度', value: 'dimension', desc: '分类维度：用于分组统计的枚举/文本列（如类型、区域）' },
   { label: '阵营', value: 'faction', desc: '阵营/归属列：敌我、合作方等互斥分组，用于配色与筛选条' },
-  { label: '状态', value: 'status', desc: '状态列：映射为正常/告警/故障等三态视觉角标' },
-  { label: '高度', value: 'altitude', desc: '高度列：态势整形时用于符号与信息展示' },
-  { label: '速度', value: 'speed', desc: '速度列：态势整形时用于符号与信息展示' },
-  { label: '航向', value: 'heading', desc: '航向角列：态势整形时用于符号朝向' },
+  { label: '状态', value: 'status', desc: '状态列：映射为正常/告警/故障等三态视觉角标；可多列标注并按区分键/列名前缀归属不同实体' },
+  { label: '高度', value: 'altitude', desc: '高度列：态势整形时用于符号与信息展示；可多列标注（如 KILLER_ALT/VICTIM_ALT），按区分键或列名前缀对应坐标组' },
+  { label: '速度', value: 'speed', desc: '速度列：态势整形时用于符号与信息展示；可多列标注，按区分键或列名前缀对应坐标组' },
+  { label: '航向', value: 'heading', desc: '航向角列：态势整形时用于符号朝向；可多列标注，按区分键或列名前缀对应坐标组' },
   { label: '轨迹几何', value: 'path', desc: '轨迹几何列：JSON 点数组 / WKT / GeoJSON 线，一行一条轨迹' },
 ]
+
+/** 区分键对所有已设置角色的字段开放（任意角色都可用 qualifier 归属实体组） */
+function isMultiRole(role: string): boolean {
+  return !!String(role || '').trim()
+}
 
 /**
  * 界面「身份」主选项（严格 7 项）及细分映射。
@@ -312,6 +351,9 @@ const ROLE_TO_IDENTITY: Record<string, string> = {
 
 const MAPPING_PRESETS = ['红方', '蓝方', '我方', '敌方', '中立', '未知']
 
+/** 允许 AI 建议适用符号的类型类角色（与后端 AnnotationDraftService 口径一致） */
+const SYMBOL_AI_ROLES = ['dimension', 'faction', 'status']
+
 /** 数据集级「轨迹几何」解析方式（一行一条轨迹） */
 const PATH_MODE_OPTIONS = [
   { label: '不启用', value: '' },
@@ -353,16 +395,24 @@ interface ColumnRow {
   role: string
   /** 半径类型（仅 role=radius）：strike / recon / 空 */
   radiusKind: string
+  /** 区分键（任意角色可填）：同类角色多列时用于区分归属，空则按列名前缀推导 */
+  qualifier: string
+  /** 字段单位（m/km/h/deg 等）：随注解保存并在页面弹窗/表头展示 */
+  unit: string
   symbol: string
   values: Record<string, string>
   synonyms: Record<string, string>
   rawSemantic: Record<string, any>
   rawSemanticText: string
+  /** 持久化还原的 provenance 原文（保留未知扩展键，便于无感回写） */
+  provenance: Record<string, any>
   dirty: boolean
   sampled: string[]
 }
 
 // ── 基础状态 ──
+/** 异步请求序号：切换数据集/关闭弹窗/刷新结构时递增，用于丢弃过期响应 */
+let requestSeq = 0
 const loading = ref(false)
 const structureError = ref('')
 const columns = ref<ColumnRow[]>([])
@@ -374,9 +424,13 @@ const dsSemantic = ref<any>({
   eventTimeColumn: '', geometry: { lngColumn: '', latColumn: '', radiusColumn: '' },
   pathSpec: { mode: '', column: '' },
 })
+/** 数据集语义各可见键的 AI 填充标记（key 为模板中使用的字段名） */
+const dsSemanticAi = reactive<Record<string, boolean>>({})
 /** 原始数据集语义：保存时保留表单未覆盖的键（如 valueStyles），避免被清掉 */
 const dsRawSemantic = ref<Record<string, any>>({})
 const dsAiSuggesting = ref(false)
+/** 数据集级 AI 填充标记：仅本次弹窗内用于橙色提示（未落库），人工改动后清除 */
+const dsDescriptionAi = ref(false)
 const columnNames = computed(() => columns.value.map((c) => c.columnName))
 const datasetTitle = computed(() => props.dataset?.name || props.dataset?.tableName || '')
 const databaseName = computed(() => {
@@ -431,6 +485,8 @@ function safeParse(raw: any): Record<string, any> {
 }
 
 function reset() {
+  // 作废所有在途请求，避免旧数据集的响应回写到新表单
+  requestSeq += 1
   loading.value = false
   structureError.value = ''
   columns.value = []
@@ -448,7 +504,19 @@ function reset() {
 }
 
 // ── 数据集级：描述 + 语义注解 ──
+/** 清除数据集描述的 AI 标记（用户手动编辑后恢复默认色） */
+function clearDsDescriptionAi() {
+  dsDescriptionAi.value = false
+}
+
+/** 清除数据集语义某一键的 AI 标记（用户手动改动后恢复默认色） */
+function clearDsSemanticAi(key: string) {
+  delete dsSemanticAi[key]
+}
+
 function initDatasetMeta() {
+  dsDescriptionAi.value = false
+  Object.keys(dsSemanticAi).forEach((key) => delete dsSemanticAi[key])
   dsDescription.value = String(props.dataset?.description || '')
   const parsed = safeParse(props.dataset?.semanticJson)
   dsRawSemantic.value = parsed
@@ -495,8 +563,14 @@ function applyDatasetSemantic(parsed: Record<string, any>) {
     if (!target) return ''
     return columnNames.value.find((c) => c.toLowerCase() === target) || ''
   }
-  if (!s.entityKind && parsed.entityKind) s.entityKind = String(parsed.entityKind)
-  if (!s.symbolDefault && parsed.symbolDefault) s.symbolDefault = String(parsed.symbolDefault)
+  if (!s.entityKind && parsed.entityKind) {
+    s.entityKind = String(parsed.entityKind)
+    dsSemanticAi.entityKind = true
+  }
+  if (!s.symbolDefault && parsed.symbolDefault) {
+    s.symbolDefault = String(parsed.symbolDefault)
+    dsSemanticAi.symbolDefault = true
+  }
   if (!s.eventTimeColumn) s.eventTimeColumn = resolveCol(parsed.eventTimeColumn)
   if (!s.trackGroupKey || !s.trackGroupKey.length) {
     if (Array.isArray(parsed.trackGroupKey)) {
@@ -513,10 +587,14 @@ function applyDatasetSemantic(parsed: Record<string, any>) {
     const known = PATH_MODE_OPTIONS.some((m) => m.value === String(ps.mode))
     if (known) {
       s.pathSpec.mode = String(ps.mode)
+      dsSemanticAi.pathSpecMode = true
       s.pathSpec.column = resolveCol(ps.column)
+      if (s.pathSpec.column) dsSemanticAi.pathSpecColumn = true
       const keys = ps.pointKeys && typeof ps.pointKeys === 'object' ? ps.pointKeys : {}
       s.pathSpec.pointKeys.lng = String(keys.lng || '')
+      if (s.pathSpec.pointKeys.lng) dsSemanticAi.pointKeyLng = true
       s.pathSpec.pointKeys.lat = String(keys.lat || '')
+      if (s.pathSpec.pointKeys.lat) dsSemanticAi.pointKeyLat = true
     }
   }
 }
@@ -559,75 +637,95 @@ function buildDatasetSemantic(): Record<string, any> {
   return out
 }
 
-/** 首次进入/手动：AI 补充缺失的数据集描述与语义（只填空，不覆盖） */
-async function autoSuggestDataset() {
+/** 手动 AI 补充的数据集级部分：只填空，不覆盖已有值；返回是否有字段被补充。 */
+async function autoSuggestDataset(token: number) {
   const id = props.dataset?.id
-  if (!id) return
+  if (!id) return false
+  const stale = () => token !== requestSeq || props.dataset?.id !== id
   const needDesc = !dsDescription.value.trim()
   const needSem = !hasDatasetSemantic()
-  if (!needDesc && !needSem) return
+  if (!needDesc && !needSem) return false
   dsAiSuggesting.value = true
+  let changed = false
   try {
     const res: any = await api.post(`/admin/dataset/${id}/dataset-suggest`, {}, { timeout: 120000 })
+    if (stale()) return false
     if (res?.success) {
-      if (needDesc && res.description) dsDescription.value = String(res.description)
-      if (needSem && res.semanticJson) applyDatasetSemantic(safeParse(res.semanticJson))
+      if (needDesc && res.description) {
+        dsDescription.value = String(res.description)
+        dsDescriptionAi.value = true
+        changed = true
+      }
+      if (needSem && res.semanticJson) {
+        applyDatasetSemantic(safeParse(res.semanticJson))
+        changed = true
+      }
     } else if (res?.message) {
       console.warn('[annotation] 数据集级 AI 建议跳过：', res.message)
     }
   } catch (e: any) {
     console.warn('[annotation] 数据集级 AI 建议失败：', e?.serverMessage || e?.message)
   } finally {
-    dsAiSuggesting.value = false
+    if (!stale()) dsAiSuggesting.value = false
   }
+  return changed
 }
 
-// ── 初始化：加载结构 + 已生效注解 + 待审草稿（不调用 AI）──
+// ── 初始化：加载结构 + 已生效注解（不自动调用 AI）──
 async function init() {
   reset()
   if (!props.dataset?.id) return
   initDatasetMeta()
-  await loadStructure()
-  void autoSuggestDataset()
+  await loadStructure(++requestSeq)
 }
 
-async function loadStructure() {
-  if (!props.dataset?.id) return
+async function loadStructure(presetToken?: number) {
+  const id = props.dataset?.id
+  if (!id) return
+  const myToken = presetToken ?? ++requestSeq
+  const stale = () => myToken !== requestSeq || props.dataset?.id !== id
   loading.value = true
   structureError.value = ''
   try {
-    const res = await api.get(`/admin/dataset/${props.dataset.id}/structure`)
-    if (res?.success && Array.isArray(res.columns) && res.columns.length) {
-      columns.value = res.columns.map((c: any) => toColumnRow(c))
-    } else {
-      structureError.value = res?.message || '未能读取表结构，请检查数据库连接'
+    try {
+      const res = await api.get(`/admin/dataset/${id}/structure`)
+      if (stale()) return
+      if (res?.success && Array.isArray(res.columns) && res.columns.length) {
+        columns.value = res.columns.map((c: any) => toColumnRow(c))
+      } else {
+        structureError.value = res?.message || '未能读取表结构，请检查数据库连接'
+        columns.value = []
+      }
+    } catch (e: any) {
+      if (stale()) return
+      structureError.value = e?.response?.data?.message || e?.serverMessage || '读取表结构失败'
       columns.value = []
     }
-  } catch (e: any) {
-    structureError.value = e?.response?.data?.message || e?.serverMessage || '读取表结构失败'
-    columns.value = []
-  } finally {
     // 已生效字段注解回填（即使结构读取失败也尝试）
     try {
-      const fa = await api.get(`/admin/dataset/${props.dataset.id}/fields`)
+      const fa = await api.get(`/admin/dataset/${id}/fields`)
+      if (stale()) return
       applyFields(fa?.fields || [])
     } catch { /* 字段注解加载失败不阻断 */ }
     // Excel 翻译兜底展示（只填空，不覆盖人工注解）
-    await loadExcelTranslations()
-    loading.value = false
-    // 后台补充列画像（取值范围/数据示例）与缺失含义：不 await，避免宽表打开被卡住
-    void loadColumnProfiles()
-    void autoSuggestMeanings(false)
+    await loadExcelTranslations(myToken)
+  } finally {
+    if (!stale()) loading.value = false
   }
+  if (stale()) return
+  // 列画像（取值范围/数据示例）后台加载，不阻塞表格与保存
+  void loadColumnProfiles(myToken)
 }
 
 /** 加载列画像：只填空白的取值范围/数据示例，不覆盖人工已修改的值。 */
-async function loadColumnProfiles() {
+async function loadColumnProfiles(token: number) {
   const id = props.dataset?.id
   if (!id) return
+  const stale = () => token !== requestSeq || props.dataset?.id !== id
   profileLoading.value = true
   try {
     const res: any = await api.get(`/admin/dataset/${id}/column-profile`, { timeout: 120000 })
+    if (stale()) return
     if (res?.success && res.profiles && typeof res.profiles === 'object') {
       const profiles = res.profiles as Record<string, any>
       const lowerMap = new Map<string, any>()
@@ -642,7 +740,7 @@ async function loadColumnProfiles() {
           col.rangeOrigin = ''
         }
         if (!col.sampleCustom) {
-          col.dataSample = samples.join('、')
+          col.dataSample = samples.slice(0, 3).join('、')
           col.sampleOrigin = ''
         }
       })
@@ -650,18 +748,20 @@ async function loadColumnProfiles() {
   } catch {
     // 列画像采样失败不阻断注解流程
   } finally {
-    profileLoading.value = false
+    if (!stale()) profileLoading.value = false
   }
 }
 
 /** 读取 Excel 导入的字段翻译，只回填当前含义为空的列，来源标记为 excel。 */
-async function loadExcelTranslations() {
+async function loadExcelTranslations(token: number) {
   const ds = props.dataset
   if (!ds?.id || !ds?.databaseId || !ds?.tableName) return
+  const id = ds.id
   try {
     const res: any = await api.get('/admin/annotation/translation/list', {
       params: { databaseId: ds.databaseId, tableName: ds.tableName },
     })
+    if (token !== requestSeq || props.dataset?.id !== id) return
     const items = Array.isArray(res?.items) ? res.items : []
     const mapping = new Map<string, string>()
     items.forEach((item: any) => {
@@ -674,7 +774,7 @@ async function loadExcelTranslations() {
       if (text && !col.businessMeaning.trim()) {
         col.businessMeaning = text
         col.meaningSource = 'excel'
-        col.meaningOrigin = 'manual'
+        col.meaningOrigin = 'excel'
       }
     })
   } catch {
@@ -683,25 +783,30 @@ async function loadExcelTranslations() {
 }
 
 /**
- * 让 AI 根据"字段名 + 数据类型 + 现有含义 + 真实取值"补充缺失含义与缺失角色。
+ * 手动点击「AI 补充注解」的一部分：根据“字段名 + 数据类型 + 现有含义 + 真实取值”
+ * 补充缺失含义与缺失角色。
  *
- * 只填充当前含义/角色为空的列，人工/Excel 已有值不覆盖；已有含义但缺角色的列
- * 也会提交给 AI，由现有含义辅助其判断角色。失败只记控制台，不打扰用户。
+ * 只填充当前含义/角色为空的列，人工/Excel 已有值不覆盖；用户显式选择的“其它/无身份”
+ * 不再提交角色补充；返回是否有字段被补充。
  */
-async function autoSuggestMeanings(force = false) {
+async function autoSuggestMeanings(force: boolean, token: number) {
   const id = props.dataset?.id
-  if (!id) return
-  // 缺含义或缺角色都参与补充：前者同时补含义与角色，后者仅补角色
+  if (!id) return false
+  const stale = () => token !== requestSeq || props.dataset?.id !== id
+  // 缺含义、缺角色/身份，或类型类角色缺适用符号时才参与补充
   const targets = columns.value
-    .filter((col) => !col.businessMeaning.trim() || !col.role)
+    .filter((col) => !col.businessMeaning.trim() || (!col.role && !col.identity)
+      || (SYMBOL_AI_ROLES.includes(col.role) && !col.symbol))
     .map((col) => col.columnName)
-  if (!targets.length) return
+  if (!targets.length) return false
   meaningSuggesting.value = true
+  let changed = false
   try {
     const res: any = await api.post(`/admin/dataset/${id}/meaning-suggest`, {
       columns: targets,
       force,
     }, { timeout: 120000 })
+    if (stale()) return false
     if (res?.success && Array.isArray(res.items)) {
       const byName = new Map<string, any>()
       res.items.forEach((item: any) => {
@@ -716,38 +821,56 @@ async function autoSuggestMeanings(force = false) {
           col.meaningOrigin = 'ai'
           col.aiReason = String(item.reason || '')
           col.dirty = true
+          changed = true
         }
-        // 角色只补空值：人工/已保存的角色优先级更高
-        if (item.role && !col.role) {
+        // 角色只补空值：人工/已保存的角色与显式“其它”身份优先级更高
+        if (item.role && !col.role && !col.identity) {
           col.role = String(item.role)
           col.roleOrigin = 'ai'
           applyRoleToIdentity(col)
           // 已有含义的列由含义辅助判断角色，记录依据便于人工审核
           if (!col.aiReason && item.reason) col.aiReason = String(item.reason)
           col.dirty = true
+          changed = true
+        }
+        // 适用符号只补空值，且仅类型/阵营/状态类角色接受（后端已按符号注册表白名单校验）
+        if (item.symbol && !col.symbol && SYMBOL_AI_ROLES.includes(col.role)) {
+          col.symbol = String(item.symbol)
+          col.symbolOrigin = 'ai'
+          if (!col.aiReason && item.reason) col.aiReason = String(item.reason)
+          col.dirty = true
+          changed = true
         }
       })
-      autoSuggested.value = true
+      autoSuggested.value = changed
       meaningHint.value = ''
     } else if (res?.message) {
       meaningHint.value = res.message
       console.warn('[annotation] AI 含义补充跳过：', res.message)
     }
   } catch (e: any) {
-    meaningHint.value = 'AI 含义补充失败：' + (e?.serverMessage || e?.message || '网络异常')
+    if (!stale()) meaningHint.value = 'AI 含义补充失败：' + (e?.serverMessage || e?.message || '网络异常')
     console.warn('[annotation] AI 含义补充失败：', e?.serverMessage || e?.message)
   } finally {
-    meaningSuggesting.value = false
+    if (!stale()) meaningSuggesting.value = false
   }
+  return changed
 }
 
-/** 手动触发：忽略缓存重新补充缺失含义/角色。 */
-async function refreshMeanings() {
-  await autoSuggestMeanings(true)
-  if (autoSuggested.value) {
-    ElMessage.success('已补充缺失含义/角色')
+/** 手动点击顶部「AI 补充注解」：同时补充缺失的数据集描述/语义与字段含义/身份，只填空不覆盖。 */
+async function runAiSupplement() {
+  const id = props.dataset?.id
+  if (!id) return
+  const token = requestSeq
+  const [dsChanged, fieldsChanged] = await Promise.all([
+    autoSuggestDataset(token),
+    autoSuggestMeanings(true, token),
+  ])
+  if (token !== requestSeq || props.dataset?.id !== id) return
+  if (dsChanged || fieldsChanged) {
+    ElMessage.success('已补充缺失的数据集信息与字段注解，请检查后点击「应用」保存')
   } else {
-    ElMessage.info('没有可补充的字段，或 AI 未返回建议')
+    ElMessage.info('没有可补充的项，或 AI 未返回建议')
   }
 }
 
@@ -783,6 +906,17 @@ function onRoleChange(row: any) {
   row.roleOrigin = row.role ? 'manual' : ''
   // 半径类型只对 role=radius 有意义，切走时清空，避免残留脏数据
   if (row.role !== 'radius') row.radiusKind = ''
+  if (!isMultiRole(row.role)) row.qualifier = ''
+  row.dirty = true
+}
+
+function onQualifierInput(row: any) {
+  row.roleOrigin = row.role ? 'manual' : ''
+  row.dirty = true
+}
+
+function onUnitInput(row: any) {
+  row.roleOrigin = row.role ? 'manual' : ''
   row.dirty = true
 }
 
@@ -794,6 +928,7 @@ function onIdentityChange(row: any) {
     row.roleSubtype = ''
     row.role = ''
     row.radiusKind = ''
+    row.qualifier = ''
     row.roleOrigin = 'manual'
     row.dirty = true
     return
@@ -806,6 +941,7 @@ function onIdentityChange(row: any) {
     row.role = option.role || ''
   }
   if (row.role !== 'radius') row.radiusKind = ''
+  if (!isMultiRole(row.role)) row.qualifier = ''
   row.roleOrigin = 'manual'
   row.dirty = true
 }
@@ -814,6 +950,7 @@ function onIdentityChange(row: any) {
 function onRoleSubtypeChange(row: any) {
   row.role = row.roleSubtype === 'none' ? '' : String(row.roleSubtype || '')
   if (row.role !== 'radius') row.radiusKind = ''
+  if (!isMultiRole(row.role)) row.qualifier = ''
   row.roleOrigin = row.identity ? 'manual' : ''
   row.dirty = true
 }
@@ -841,14 +978,44 @@ function applyRoleToIdentity(row: any, persistedIdentity = '') {
   }
 }
 
+/** 归一化单元格来源：仅接受 ai / manual / excel / 空。 */
+function normalizeOrigin(value: any): string {
+  const raw = String(value || '').trim().toLowerCase()
+  return raw === 'ai' || raw === 'manual' || raw === 'excel' ? raw : ''
+}
+
+/** 组装单元格级来源 JSON（持久化到 provenance_json）。 */
+function buildProvenance(row: ColumnRow): string {
+  const prov: Record<string, string> = { ...row.provenance }
+  const fields: Array<[string, string]> = [
+    ['meaning', normalizeOrigin(row.meaningOrigin)],
+    ['role', normalizeOrigin(row.roleOrigin)],
+    ['symbol', normalizeOrigin(row.symbolOrigin)],
+    ['remark', normalizeOrigin(row.remarkOrigin)],
+    ['mapping', normalizeOrigin(row.mappingOrigin)],
+    ['range', normalizeOrigin(row.rangeOrigin)],
+    ['sample', normalizeOrigin(row.sampleOrigin)],
+  ]
+  fields.forEach(([key, value]) => {
+    if (value) prov[key] = value
+    else delete prov[key]
+  })
+  if (row.aiReason) prov.aiReason = row.aiReason
+  else delete prov.aiReason
+  return Object.keys(prov).length ? JSON.stringify(prov) : ''
+}
+
 /** 汇总字段行来源：任一单元格 AI → ai；存在人工/Excel→人工；否则未标注。 */
 function rowSource(row: any): string {
   const origins = [row.meaningOrigin, row.roleOrigin, row.symbolOrigin, row.remarkOrigin,
-    row.mappingOrigin, row.rangeOrigin, row.sampleOrigin]
+    row.mappingOrigin, row.rangeOrigin, row.sampleOrigin].map(normalizeOrigin)
   if (origins.includes('ai')) return 'ai'
-  if (origins.includes('manual')) return 'manual'
-  if (row.meaningSource === 'ai') return 'ai'
-  if (row.meaningSource === 'manual' || row.meaningSource === 'excel') return 'manual'
+  if (origins.includes('manual') || origins.includes('excel')) return 'manual'
+  // 兼容未保存过 provenance 的旧行：退回 meaningSource 判断
+  if (!Object.keys(row.provenance || {}).length) {
+    if (row.meaningSource === 'ai') return 'ai'
+    if (row.meaningSource === 'manual' || row.meaningSource === 'excel') return 'manual'
+  }
   return ''
 }
 
@@ -897,11 +1064,14 @@ function toColumnRow(c: any): ColumnRow {
     roleSubtype: '',
     role: '',
     radiusKind: '',
+    qualifier: '',
+    unit: '',
     symbol: '',
     values: {},
     synonyms: {},
     rawSemantic: {},
     rawSemanticText: '',
+    provenance: {},
     dirty: false,
     sampled: [],
   }
@@ -915,29 +1085,48 @@ function applyFields(fields: any[]) {
     col.annotation = fa.annotation || ''
     col.businessMeaning = fa.businessMeaning || ''
     col.meaningSource = fa.meaningSource || ''
-    // 历史来源为空时保持“未标注”，不因字段已有内容而误显示为人工
-    col.meaningOrigin = col.meaningSource === 'ai' ? 'ai'
-      : (col.meaningSource === 'manual' || col.meaningSource === 'excel' ? 'manual' : '')
-    col.roleOrigin = ''
-    col.symbolOrigin = ''
-    col.remarkOrigin = ''
-    col.mappingOrigin = ''
     col.dataCategory = fa.dataCategory || ''
     col.valueRange = String(fa.valueRange || '')
     col.dataSample = String(fa.dataSample || '')
     col.rangeCustom = !!col.valueRange.trim()
     col.sampleCustom = !!col.dataSample.trim()
-    col.rangeOrigin = col.rangeCustom ? 'manual' : ''
-    col.sampleOrigin = col.sampleCustom ? 'manual' : ''
+    const provText = String(fa.provenanceJson || '').trim()
+    col.provenance = safeParse(provText)
+    const hasProv = !!provText && Object.keys(col.provenance).length > 0
+    if (hasProv) {
+      // 单元格级来源持久化：重新打开后仍能区分 AI / 人工 / Excel 分别填了哪一格
+      col.meaningOrigin = normalizeOrigin(col.provenance.meaning)
+      col.roleOrigin = normalizeOrigin(col.provenance.role)
+      col.symbolOrigin = normalizeOrigin(col.provenance.symbol)
+      col.remarkOrigin = normalizeOrigin(col.provenance.remark)
+      col.mappingOrigin = normalizeOrigin(col.provenance.mapping)
+      col.rangeOrigin = normalizeOrigin(col.provenance.range)
+      col.sampleOrigin = normalizeOrigin(col.provenance.sample)
+      if (col.rangeCustom && !col.rangeOrigin) col.rangeOrigin = 'manual'
+      if (col.sampleCustom && !col.sampleOrigin) col.sampleOrigin = 'manual'
+      col.aiReason = String(col.provenance.aiReason || '')
+    } else {
+      // 历史数据无 provenance：按旧 meaningSource 还原，其余保持未标注
+      col.meaningOrigin = normalizeOrigin(col.meaningSource)
+      col.roleOrigin = ''
+      col.symbolOrigin = ''
+      col.remarkOrigin = ''
+      col.mappingOrigin = ''
+      col.rangeOrigin = col.rangeCustom ? 'manual' : ''
+      col.sampleOrigin = col.sampleCustom ? 'manual' : ''
+      col.aiReason = ''
+    }
     const parsed = safeParse(fa.semanticJson)
     col.rawSemantic = parsed
     col.rawSemanticText = fa.semanticJson || ''
     col.role = String(parsed.role || '')
     col.radiusKind = String(parsed.radiusKind || '')
+    col.qualifier = String(parsed.qualifier || '')
     applyRoleToIdentity(col, String(parsed.identity || ''))
     col.symbol = String(parsed.symbol || '')
-    // 单位不再单独维护：历史注解里的单位迁移进备注（单位不是每个字段都有）
-    const unitText = String(parsed.unit || '').trim()
+    // 单位保留在语义注解中（页面可用），同时兼容旧数据把单位补齐到备注展示
+    col.unit = String(parsed.unit || '').trim()
+    const unitText = col.unit
     if (unitText && !col.annotation.includes(unitText)) {
       col.annotation = col.annotation ? `${col.annotation}；单位：${unitText}` : `单位：${unitText}`
     }
@@ -972,8 +1161,25 @@ const visibleColumns = computed(() => {
     // 需关注：缺含义、已有机器语义、或存在告警
     return !c.businessMeaning.trim() || c.role || c.symbol
       || Object.keys(c.values).length || Object.keys(c.synonyms).length
-      || c.dirty || c.sampled.length || columnWarnings(c).length
+      || c.dirty || columnWarnings(c).length
   })
+})
+
+/**
+ * 身份列宽：按全部行中实际出现的角色附属控件动态计算，
+ * 默认只有身份下拉；出现细分/圈类型/区分键/单位时按需加宽，避免固定宽度浪费或布局被挤压。
+ */
+const identityColumnWidth = computed(() => {
+  let max = 92
+  for (const row of columns.value) {
+    let width = 92
+    if (identitySubtypes(row.identity).length) width += 4 + 92
+    if (row.role === 'radius') width += 4 + 84
+    if (isMultiRole(row.role)) width += 4 + 104
+    if (row.role) width += 4 + 68
+    if (width > max) max = width
+  }
+  return max + 26
 })
 
 function containsAny(text: string, words: string[]): boolean {
@@ -1038,12 +1244,16 @@ function applyMapping() {
 
 // ── 语义组装与差异 ──
 function buildFieldSemanticSnapshot(row: ColumnRow): string {
-  const known = ['role', 'identity', 'radiusKind', 'symbol', 'unit', 'values', 'synonyms']
+  const known = ['role', 'identity', 'radiusKind', 'qualifier', 'symbol', 'unit', 'values', 'synonyms']
   const out: Record<string, any> = { ...row.rawSemantic }
   known.forEach((key) => delete out[key])
   if (row.identity) out.identity = row.identity
   if (row.role) out.role = row.role
   if (row.role === 'radius' && row.radiusKind) out.radiusKind = row.radiusKind
+  if (row.role && String(row.qualifier || '').trim()) {
+    out.qualifier = String(row.qualifier).trim()
+  }
+  if (String(row.unit || '').trim()) out.unit = String(row.unit).trim()
   if (row.symbol) out.symbol = row.symbol
   if (Object.keys(row.values).length) out.values = { ...row.values }
   if (Object.keys(row.synonyms).length) out.synonyms = { ...row.synonyms }
@@ -1068,6 +1278,7 @@ async function saveAll() {
         dataCategory: row.dataCategory || '',
         valueRange: row.rangeCustom ? String(row.valueRange || '') : '',
         dataSample: row.sampleCustom ? String(row.dataSample || '') : '',
+        provenanceJson: buildProvenance(row),
         semanticJson: buildFieldSemanticSnapshot(row),
       }))
       await api.post(`/admin/dataset/${props.dataset.id}/fields`, payload)
@@ -1166,19 +1377,6 @@ watch(() => props.modelValue, (value) => {
 .wf-table {
   width: 100%;
 }
-.wf-note-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.wf-note-line {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.wf-note-line > :deep(.el-input) {
-  flex: 1;
-}
 .wf-identity-cell {
   display: flex;
   align-items: center;
@@ -1219,6 +1417,13 @@ watch(() => props.modelValue, (value) => {
 .wf-warn {
   color: #d97706;
   font-size: 12px;
+}
+/* AI 补充的注解用橙色与人工内容区分（人工改动后 origin 变为 manual，自动恢复默认色）；校验错误仍为红色 */
+.wf-ai-text :deep(.el-input__inner),
+.wf-ai-text :deep(.el-textarea__inner),
+.wf-ai-text :deep(.el-select__selected-item),
+.wf-ai-text :deep(.el-select__placeholder) {
+  color: #d97706;
 }
 .wf-json {
   margin-top: 8px;

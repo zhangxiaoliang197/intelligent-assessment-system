@@ -622,5 +622,35 @@ class KeyFieldSelectionTest(unittest.TestCase):
         self.assertEqual(["O1"], [track["id"] for track in geo["tracks"]])
 
 
+class MultiInstanceAttrTest(unittest.TestCase):
+    """同类属性多列：高度按坐标组前缀绑定到攻击方/被攻击方点。"""
+
+    def test_altitude_binds_to_coord_group(self):
+        cols = ["KILLER_LNG", "KILLER_LAT", "KILLER_ALT",
+                "VICTIM_LNG", "VICTIM_LAT", "VICTIM_ALT"]
+        spec = _spec("kill_event", {
+            "KILLER_LNG": ("decimal", "攻击方经度", {"role": "lng"}),
+            "KILLER_LAT": ("decimal", "攻击方纬度", {"role": "lat"}),
+            "VICTIM_LNG": ("decimal", "被攻击方经度", {"role": "lng"}),
+            "VICTIM_LAT": ("decimal", "被攻击方纬度", {"role": "lat"}),
+            "KILLER_ALT": ("int", "攻击方高度", {"role": "altitude"}),
+            "VICTIM_ALT": ("int", "被攻击方高度", {"role": "altitude"}),
+        }, {"entityKind": "event"})
+        resolver = FieldResolver(spec, cols, "kill_event")
+        rows = [{
+            "KILLER_LNG": 120.0, "KILLER_LAT": 30.0, "KILLER_ALT": 8000,
+            "VICTIM_LNG": 121.0, "VICTIM_LAT": 31.0, "VICTIM_ALT": 5000,
+        }]
+        result = researcher.build_geo_features(
+            rows, cols, "points", table_name="kill_event", resolver=resolver)
+        units = {u["groupKey"]: u for u in result["units"]}
+        self.assertEqual(units["killer"]["alt"], 8000)
+        self.assertEqual(units["victim"]["alt"], 5000)
+        self.assertEqual(units["killer"]["groupLabel"], "攻击方")
+        self.assertEqual(units["victim"]["groupLabel"], "被攻击方")
+        # 原始列都保留在 props（未匹配也丢不了数据）
+        self.assertEqual(units["killer"]["props"]["VICTIM_ALT"], 5000)
+
+
 if __name__ == "__main__":
     unittest.main()
