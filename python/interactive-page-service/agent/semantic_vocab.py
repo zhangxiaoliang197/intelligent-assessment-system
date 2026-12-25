@@ -38,6 +38,38 @@ FIELD_ROLES = (
     "dimension", "faction", "status", "altitude", "speed", "heading", "path",
 )
 
+# 事件家族：eventKind → 中文类型名与默认图形符号
+# 与 semantic-schema.json 的 symbolMeta.eventLabel、page-kit.js 的 EVENT_FAMILIES 保持一致，
+# 避免图例叫“探测事件”、弹窗却显示“打击事件”的口径分裂。
+EVENT_FAMILIES = {
+    "detect": {"label": "探测事件", "shape": "radar"},
+    "recon": {"label": "侦察事件", "shape": "magnifier"},
+    "strike": {"label": "打击事件", "shape": "boom"},
+    "damage": {"label": "毁伤事件", "shape": "cross"},
+    "warning": {"label": "告警事件", "shape": "warning"},
+    "jamming": {"label": "干扰事件", "shape": "jamming"},
+    "cyber": {"label": "网络事件", "shape": "cyber"},
+    "generic": {"label": "事件", "shape": "boom"},
+}
+
+# 事件符号键 → 事件家族（注解 symbol/symbolDefault 命中时优先使用）
+EVENT_SYMBOL_FAMILIES = {
+    "radar": "detect",
+    "magnifier": "recon",
+    "boom": "strike",
+    "cross": "damage",
+    "warning": "warning",
+    "jamming": "jamming",
+    "cyber": "cyber",
+}
+
+# 旧事件 unitKind → 事件家族（兼容历史页面与显式旧注解）
+EVENT_KIND_FAMILIES = {
+    "event_strike": "strike",
+    "event_damage": "damage",
+    "event_recon": "recon",
+}
+
 # 半径类型（与 fieldSemantic.radiusKind.enum 一致）
 RADIUS_KINDS = ("strike", "recon")
 

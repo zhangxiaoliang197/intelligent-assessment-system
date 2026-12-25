@@ -290,6 +290,111 @@ def _caliber_declares_ratio(scope_tables: list[Any], label: str, question: str) 
     return False
 
 
+# ── 规则 C：整数除法检测（比率/百分比表达式整除会截断小数导致结果恒为 0） ──
+
+# 显式转换为小数类型的 CAST 目标类型集合
+_DECIMAL_CAST_TYPES = {"DECIMAL", "NUMERIC", "DOUBLE", "FLOAT", "REAL", "NUMBER", "BIGDECIMAL"}
+
+
+def _has_decimal_literal(node: Any) -> bool:
+    """判断表达式中是否存在小数字面量（如 100.0）；解析异常时保守返回 True 放行。"""
+    try:
+        for lit in node.find_all(exp.Literal):
+            if not bool(getattr(lit, "is_string", True)) and "." in str(lit.this or ""):
+                return True
+    except Exception:  # noqa: BLE001
+        return True
+    return False
+
+
+def _has_decimal_cast(node: Any) -> bool:
+    """判断表达式中是否存在 CAST 到小数类型的显式转换。"""
+    try:
+        for cast in node.find_all(exp.Cast):
+            to_type = cast.args.get("to")
+            type_name = str(getattr(getattr(to_type, "this", None), "name", "") or "").upper()
+            if type_name in _DECIMAL_CAST_TYPES:
+                return True
+        for cast in node.find_all(exp.TryCast):
+            to_type = cast.args.get("to")
+            type_name = str(getattr(getattr(to_type, "this", None), "name", "") or "").upper()
+            if type_name in _DECIMAL_CAST_TYPES:
+                return True
+    except Exception:  # noqa: BLE001
+        return True
+    return False
+
+
+def _integer_percent_multiplier(node: Any) -> int:
+    """提取投影表达式中的整数倍率（100/1000 等），用于识别 x/y*100 这类百分比写法；无则返回 0。"""
+    try:
+        multiplier = 0
+        for lit in node.find_all(exp.Literal):
+            if bool(getattr(lit, "is_string", True)):
+                continue
+            text = str(lit.this or "").strip()
+            if text.isdigit():
+                multiplier = max(multiplier, int(text))
+        return multiplier
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _check_scope_integer_division(
+    scope: Any,
+    question: str,
+    issues: list[dict[str, Any]],
+    seen: set[tuple[str, str, str, str]],
+) -> None:
+    """对单个作用域的 SELECT 投影执行整数除法风险检测。
+
+    达梦/MySQL 等数据库对「整数 ÷ 整数」执行整除，比率表达式若先除后乘整数 100，
+    结果会被截断为 0。仅在百分比语境（别名/问题命中比率关键词，或存在整数倍率
+    100 及以上）且表达式无小数字面量、无小数 CAST 时才拦截，保证精度。
+    """
+    selects = list(getattr(getattr(scope, "expression", None), "selects", None) or [])
+    for sel in selects:
+        try:
+            body = getattr(sel, "this", None)
+            if body is None or isinstance(body, exp.Star):
+                continue
+            division = _find_division(body)
+            if division is None or not isinstance(division, exp.Div):
+                continue
+            alias = str(getattr(sel, "alias", "") or "").strip()
+            percent_context = (
+                (bool(alias) and metric_guard.is_bounded_ratio_column(alias, question))
+                or metric_guard.is_bounded_ratio_text(question)
+            )
+            if not percent_context and _integer_percent_multiplier(body) < 100:
+                continue
+            if _has_decimal_literal(body) or _has_decimal_cast(body):
+                continue
+            # 含 AVG 的除法按小数返回，跳过避免误报
+            operands = _ratio_operands(body)
+            if operands is not None:
+                _num, _den, num_info, den_info = operands
+                if num_info.get("agg") == "AVG" or den_info.get("agg") == "AVG":
+                    continue
+            expr_preview = division.sql()[:180]
+            label = alias or question[:20] or "（未命名列）"
+            _add_issue(
+                issues, seen, code="RATIO_INTEGER_DIVISION",
+                column=label,
+                message=(
+                    f"比率列「{label}」的表达式 {expr_preview} 属于「整数 ÷ 整数」的整除写法，"
+                    "达梦/MySQL 等数据库会直接截断小数，导致结果恒为 0；"
+                    "请先把分子乘以 100.0（必须带小数点）再除以分母，例如 "
+                    "SUM(QTY) * 100.0 / NULLIF(PLAN_QTY, 0)，"
+                    "或对分子、分母显式 CAST 为 DECIMAL/DOUBLE 后再相除。"
+                ),
+                suggestion="分子 * 100.0 / 分母",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("整数除法检测异常已跳过: %s", exc)
+            continue
+
+
 def _check_scope_ratio_metrics(
     scope: Any,
     sources: dict[str, dict[str, Any]],
@@ -440,8 +545,15 @@ def validate_sql_against_schema(
 
     for scope in scopes:
         # 1) 收集当前作用域的来源表/子查询
+        # 只取当前查询实际 FROM/JOIN 的来源：sqlglot 的 scope.sources 还包含前面已定义、
+        # 但本查询并未引用的 CTE，会把它们误当成查询表并触发同名列歧义误报
+        scope_sources = getattr(scope, "selected_sources", None)
+        if scope_sources is None:
+            scope_sources = scope.sources or {}
         sources: dict[str, dict[str, Any]] = {}
-        for alias, source in (scope.sources or {}).items():
+        for alias, selected in scope_sources.items():
+            # selected_sources 的值为 (引用节点, 来源)，兼容直接传入来源的旧结构
+            source = selected[1] if isinstance(selected, tuple) else selected
             if isinstance(source, exp.Table):
                 raw_name = str(source.name or "").strip()
                 table_schema = ds.find_table_schema(index, raw_name)
@@ -548,11 +660,18 @@ def validate_sql_against_schema(
                             str(getattr(src.get("table"), "table_name", "") or alias)
                             for alias, src in matched_sources
                         ]
+                        # 指明所在 CTE，便于定位和自动修复；主查询不额外加前缀
+                        parent = getattr(getattr(scope, "expression", None), "parent", None)
+                        where = (
+                            f"CTE {parent.alias} 中"
+                            if isinstance(parent, exp.CTE) and getattr(parent, "alias", "")
+                            else ""
+                        )
                         _add_issue(
                             issues, seen, code="AMBIGUOUS_COLUMN",
                             column=col_name, table=",".join(owners),
                             message=(
-                                f"列 {col_name} 在多个查询表中都存在（{'、'.join(owners)}），"
+                                f"{where}列 {col_name} 在多个查询表中都存在（{'、'.join(owners)}），"
                                 f"请使用表别名限定，例如 <别名>.{col_name}"
                             ),
                         )
@@ -598,12 +717,16 @@ def validate_sql_against_schema(
                 logger.debug("列校验异常已跳过: %s", exc)
                 continue
 
-        # 2.5) 比率指标口径校验：数量合计/记录条数量纲与完成度分母语义
+        # 2.5) 比率指标口径校验：数量合计/记录条数量纲、完成度分母语义与整数除法风险
         if bool(getattr(topic_config, "TOPIC_METRIC_GUARD_ENABLED", True)):
             try:
                 _check_scope_ratio_metrics(scope, sources, tables, question, issues, seen)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("比率口径校验异常已跳过: %s", exc)
+            try:
+                _check_scope_integer_division(scope, question, issues, seen)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("整数除法检测异常已跳过: %s", exc)
 
     # 3) 比较常量值域校验（仅低基数列 + 字面量等值/IN）
     if check_values:

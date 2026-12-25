@@ -2,7 +2,11 @@
  * 文件定位：专题地图页每个图层的独立图例生成工具。
  * 作用：仅根据单个图层的通用要素数据（geoPoints/routes/areas/circles）生成图例项，
  *       不读取其它图层、不硬编码业务字段或固定表名，供 GeoMap 图层模式展示每层自己的图例。
+ *       点位图例按符号类别（飞机/舰船/基地设施等）聚合，替代逐点罗列；
+ *       仅当该层存在轨迹线时才按轨迹分组罗列（此时逐组图例才有意义）。
  */
+
+import { matchPointSymbol, symbolCategory, FALLBACK_POINT_CATEGORY } from './situationShapes'
 
 export type LayerLegendKind = 'point' | 'route' | 'area' | 'circle'
 
@@ -10,6 +14,8 @@ export interface LayerLegendItem {
   kind: LayerLegendKind
   label: string
   count: number
+  /** 该类点位的代表符号（象形图标渲染用）；无符号命中时为空串 */
+  symbol?: string
 }
 
 export interface LayerLegendResult {
@@ -45,8 +51,23 @@ function countByNames(values: any[]): Array<{ label: string; count: number }> {
 }
 
 /**
+ * 计算单个点位的图例类别名（GeoMap 类别显隐过滤与 buildLayerLegend 必须共用同一判定）：
+ * - 图层存在轨迹线时，点位归属轨迹分组，按 routeName 归类；
+ * - 否则按符号类别聚合（飞机/舰船/基地设施等），无符号命中回落 routeName 或通用点位。
+ */
+export function pointLegendCategory(point: any, hasRoutes: boolean): string {
+  if (hasRoutes) {
+    return String(point?.routeName || '').trim() || FALLBACK_POINT_CATEGORY
+  }
+  const symbol = matchPointSymbol(point)
+  if (symbol) return symbolCategory(symbol)
+  return String(point?.routeName || '').trim() || FALLBACK_POINT_CATEGORY
+}
+
+/**
  * 为单个图层生成图例项：
- * - 点位：优先按 routeName 分组，无分组时合并为「点位」总数；
+ * - 点位：该层存在轨迹线时按轨迹分组罗列（逐组图例有意义）；
+ *         否则按符号类别聚合（飞机 ×N、舰船 ×M……），避免逐点展开撑爆面板；
  * - 轨迹/区域/圆形区域：按各自 name 列出，缺失名称时归并为类型汇总。
  */
 export function buildLayerLegend(
@@ -65,14 +86,22 @@ export function buildLayerLegend(
   const all: LayerLegendItem[] = []
 
   if (points.length) {
-    const groups = countByNames(points.map(p => p?.routeName))
-    if (groups.length > 1) {
-      groups.forEach(group => all.push({ kind: 'point', label: group.label, count: group.count }))
-    } else if (groups.length === 1) {
-      all.push({ kind: 'point', label: groups[0].label, count: groups[0].count })
-    } else {
-      all.push({ kind: 'point', label: '点位', count: points.length })
+    const hasRoutes = routes.length > 0
+    // 按图例类别聚合计数；代表符号取该类别首个命中符号，供图例象形图标渲染
+    const buckets = new Map<string, { count: number; symbol: string }>()
+    for (const p of points) {
+      const label = pointLegendCategory(p, hasRoutes)
+      const symbol = hasRoutes ? '' : matchPointSymbol(p)
+      const entry = buckets.get(label) || { count: 0, symbol: '' }
+      entry.count += 1
+      if (!entry.symbol && symbol) entry.symbol = symbol
+      buckets.set(label, entry)
     }
+    buckets.forEach((value, label) => {
+      const item: LayerLegendItem = { kind: 'point', label, count: value.count }
+      if (value.symbol) item.symbol = value.symbol
+      all.push(item)
+    })
   }
 
   if (routes.length) {

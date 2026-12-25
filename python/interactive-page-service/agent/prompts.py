@@ -419,11 +419,13 @@ RUNTIME_API_GUIDE = """
       // 飞机/基地/雷达/导弹/目标/设施/事件等象形符号并生成图例；未知类型自动用圆点兜底）
       // 数据源注解可额外给出（三者均为可选，缺省时运行时按类型自动推断，页面直接透传即可）：
       //   symbol      象形符号注册表键（运行时优先使用）
-      //   factionColor 该阵营的规范色 #rrggbb（运行时优先用于符号/航迹/范围圈配色）
+      //   factionColor 该阵营的规范色 #rrggbb（运行时用于符号外环、航迹线、范围圈配色）
       //   statusKey   状态规范键 destroyed|miss|critical|heavy|light（运行时据此画角标/叉）
+      // 事件类要素可带 eventKind（detect/recon/strike/damage/warning/jamming/cyber/generic），
+      //   无原始类型列时 type 已回填中文事件名（如“探测事件”）；地图按事件家族自动取符号/颜色
       units:   [{lng, lat, name, unitKind:'aircraft'|'base'|'threat'|'target'|'facility'
-                       |'event_strike'|'event_damage'|'event_recon'|'other',
-                 faction:'蓝方'|'红方'|'', type, status, time, props:{...},
+                       |'event'|'event_strike'|'event_damage'|'event_recon'|'other',
+                 eventKind?, faction:'蓝方'|'红方'|'', type, status, time, props:{...},
                  symbol?, factionColor?, statusKey?,
                  alt?, speed?, heading?,
                  groupKey?, groupLabel?, groupColor?,
@@ -449,11 +451,17 @@ RUNTIME_API_GUIDE = """
       // 用户要求页面内手动切换时可用该字段或按 groupKey 过滤 geoFeatures 后再传）
       // 页面时间轴联动（新契约）：data.timeline 存在时传 timeline:true，
       // 地图订阅 SitTimeline 的统一时钟，播放条由页面时间轴提供（不要同时传 playback）
-      timeline: true
+      timeline: true,
+      clusterPoints: false   // 可选：默认不聚合（全部单独显示）；仅显式 true 才聚合
     }
     （兼容旧页面的 playback 配置仍可用，但新页面不要再使用；详见"三、SitTimeline"）
     多数据集上图：遍历 data.datasets，把各 ds.geoFeatures 的 units/tracks/circles 分别 concat 后传入；
     同一数据集 geoFeatures.units 不存在时回退使用 points。
+    **散点时序的自动回放**：服务端已对"注解声明实体键（trackGroupKey）+ 时间列"且
+    坐标随时间变化的移动实体自动输出为 tracks（舰船/地面实体同样适用，符号按
+    unitKind 取象形符号）；坐标恒定的重复记录已按实体去重保留最新一条；事件类点位
+    （unitKind=event 或 event_*）随页面时间轴按事件时刻显隐。页面直接透传 geoFeatures 即可，无需自行
+    按时间过滤或去重，也不要假设所有点位常显。
     返回 mapApi：
       mapApi.on('featureClick', function(f){ /* f={kind:'unit'|'track'|'circle', name, faction, props,
                                                   attrs?, groupKey?, groupLabel?} */ });
@@ -462,10 +470,18 @@ RUNTIME_API_GUIDE = """
       mapApi.playback.play() / pause() / toggle() / seek(0~1) / reset();
       mapApi.playback.on(function(s){ /* s={index,total,ratio,time,playing} */ });
     坐标一律用 WGS84 经纬度（数据集里的原始坐标），运行时按底图自动转换。
-    **图例即图层开关**：运行时按上图要素自动生成"图层 / 图例"面板，支持逐架飞机的
-    飞机图标/航迹线/侦察圈/打击圈/侦察扫掠带/打击扫掠带，以及全局航迹线、扫掠区域、
-    侦察/打击范围圈、单位分组与静态范围圈的独立开关（默认全部显示）；
-    当要素带 groupKey/groupLabel 时，图例还会自动生成「实体组」批量开关（可整组显示/隐藏）；
+    **图例与单位控制**：
+    - 地图默认不聚合，全部单位单独显示（仅显式传 clusterPoints:true 才聚合）；
+    - 图例按“符号 + 类型”聚合（同类型一行、带数量），勾选即批量显隐该类型下全部单位/航迹；
+      另保留"航迹线/侦察范围圈/打击范围圈/侦察扫掠带/打击扫掠带"批量开关、实体组开关与静态范围圈开关；
+    - 地图配色由运行时统一解析：**颜色只表达阵营（红/蓝，注解 factionColor 优先），
+      类型通过象形符号/形状区分**（如港口→锚、机场→跑道、雷达→雷达、驱逐舰/护卫舰等各自符号）；
+      groupColor 仅多实体组时作为兜底区分色，页面不要自行给地图点位写死颜色；
+    - 点击地图上的单位/事件点/移动中的实体图标，运行时会弹出"信息 + 控制按钮"
+      （显示该单位 / 航迹线 / 侦察范围圈 / 打击范围圈 / 侦察扫掠带 / 打击扫掠带）；
+      页面**不要用 alert()/confirm() 展示单位信息**，也不要自绘弹窗、图例或控制条；
+    - 默认只显示符号：航迹线/范围圈/扫掠默认隐藏，可在单位弹窗或图例批量开关中开启；
+    - 当要素带 groupKey/groupLabel 时，图例还会自动生成「实体组」批量开关（可整组显示/隐藏）；
     页面**不要自绘图例**，也不要重复添加控件。
     弹窗/表格展示属性时，使用 feature.attrs（中文标签/单位/规范值）或 semanticView.fields，
     不得自行用英文列名或编造中文含义。
@@ -485,6 +501,11 @@ RUNTIME_API_GUIDE = """
     播放/暂停、进度拖动、完整时间标签、重置由宿主浮层渲染
     （固定在窗口底部、不随页面滚动移动、常驻展开），通过消息驱动同一个时钟；
     回放为固定 1 秒/帧的逐帧显示，每帧对齐一条真实采样时刻，不做插值，不提供倍速。
+    时钟默认定位到最新时刻（滑块停在最右侧），"重置"也回到最新时刻；
+    点"播放"时从第一帧开始逐帧回放。
+    多日航迹页面会走"日内叠加"：data.timeline.dayNormalized 为 true 时，各架次按
+    "当日时刻"叠加到同一虚拟日轴上展示（时间标签只有 HH:MM，不含日期），运行时
+    地图自动按日内时刻对齐航迹点；页面文案不要写"按日期/跨天播放"之类的描述。
     页面禁止自绘按钮、滑块、进度条，也不要额外创建第二个播放条。
     当前时刻变化时通过 SitBus 广播 'timeline:tick'（s={index,total,ratio,time,t,playing}）。
     组件联动：
@@ -537,8 +558,9 @@ PAGE_SYSTEM_HEADER = """
    【归属/阵营颜色自动映射（数据存在归属值时生效）】图表系列名称含"红方""蓝方"时，
    运行时会自动将"红方"渲染为红色(#dc2626)、"蓝方"渲染为蓝色(#1d4ed8)，无需在 spec 中指定 color；
    series 顺序可任意，颜色不随顺序变化；
-   地图航迹的 faction 字段同样自动上色；**数据项自带 factionColor 时以它为准**（数据源注解
-   已算出规范色，直接透传即可，不要自行覆盖）；其它系列按专业配色自动分配；
+   地图符号由运行时按阵营自动配色（红方红、蓝方蓝），类型由象形符号区分：航迹线/范围圈与 faction 字段同样自动上色；
+   **数据项自带 factionColor 时以它为准**（数据源注解已算出规范色，直接透传即可，不要自行覆盖）；
+   其它系列按专业配色自动分配；
 2. 版式：先判断 data.mapAvailable 与「页面规划」sections 中是否存在 kind="map" 区块，
    据此在下面两套互斥版式中选择；不得混用：
    【有地图版式】页头 → KPI 行 → 主区（左图表 / 右地图）→ 明细表 → 结论，分「单屏区」与「平铺区」：
@@ -669,7 +691,7 @@ def _geo_features_view(geo: Dict[str, Any]) -> Dict[str, Any]:
         "unitCount": len(units),
         "circles": (geo.get("circles") or [])[:8],
         "note": "运行时 geoFeatures 为全量数据（tracks 含全部 points、units 含全部点），此处为结构样例；"
-                "要素可带 groupKey/groupLabel/groupColor 与 attrs（注解属性中文标签/单位/规范值）。",
+                "要素可带 groupKey/groupLabel/groupColor、事件类可带 eventKind 与 attrs（注解属性中文标签/单位/规范值）。",
     }
 
 
@@ -701,8 +723,12 @@ def _bundle_view(bundle: Dict[str, Any], sample_rows: int) -> Dict[str, Any]:
             "firstBuckets": buckets[:3],
             "lastBuckets": buckets[-2:],
             "note": "运行时 data.timeline.buckets 为完整刻度；页面用 SitTimeline.render 建轴，"
-                    "地图传 timeline:true，时序图表传 timeline 配置",
+                    "地图传 timeline:true，时序图表传 timeline 配置；"
+                    "dayNormalized 为 true 时表示跨日航迹已按日内时刻叠加（虚拟日轴）",
         }
+        if timeline.get("dayNormalized"):
+            view["timeline"]["dayNormalized"] = True
+            view["timeline"]["baseDate"] = timeline.get("baseDate")
     for ds in bundle.get("datasets", []):
         rows = ds.get("rows", []) or []
         geo_features = ds.get("geoFeatures")

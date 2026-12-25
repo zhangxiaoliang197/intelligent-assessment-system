@@ -87,9 +87,18 @@
                   v-for="item in layer.legend.items"
                   :key="`${item.kind}-${item.label}`"
                   class="geo-layer-legend-item"
-                  :title="item.label"
+                  :class="{ 'is-category': item.kind === 'point', 'is-off': item.kind === 'point' && isCategoryHidden(layer.id, item.label) }"
+                  :title="item.kind === 'point' ? `${item.label} ${item.count}（点击显示/隐藏该类）` : item.label"
+                  @click="item.kind === 'point' && toggleCategory(layer.id, item.label)"
                 >
+                  <!-- 象形符号类别项：彩色圆底 + SVG 图形，与地图标记同构 -->
                   <span
+                    v-if="item.symbol"
+                    class="geo-legend-symbol"
+                    v-html="symbolIconHtml(item.symbol, layer.color, 18)"
+                  ></span>
+                  <span
+                    v-else
                     class="geo-legend-icon"
                     :class="`is-${item.kind}`"
                     :style="legendIconStyle(layer.color, item.kind)"
@@ -182,7 +191,9 @@ import { type GeoRoute, type GeoArea } from '@/utils/geoAnnotation'
 import { type CircleArea } from '@/utils/mapAnnotationParser'
 import { cnLabel } from '@/utils/mapAnnotationParser'
 import { type MapLayerConfig, loadMapLayersConfig } from '@/utils/mapTileConfig'
-import { buildLayerLegend } from '@/utils/mapLayerLegend'
+import { buildLayerLegend, pointLegendCategory } from '@/utils/mapLayerLegend'
+// 象形符号注册表：沿用态势页面符号设计（飞机/舰船/基地等），供点位渲染与类别图例复用
+import { matchPointSymbol, symbolIconHtml } from '@/utils/situationShapes'
 
 interface GeoMapLayer {
   id?: string
@@ -265,6 +276,28 @@ const legendExpanded = ref(props.legendDefaultExpanded)
 const hiddenLayers = ref<Set<string>>(new Set())
 const layerLegendCollapsed = ref<Record<string, boolean>>({})
 const LAYER_FALLBACK_COLORS = ['#2563eb', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4']
+// ── 类别显隐控制：图例点击按符号类别（飞机/舰船/基地设施等）切换该类点位显隐 ──
+const hiddenCategories = ref<Set<string>>(new Set())
+// 象形符号标记阈值：超过后全部回落圆点（divIcon 每个 Point 创建 DOM，数量过大卡顿）
+const SYMBOL_MARKER_MAX = 300
+
+function categoryKey(layerId: string, label: string): string {
+  return `${layerId}::${label}`
+}
+
+function isCategoryHidden(layerId: string, label: string): boolean {
+  return hiddenCategories.value.has(categoryKey(layerId, label))
+}
+
+/** 图例点击切换类别显隐，并重绘点位（保留当前视野不触发 fit） */
+function toggleCategory(layerId: string, label: string) {
+  const key = categoryKey(layerId, label)
+  const next = new Set(hiddenCategories.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  hiddenCategories.value = next
+  if (map) addMarkers(false)
+}
 
 const hasLayers = computed(() => Array.isArray(props.layers) && props.layers.length > 0)
 
@@ -348,12 +381,16 @@ const mapPoints = computed<GeoPoint[]>(() => {
   const out: GeoPoint[] = []
   for (const layer of layerList.value) {
     if (!layer.visible) continue
+    const hasRoutes = layer.routes.length > 0
     for (const p of layer.points) {
       // 图层色优先于名称哈希色，保留点自身显式颜色
       out.push({
         ...p,
         color: (p as any).color || layer.color || undefined,
         layerName: layer.name,
+        // 图层 id 与图例类别随点下发：类别显隐按「图层::类别」键隔离，过滤与图例共用同一判定
+        _layerId: layer.id,
+        _category: pointLegendCategory(p, hasRoutes),
       } as GeoPoint)
     }
   }
@@ -891,13 +928,62 @@ function clusterEnabled(pointCount: number): boolean {
   return pointCount > LABEL_SKIP_THRESHOLD // 兼容旧产物（无 density 字段）
 }
 
+/** 构造聚合图标：按子点主导符号渲染象形图标 + 数量角标；无符号子点时用数字聚合圆 */
+function buildClusterIcon(cluster: any): L.DivIcon {
+  const children: any[] = typeof cluster?.getAllChildMarkers === 'function' ? cluster.getAllChildMarkers() : []
+  const total = Number(typeof cluster?.getChildCount === 'function' ? cluster.getChildCount() : children.length) || children.length
+  const counts = new Map<string, { count: number; color: string }>()
+  for (const child of children) {
+    const symbol = String(child?.__symbol || '')
+    if (!symbol) continue
+    const entry = counts.get(symbol) || { count: 0, color: String(child?.__color || '#2563eb') }
+    entry.count += 1
+    counts.set(symbol, entry)
+  }
+  if (counts.size) {
+    let bestSymbol = ''
+    let bestColor = '#2563eb'
+    let bestCount = -1
+    counts.forEach((value, symbol) => {
+      if (value.count > bestCount) {
+        bestCount = value.count
+        bestSymbol = symbol
+        bestColor = value.color
+      }
+    })
+    const iconSize = total >= 100 ? 34 : total >= 10 ? 30 : 26
+    const box = iconSize + 10
+    return L.divIcon({
+      className: 'geo-sym-cluster',
+      html: `<div class="geo-cluster-symbol">${symbolIconHtml(bestSymbol, bestColor, iconSize)}<span class="geo-cluster-count">${total}</span></div>`,
+      iconSize: [box, box],
+      iconAnchor: [box / 2, box / 2],
+    })
+  }
+  const size = total >= 100 ? 40 : total >= 10 ? 34 : 28
+  return L.divIcon({
+    className: 'geo-sym-cluster',
+    html: `<div class="geo-cluster-plain" style="width:${size}px;height:${size}px">${total}</div>`,
+    iconSize: [size, size],
+    iconAnchor: [size / 2, size / 2],
+  })
+}
+
 function addMarkers(fit = true) {
   if (!map) return
   clearMarkers()
 
-  const visiblePoints = mapPoints.value.filter((p) => !hiddenGroups.value.has(pointGroupKey(p)))
+  const visiblePoints = mapPoints.value.filter((p) => {
+    if (hiddenGroups.value.has(pointGroupKey(p))) return false
+    // 类别显隐：图例点选隐藏的符号类别（按图层隔离）不再渲染
+    const layerId = String((p as any)._layerId || '')
+    const category = String((p as any)._category || '')
+    return !layerId || !category || !hiddenCategories.value.has(categoryKey(layerId, category))
+  })
   const useCluster = clusterEnabled(visiblePoints.length)
   const skipLabels = visiblePoints.length > LABEL_SKIP_THRESHOLD || useCluster
+  // 象形符号：聚合模式下由聚合图标承载主导符号，不额外限制；非聚合模式超出阈值回落圆点
+  const useSymbols = useCluster || visiblePoints.length <= SYMBOL_MARKER_MAX
 
   // 聚合模式：创建 markerClusterGroup（chunkedLoading 防卡顿；点击聚合点自动缩放展开）
   if (useCluster) {
@@ -906,6 +992,8 @@ function addMarkers(fit = true) {
       maxClusterRadius: 60,
       showCoverageOnHover: false,
       zoomToBoundsOnClick: true,
+      // 聚合图标沿用子点主导的象形符号（飞机/舰船/基地等），无符号时回落数字聚合圆
+      iconCreateFunction: (cluster: any) => buildClusterIcon(cluster),
     }).addTo(map!)
   }
 
@@ -954,19 +1042,37 @@ function addMarkers(fit = true) {
       // 同路线使用同一颜色（基于 routeName），不同路线颜色不同
       const color = safeColor((p as any).color, getColorByName(p.routeName || p.name))
 
-      const circle = L.circleMarker([offsetLat, offsetLng], {
-        radius: safeNumber((p as any).radius, n > 1 ? 6 : 8, 3, 36),
-        fillColor: color,
-        color: '#fff',
-        weight: 2,
-        opacity: 1,
-        fillOpacity: safeNumber((p as any).fillOpacity, 0.9, 0.05, 1),
-      })
+      // 象形符号标记：命中符号注册表时用彩色圆底 + SVG 图形（沿用态势页面符号设计），
+      // 未命中或点位量超限时回落圆点 circleMarker
+      const symbol = useSymbols ? matchPointSymbol(p) : ''
+      let pointLayer: L.CircleMarker | L.Marker
+      if (symbol) {
+        pointLayer = L.marker([offsetLat, offsetLng], {
+          icon: L.divIcon({
+            className: 'geo-sym-marker',
+            html: symbolIconHtml(symbol, color, 22),
+            iconSize: [22, 22],
+            iconAnchor: [11, 11],
+          }),
+        })
+        // 聚合图标据此统计子点的主导符号与颜色
+        ;(pointLayer as any).__symbol = symbol
+        ;(pointLayer as any).__color = color
+      } else {
+        pointLayer = L.circleMarker([offsetLat, offsetLng], {
+          radius: safeNumber((p as any).radius, n > 1 ? 6 : 8, 3, 36),
+          fillColor: color,
+          color: '#fff',
+          weight: 2,
+          opacity: 1,
+          fillOpacity: safeNumber((p as any).fillOpacity, 0.9, 0.05, 1),
+        })
+      }
       // 聚合模式：标点交给 clusterGroup 管理；否则直接加图
       if (clusterGroup) {
-        clusterGroup.addLayer(circle)
+        clusterGroup.addLayer(pointLayer)
       } else {
-        circle.addTo(map!)
+        pointLayer.addTo(map!)
       }
 
       // 构建弹窗内容：基础信息 + 动态属性（中文化）
@@ -986,10 +1092,14 @@ function addMarkers(fit = true) {
       }
       tooltip += `<br/><small style="color:#999">${escapeHtml(p.raw)}</small>`
 
-      circle.bindPopup(tooltip)
-      circle.on('mouseover', () => { circle.openPopup() })
-      circle.on('click', () => { emit('marker-click', { point: p, layerId: (p as any)._layerId }) })
-      circleMarkers.push(circle)
+      pointLayer.bindPopup(tooltip)
+      pointLayer.on('mouseover', () => { pointLayer.openPopup() })
+      pointLayer.on('click', () => { emit('marker-click', { point: p, layerId: (p as any)._layerId }) })
+      if (symbol) {
+        markers.push(pointLayer as L.Marker)
+      } else {
+        circleMarkers.push(pointLayer as L.CircleMarker)
+      }
 
       // DOM 标签 marker 在大量标点时跳过（每个 divIcon 创建 DOM 元素，数千个会卡死浏览器）
       if (!skipLabels) {
@@ -1252,6 +1362,9 @@ watch(() => props.layers, () => {
   const ids = new Set((props.layers || []).map((layer, idx) => String(layer.id || layer.name || `layer-${idx}`)))
   const kept = new Set([...hiddenLayers.value].filter(id => ids.has(id)))
   if (kept.size !== hiddenLayers.value.size) hiddenLayers.value = kept
+  // 同步清理已删图层的类别显隐状态，避免键泄漏影响后续同 id 图层
+  const keptCategories = new Set([...hiddenCategories.value].filter(key => ids.has(String(key).split('::')[0])))
+  if (keptCategories.size !== hiddenCategories.value.size) hiddenCategories.value = keptCategories
   const nextCollapsed: Record<string, boolean> = {}
   Object.keys(layerLegendCollapsed.value).forEach(id => {
     if (ids.has(id)) nextCollapsed[id] = layerLegendCollapsed.value[id]
@@ -1553,6 +1666,32 @@ onUnmounted(() => {
   min-width: 0;
   font-size: 11.5px;
   color: #5b6b7f;
+}
+/* 类别图例项可点击切换显隐，悬停给出可交互提示 */
+.geo-layer-legend-item.is-category {
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 1px 2px;
+  transition: background 0.12s;
+}
+.geo-layer-legend-item.is-category:hover {
+  background: #eef6ff;
+}
+/* 已隐藏的类别：整体降透明度并加删除线，一眼可辨当前关闭项 */
+.geo-layer-legend-item.is-off {
+  opacity: 0.42;
+  text-decoration: line-through;
+}
+/* 图例内的象形符号容器：承载彩色圆底 + SVG 图形 */
+.geo-legend-symbol {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.geo-legend-symbol :deep(.sit-symbol) {
+  width: 16px !important;
+  height: 16px !important;
 }
 .geo-layer-legend-label {
   flex: 1;
@@ -1878,5 +2017,67 @@ onUnmounted(() => {
 
 .geo-name-cancel-btn:hover {
   background: #e0e0e0;
+}
+
+/* ── 专题地图象形符号标记（非 scoped，Leaflet divIcon 渲染在组件 DOM 外）── */
+.geo-sym-marker {
+  background: transparent;
+  border: none;
+}
+.sit-symbol {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1.5px solid #fff;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.28);
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.sit-symbol > svg {
+  width: 78%;
+  height: 78%;
+  display: block;
+}
+
+/* ── 聚合图标：子点主导象形符号 + 数量角标（非 scoped，Leaflet divIcon 渲染在组件 DOM 外）── */
+.geo-sym-cluster {
+  background: transparent;
+  border: none;
+}
+.geo-cluster-symbol {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.geo-cluster-count {
+  position: absolute;
+  right: -6px;
+  top: -6px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: #1e3a8a;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.35);
+}
+.geo-cluster-plain {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(37, 99, 235, 0.78);
+  border: 2px solid #fff;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.25);
+  box-sizing: border-box;
 }
 </style>

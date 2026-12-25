@@ -90,6 +90,30 @@ class SemanticViewTest(unittest.TestCase):
             [g["key"] for g in semantic_view.resolve_groups(view, ["被攻击方"])], ["victim"])
         self.assertEqual(len(semantic_view.resolve_groups(view, None)), 2)
 
+    def test_multi_groups_have_distinct_colors(self):
+        """多实体组才分配组色，且各组颜色互不相同。"""
+        view = semantic_view.build_semantic_view(_schema())
+        colors = [g["color"] for g in view["groups"]]
+        self.assertTrue(all(colors))
+        self.assertEqual(len(set(colors)), len(colors))
+
+    def test_single_group_has_no_group_color(self):
+        """单坐标组不写 groupColor，避免压过阵营色/类型色导致整页同色。"""
+        import json
+        schema = {
+            "datasetId": "ds_single", "tableName": "single_point",
+            "semanticJson": "{}",
+            "fields": [
+                {"column": "lon", "type": "decimal", "businessMeaning": "经度",
+                 "semanticJson": json.dumps({"role": "lng"})},
+                {"column": "lat", "type": "decimal", "businessMeaning": "纬度",
+                 "semanticJson": json.dumps({"role": "lat"})},
+            ],
+        }
+        view = semantic_view.build_semantic_view(schema)
+        self.assertEqual(len(view["groups"]), 1)
+        self.assertEqual(view["groups"][0]["color"], "")
+
 
 class GroupFilterTest(unittest.TestCase):
 

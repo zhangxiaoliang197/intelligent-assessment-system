@@ -95,6 +95,127 @@ class TimelineBuilderTest(unittest.TestCase):
         self.assertLessEqual(30 * 86400 / step, 600)
 
 
+class DayOverlayTimelineTest(unittest.TestCase):
+    """跨多日纯航迹：日内叠加虚拟日时间轴（dayNormalized）。"""
+
+    @staticmethod
+    def _tracks():
+        return [
+            {"points": [{"time": "2026-12-17 09:00:00"},
+                        {"time": "2026-12-17 09:02:00"},
+                        {"time": "2026-12-17 10:00:00"}]},
+            {"points": [{"time": "2026-12-18 09:00:00"},
+                        {"time": "2026-12-18 09:02:00"},
+                        {"time": "2026-12-18 15:00:00"}]},
+        ]
+
+    def test_multi_day_tracks_use_day_overlay(self):
+        timeline = build_page_timeline([{
+            "mode": "detail",
+            "geoFeatures": {"tracks": self._tracks(), "units": [], "points": []},
+        }])
+        self.assertIsNotNone(timeline)
+        self.assertTrue(timeline["dayNormalized"])
+        self.assertEqual(timeline["baseDate"], "2026-12-17")
+        self.assertEqual(timeline["sources"], {"geo": True, "timeseries": False})
+        # 日内跨度 6 小时，桶数上限 600 帧 → 最细 1 分钟档
+        self.assertEqual(timeline["bucketSeconds"], 60)
+        buckets = timeline["buckets"]
+        self.assertEqual(buckets[0]["t"], "2026-12-17 09:00:00")
+        # label 只显示日内时刻（不含日期）
+        self.assertEqual(buckets[0]["label"], "09:00")
+        self.assertEqual(len(buckets[-1]["label"]), 5)
+        # 末尾补帧覆盖最晚航迹点（15:00 整点对齐，末桶即 15:00）
+        self.assertEqual(buckets[-1]["t"], "2026-12-17 15:00:00")
+        self.assertLessEqual(len(buckets), 600)
+
+    def test_day_overlay_coarsens_to_bucket_cap(self):
+        # 多日 + 短时架次（每条仅 5 分钟），日内跨度覆盖 00:00 ~ 20:00（20 小时）
+        tracks = []
+        for day in ("2026-12-17", "2026-12-18", "2026-12-19"):
+            for start in ("00:00:00", "10:00:00", "20:00:00"):
+                tracks.append({"points": [{"time": f"{day} {start}"},
+                                          {"time": f"{day} {start[:6]}05:00"}]})
+        timeline = build_page_timeline([{
+            "mode": "detail",
+            "geoFeatures": {"tracks": tracks, "units": [], "points": []},
+        }])
+        self.assertIsNotNone(timeline)
+        self.assertTrue(timeline["dayNormalized"])
+        # 日内跨度 20 小时：1/2 分钟档都会超过 600 帧，收敛到 3 分钟档
+        self.assertEqual(timeline["bucketSeconds"], 180)
+        self.assertLessEqual(len(timeline["buckets"]), 600)
+
+    def test_continuous_multi_day_tracks_keep_real_axis(self):
+        # 持续在场实体（舰船）：每实体时间窗接近总跨度，不得日内叠加，保持真实日期轴
+        def series(day_rows):
+            return [{"time": t} for t in day_rows]
+
+        track_a = series([f"2026-12-{d:02d} {h:02d}:00:00"
+                          for d in range(17, 24) for h in (0, 6, 12, 18)])
+        track_b = series([f"2026-12-{d:02d} {h:02d}:30:00"
+                          for d in range(17, 24) for h in (0, 6, 12, 18)])
+        timeline = build_page_timeline([{
+            "mode": "detail",
+            "geoFeatures": {
+                "tracks": [{"points": track_a}, {"points": track_b}],
+                "units": [], "points": [],
+            },
+        }])
+        self.assertIsNotNone(timeline)
+        self.assertFalse(timeline.get("dayNormalized"))
+        self.assertGreaterEqual(timeline["bucketSeconds"], 1800)
+
+    def test_day_overlay_cross_midnight_keeps_carry(self):
+        timeline = build_page_timeline([{
+            "mode": "detail",
+            "geoFeatures": {
+                "tracks": [
+                    # 跨零点航迹：00:10 需累加一天，保持单调
+                    {"points": [{"time": "2026-12-17 23:50:00"},
+                                {"time": "2026-12-18 00:10:00"}]},
+                    {"points": [{"time": "2026-12-18 08:00:00"},
+                                {"time": "2026-12-18 08:30:00"}]},
+                ],
+                "units": [], "points": [],
+            },
+        }])
+        self.assertIsNotNone(timeline)
+        self.assertTrue(timeline["dayNormalized"])
+        self.assertEqual(timeline["baseDate"], "2026-12-17")
+        # 最晚时刻为跨零点后的 00:10（基准日 + 87000 秒 = 12-18 00:10）
+        self.assertEqual(timeline["buckets"][-1]["t"], "2026-12-18 00:10:00")
+        self.assertEqual(timeline["buckets"][-1]["label"], "00:10")
+
+    def test_multi_day_with_timeseries_keeps_legacy(self):
+        timeline = build_page_timeline([{
+            "mode": "timeseries", "bucketSeconds": 3600,
+            "rows": [{"bucketKey": "2026-12-17 09:00:00", "value": 3},
+                     {"bucketKey": "2026-12-18 09:00:00", "value": 5}],
+            "geoFeatures": {},
+        }, {
+            "mode": "detail",
+            "geoFeatures": {"tracks": self._tracks(), "units": [], "points": []},
+        }])
+        self.assertIsNotNone(timeline)
+        # 含 timeseries 桶数据时不走日内叠加，保持真实多日轴
+        self.assertFalse(timeline.get("dayNormalized"))
+        self.assertEqual(timeline["sources"], {"geo": True, "timeseries": True})
+        self.assertGreaterEqual(timeline["bucketSeconds"], 300)
+
+    def test_single_track_multi_day_keeps_legacy(self):
+        timeline = build_page_timeline([{
+            "mode": "detail",
+            "geoFeatures": {
+                "tracks": [{"points": [{"time": "2026-12-17 09:00:00"},
+                                       {"time": "2026-12-18 09:00:00"}]}],
+                "units": [], "points": [],
+            },
+        }])
+        # 只有 1 条航迹不触发日内叠加（不改变历史页面行为）
+        self.assertFalse(timeline.get("dayNormalized"))
+
+
 class TimeseriesSqlTest(unittest.TestCase):
     """确定性桶聚合 SQL：三种方言 + 分组 + 别名固定。"""
 

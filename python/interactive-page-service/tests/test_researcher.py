@@ -6,7 +6,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
-from agent import researcher
+from agent import field_resolver, researcher
 from agent.dimension_graph import TableSpec
 from agent.field_resolver import FieldResolver
 
@@ -333,12 +333,43 @@ class GeoFeaturesTest(unittest.TestCase):
             rows, cols, "points", table_name="mock_battle_damage")
         u = result["units"][0]
         self.assertEqual(u["unitKind"], "event_damage")
+        self.assertEqual(u["eventKind"], "damage")
         self.assertEqual(u["faction"], "红方")
         self.assertEqual(u["type"], "摧毁")
         self.assertEqual(u["status"], "严重")
         self.assertEqual(u["time"], "2026-07-16 10:00:00")
         # points 与 units 同构，保持旧消费方兼容
         self.assertEqual(result["points"][0]["name"], "雷达站A")
+
+    def test_event_detection_unit_type_and_no_group_color(self):
+        """探测事件按雷达符号解析为探测事件，type 回填中文类型名，单组不写 groupColor。"""
+        cols = ["DETECTION_ID", "DETECTED_ID", "DETECTED_LON", "DETECTED_LAT", "TIME"]
+        spec = _spec("event_detect", {
+            "DETECTION_ID": ("varchar", "探测实体id", {"role": "id"}),
+            "DETECTED_ID": ("varchar", "被探测实体id", {"role": "id"}),
+            "DETECTED_LON": ("decimal", "被探测实体经度", {"role": "lng"}),
+            "DETECTED_LAT": ("decimal", "被探测实体纬度", {"role": "lat"}),
+            "TIME": ("datetime", "探测时间", {"role": "time"}),
+        }, {"entityKind": "event", "symbolDefault": "radar",
+            "eventTimeColumn": "TIME",
+            "geometry": {"lngColumn": "DETECTED_LON", "latColumn": "DETECTED_LAT"}})
+        resolver = FieldResolver(spec, cols, "event_detect")
+        rows = [{"DETECTION_ID": "AM-001", "DETECTED_ID": "TG-150",
+                 "DETECTED_LON": 120.2, "DETECTED_LAT": 23.8,
+                 "TIME": "2026-12-21 16:00:53"}]
+        result = researcher.build_geo_features(
+            rows, cols, "points", table_name="event_detect", resolver=resolver)
+        unit = result["units"][0]
+        self.assertEqual(unit["unitKind"], "event")
+        self.assertEqual(unit["eventKind"], "detect")
+        self.assertEqual(unit["type"], "探测事件")
+        self.assertEqual(unit["symbol"], "radar")
+        self.assertNotIn("groupColor", unit)
+
+    def test_legacy_event_strike_without_symbol_keeps_strike(self):
+        """旧数据没有任何事件子类线索时仍回落打击事件，保证存量页面零回归。"""
+        self.assertEqual(field_resolver.event_visual_of("", "event_strike", ""),
+                         ("strike", "打击事件", "boom"))
 
     def test_base_units_dedup(self):
         """飞机档案表多行同基地聚合成一个基地点。"""
@@ -650,6 +681,115 @@ class MultiInstanceAttrTest(unittest.TestCase):
         self.assertEqual(units["victim"]["groupLabel"], "被攻击方")
         # 原始列都保留在 props（未匹配也丢不了数据）
         self.assertEqual(units["killer"]["props"]["VICTIM_ALT"], 5000)
+
+
+class AutoTrackFromPointsTest(unittest.TestCase):
+    """散点时序自动串轨：注解声明实体键+时间列的移动实体在 points 模式下输出 tracks。"""
+
+    COLUMNS = ["TIME", "ID_INDEX", "NAME", "SIDE", "SHIP_TYPE",
+               "LOCATION_LON", "LOCATION_LAT"]
+
+    @staticmethod
+    def _ship_spec(entity_kind: str = "sea_surface", with_track_key: bool = True) -> TableSpec:
+        semantic = {
+            "entityKind": entity_kind,
+            "eventTimeColumn": "TIME",
+            "symbolDefault": "boat",
+            "geometry": {"lngColumn": "LOCATION_LON", "latColumn": "LOCATION_LAT"},
+        }
+        if with_track_key:
+            semantic["trackGroupKey"] = ["ID_INDEX"]
+        return _spec("mock_situation_ship", {
+            "TIME": ("datetime", "记录时间", {"role": "time"}),
+            "ID_INDEX": ("varchar", "实体编号", {"role": "id"}),
+            "NAME": ("varchar", "名称", {"role": "name"}),
+            "SIDE": ("varchar", "阵营", {"role": "dimension",
+                                        "values": {"红方": "red", "蓝方": "blue"}}),
+            "SHIP_TYPE": ("varchar", "舰船类型", {}),
+            "LOCATION_LON": ("decimal", "经度", {"role": "lng"}),
+            "LOCATION_LAT": ("decimal", "纬度", {"role": "lat"}),
+        }, semantic)
+
+    @staticmethod
+    def _ship_rows():
+        return [
+            # SH-01 三时刻坐标变化（乱序，验证按时间排序）
+            {"TIME": "2026-12-17 10:00:00", "ID_INDEX": "SH-01", "NAME": "红方护卫舰01",
+             "SIDE": "红方", "SHIP_TYPE": "护卫舰",
+             "LOCATION_LON": 119.3, "LOCATION_LAT": 24.6},
+            {"TIME": "2026-12-17 08:00:00", "ID_INDEX": "SH-01", "NAME": "红方护卫舰01",
+             "SIDE": "红方", "SHIP_TYPE": "护卫舰",
+             "LOCATION_LON": 119.3, "LOCATION_LAT": 24.2},
+            {"TIME": "2026-12-17 09:00:00", "ID_INDEX": "SH-01", "NAME": "红方护卫舰01",
+             "SIDE": "红方", "SHIP_TYPE": "护卫舰",
+             "LOCATION_LON": 119.3, "LOCATION_LAT": 24.4},
+            # SH-02 两时刻坐标变化
+            {"TIME": "2026-12-18 08:00:00", "ID_INDEX": "SH-02", "NAME": "蓝方驱逐舰01",
+             "SIDE": "蓝方", "SHIP_TYPE": "驱逐舰",
+             "LOCATION_LON": 120.1, "LOCATION_LAT": 25.0},
+            {"TIME": "2026-12-18 09:00:00", "ID_INDEX": "SH-02", "NAME": "蓝方驱逐舰01",
+             "SIDE": "蓝方", "SHIP_TYPE": "驱逐舰",
+             "LOCATION_LON": 120.1, "LOCATION_LAT": 25.3},
+            # TG-01 坐标恒定的静态实体（重复记录，应去重保留最新一条）
+            {"TIME": "2026-12-18 08:00:00", "ID_INDEX": "TG-01", "NAME": "红方港口设施01",
+             "SIDE": "红方", "SHIP_TYPE": "港口设施",
+             "LOCATION_LON": 118.8, "LOCATION_LAT": 24.0},
+            {"TIME": "2026-12-19 08:00:00", "ID_INDEX": "TG-01", "NAME": "红方港口设施01",
+             "SIDE": "红方", "SHIP_TYPE": "港口设施",
+             "LOCATION_LON": 118.8, "LOCATION_LAT": 24.0},
+        ]
+
+    def test_moving_entities_become_tracks_in_points_mode(self):
+        spec = self._ship_spec()
+        resolver = FieldResolver(spec, self.COLUMNS, "mock_situation_ship")
+        geo = researcher.build_geo_features(
+            self._ship_rows(), self.COLUMNS, "points",
+            table_name="mock_situation_ship", resolver=resolver)
+        self.assertEqual("tracks", geo["kind"])
+        tracks = {t["id"]: t for t in geo["tracks"]}
+        self.assertEqual({"SH-01", "SH-02"}, set(tracks))
+        sh1 = tracks["SH-01"]
+        self.assertEqual("sea_surface", sh1["unitKind"])
+        self.assertEqual("boat", sh1["symbol"])
+        self.assertEqual("red", sh1["faction"])
+        self.assertEqual("红方护卫舰01", sh1["name"])
+        # 点按时间升序排列，坐标随时间变化
+        self.assertEqual(["2026-12-17 08:00:00", "2026-12-17 09:00:00",
+                          "2026-12-17 10:00:00"],
+                         [p["time"] for p in sh1["points"]])
+        self.assertEqual([24.2, 24.4, 24.6], [p["lat"] for p in sh1["points"]])
+        # 静态实体不串轨，去重保留最新一条
+        self.assertEqual(1, len(geo["units"]))
+        self.assertEqual("TG-01", geo["units"][0]["id"])
+        self.assertEqual("2026-12-19 08:00:00", geo["units"][0]["time"])
+
+    def test_event_entities_never_auto_tracked(self):
+        spec = self._ship_spec(entity_kind="event")
+        resolver = FieldResolver(spec, self.COLUMNS, "mock_event")
+        rows = [
+            {"TIME": "2026-12-17 08:00:00", "ID_INDEX": "D-01", "NAME": "事件",
+             "SIDE": "红方", "SHIP_TYPE": "探测事件",
+             "LOCATION_LON": 119.0, "LOCATION_LAT": 24.0},
+            {"TIME": "2026-12-17 09:00:00", "ID_INDEX": "D-01", "NAME": "事件",
+             "SIDE": "红方", "SHIP_TYPE": "探测事件",
+             "LOCATION_LON": 119.5, "LOCATION_LAT": 24.5},
+        ]
+        geo = researcher.build_geo_features(
+            rows, self.COLUMNS, "points", table_name="mock_event", resolver=resolver)
+        self.assertEqual("points", geo["kind"])
+        self.assertEqual(2, len(geo["units"]))
+        self.assertEqual([], geo["tracks"])
+
+    def test_without_track_group_annotation_no_auto_track(self):
+        spec = self._ship_spec(with_track_key=False)
+        resolver = FieldResolver(spec, self.COLUMNS, "mock_situation_ship")
+        geo = researcher.build_geo_features(
+            self._ship_rows(), self.COLUMNS, "points",
+            table_name="mock_situation_ship", resolver=resolver)
+        # 无 trackGroupKey 注解：保持原 points 行为，不串轨也不去重
+        self.assertEqual("points", geo["kind"])
+        self.assertEqual([], geo["tracks"])
+        self.assertEqual(len(self._ship_rows()), len(geo["units"]))
 
 
 if __name__ == "__main__":

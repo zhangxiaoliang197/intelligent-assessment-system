@@ -50,8 +50,8 @@ ENTITY_KIND_TO_UNIT: Dict[str, str] = {
     "installation": "installation",
     "space": "space",
     "sensor": "sensor",
-    # event 沿用存量口径：默认按"打击事件"绘制，具体子类由 symbol 注解指定
-    "event": "event_strike",
+    # event 统一为通用事件大类：子类型由事件符号/eventKind 决定，不再一律压成“打击事件”
+    "event": "event",
     "other": "other",
 }
 
@@ -165,6 +165,39 @@ def faction_color(canonical: str) -> str:
     if text in FACTION_SEMANTIC_COLORS:
         return FACTION_SEMANTIC_COLORS[text]
     return FACTION_PALETTE[_stable_index(text, len(FACTION_PALETTE))]
+
+
+def is_event_unit_kind(kind: Any) -> bool:
+    """判断 unitKind 是否属于事件类（通用 event 与旧 event_* 均视为事件）。"""
+    text = str(kind or "").strip()
+    return text == "event" or text.startswith("event_")
+
+
+def event_visual_of(symbol: str = "", legacy_kind: str = "",
+                    type_value: str = "") -> Tuple[str, str, str]:
+    """解析事件类要素的（事件家族、中文类型名、图形符号）。
+
+    参数:
+        symbol: 注解/数据集声明的象形符号键（如 radar/magnifier/boom/cross）
+        legacy_kind: 旧 unitKind（event_strike/event_damage/event_recon）或通用 event
+        type_value: 数据行的原始类型文本；非空时优先作为展示类型名
+
+    返回:
+        (eventKind, label, shape)。无任何子类线索时回落 strike（兼容存量页面）。
+    """
+    symbol_key = str(symbol or "").strip()
+    kind_key = str(legacy_kind or "").strip()
+    family = semantic_vocab.EVENT_SYMBOL_FAMILIES.get(symbol_key) \
+        or semantic_vocab.EVENT_KIND_FAMILIES.get(kind_key) or ""
+    if not family:
+        if kind_key in ("event", "event_strike"):
+            family = "strike"
+        else:
+            family = "generic"
+    meta = semantic_vocab.EVENT_FAMILIES.get(family) or semantic_vocab.EVENT_FAMILIES["generic"]
+    shape = symbol_key if symbol_key in SYMBOL_KEYS else meta["shape"]
+    label = str(type_value or "").strip() or meta["label"]
+    return family, label, shape
 
 
 # ──────────────────────────────────────────────────────────────────

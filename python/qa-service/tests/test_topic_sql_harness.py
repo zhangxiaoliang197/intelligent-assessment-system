@@ -165,6 +165,23 @@ class ValidatorTests(unittest.TestCase):
         res = validator.validate_sql_against_schema(self.ctx, sql)
         self.assertTrue(any(i["code"] == "AMBIGUOUS_COLUMN" for i in res["issues"]))
 
+    def test_multi_cte_unqualified_column_not_ambiguous(self):
+        """前序 CTE 的输出列与后序 CTE 的基表列同名时，后序 CTE 内无限定列不应判为歧义。"""
+        sql = (
+            "WITH daily_agg AS ("
+            "SELECT side, airbase, SUM(sorties) AS sorties "
+            "FROM airpower_case_daily GROUP BY side, airbase"
+            "), base_agg AS ("
+            "SELECT airbase, SUM(sorties) AS sorties "
+            "FROM airpower_case_daily GROUP BY airbase"
+            ") "
+            "SELECT d.side, d.sorties FROM daily_agg d "
+            "JOIN base_agg b ON d.airbase = b.airbase"
+        )
+        res = validator.validate_sql_against_schema(self.ctx, sql)
+        self.assertTrue(res["checked"])
+        self.assertEqual(res["issues"], [])
+
     def test_parse_failure_fails_open(self):
         res = validator.validate_sql_against_schema(self.ctx, "SELECT ((( FROM WHERE")
         self.assertFalse(res["checked"])

@@ -124,14 +124,14 @@ def _field_entries_from_spec(spec: Any) -> List[Dict[str, Any]]:
 
 
 def _new_group(key: str, label: str, lng: str, lat: str) -> Dict[str, Any]:
-    """构造一个实体组骨架。"""
+    """构造一个实体组骨架；组色在确认是多实体组后统一分配（单组不写组色）。"""
     return {
         "key": key,
         "label": label,
         "lng": lng,
         "lat": lat,
         "aliases": [],
-        "color": _GROUP_PALETTE[_stable_index(key or label or lng, len(_GROUP_PALETTE))],
+        "color": "",
         "fields": {"lng": lng, "lat": lat},
         "radius": [],
         "attrs": [],
@@ -230,8 +230,6 @@ def _build_group_payload(group: Dict[str, Any], entries_by_col: Dict[str, Dict[s
     group["aliases"] = aliases
     if not group.get("label"):
         group["label"] = str(group.get("key") or "")
-    group["color"] = (_GROUP_PALETTE[_stable_index(
-        str(group.get("key") or group.get("label") or ""), len(_GROUP_PALETTE))])
     # attrs：组内除经纬度外的全部注解字段（含标签/单位/值映射），供页面展示
     attrs: List[Dict[str, Any]] = []
     seen = set()
@@ -368,6 +366,13 @@ def _build_view(entries: List[Dict[str, Any]], ds_semantic: Dict[str, Any],
             if meta_item.get("groupKey") == str(group.get("key") or "") \
                     and not meta_item.get("groupLabel"):
                 meta_item["groupLabel"] = group.get("label") or group.get("key") or ""
+
+    # 组色只在多实体组时用于区分并列组；单坐标组不写组色，避免压过阵营色/类型色
+    for idx, group in enumerate(groups):
+        if len(groups) > 1:
+            group["color"] = _GROUP_PALETTE[idx % len(_GROUP_PALETTE)]
+        else:
+            group["color"] = ""
 
     # 清理仅在构建期使用的临时键
     for group in groups:

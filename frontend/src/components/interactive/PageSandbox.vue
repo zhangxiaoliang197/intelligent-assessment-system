@@ -47,6 +47,7 @@
           @change="dragging = false"
           @input="onSeekInput"
         />
+        <span v-if="dockState.dayNormalized" class="dock-daytag" title="跨日航迹按日内时刻叠加展示">日内叠加</span>
         <span class="dock-time">{{ dockState.time || '—' }}</span>
         <button type="button" class="dock-btn" @click="sendTimelineCmd('reset')">重置</button>
       </div>
@@ -452,7 +453,7 @@ function buildSrcdoc(rawHtml: string): string {
     // turf 必须在 page-kit 之前：page-kit 的能力圈扫掠留痕依赖 window.turf.buffer
     + `<script src="${origin}/vendor/turf.min.js"><\/script>`
     // 版本号用于强制刷新运行时缓存：新增图例图层开关与阵营联动后，旧缓存会缺失接口
-    + `<script src="${origin}/vendor/page-kit.js?v=20261201-1"><\/script>`
+    + `<script src="${origin}/vendor/page-kit.js?v=20261225-7"><\/script>`
 
   const headMatch = pageHtml.match(/<head[^>]*>/i)
   if (headMatch) {
@@ -490,6 +491,7 @@ function onMessage(e: MessageEvent) {
       ratio: Number(msg.ratio) || 0,
       time: String(msg.time || ''),
       playing: !!msg.playing,
+      dayNormalized: !!msg.dayNormalized,
     }
     if (!dragging.value) dragRatio.value = Number(msg.ratio) || 0
   } else if (msg.type === 'ipage:error') {
@@ -653,6 +655,18 @@ onBeforeUnmount(() => {
   color: #475569;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+/* 跨日航迹按日内时刻叠加的提示标签 */
+.dock-daytag {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid #bfdbfe;
+  border-radius: 999px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
 }
 @media (max-width: 640px) {
   .ip-tl-dock { width: calc(100vw - 16px); }

@@ -3,7 +3,7 @@
 #   01-schema.sql                 建库脚本（22 张表结构）
 #   02-data-airpower.sql          案例表数据（airpower_*）
 #   03-data-mock-situation.sql    态势演示表数据（mock_*）
-#   04-data-admin-config.sql      元数据库 assessment 的配置数据（数据集/指标/注解/同义词/MCP/数据源）
+#   04-data-admin-config.sql      元数据库 assessment 的元数据迁移脚本（建库建表 + 数据集/指标/注解/同义词/MCP/数据源）
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File sql/red-blue-case/export-sql.ps1
 #   powershell -ExecutionPolicy Bypass -File sql/red-blue-case/export-sql.ps1 -UseDocker -Container assessment-mysql
@@ -148,10 +148,11 @@ $headers = @{
         "-- 生成时间：$stamp。"
     )
     "04-data-admin-config.sql"   = @(
-        "-- 定位：系统元数据库（$AdminDbName）的配置数据（$($adminTables.Count) 张：数据源/驱动/数据集/指标/字段注解/语义同义词/MCP 工具/地图服务）。",
+        "-- 定位：系统元数据库（$AdminDbName）的元数据迁移脚本：$($adminTables.Count) 张配置表的建库建表 + 全量数据（数据源/驱动/数据集/指标/字段注解/语义同义词/MCP 工具/地图服务）。",
         "-- 作用：让新环境开箱即用地看到当前库内的全部数据集、指标、字段语义与 MCP 工具（数量在下方动态统计后回填）。",
-        "-- 前置：$AdminDbName 库与表结构需先由 admin-service 启动时创建（ddl-auto）。",
-        "-- 不含：ass_llm_config（含大模型密钥）与 ass_chat_* 会话数据，避免密钥与隐私入库。",
+        "-- 用法：在目标 MySQL 上直接执行本文件即可自动建库建表并写入数据，无需先启动 admin-service。",
+        "-- 注意：会 DROP 并重建上述配置表，覆盖目标库同名表的现有配置；ass_llm_config（含大模型密钥）与 ass_chat_* 会话数据不在导出范围。",
+        "-- 前置：演示业务库需先执行 01-schema.sql → 02-data-airpower.sql → 03-data-mock-situation.sql 恢复，数据源指向的物理表才能查到数据。",
         "-- 生成时间：$stamp。"
     )
 }
@@ -205,10 +206,23 @@ try {
     }
     Write-SqlFile $tmpDemo (Join-Path $OutDir "03-data-mock-situation.sql") $headers["03-data-mock-situation.sql"]
 
-    # 04 元数据库配置
+    # 04 元数据库配置：自包含迁移脚本（建库 + 建表 + 数据），可直接在空 MySQL 上执行
     $tmpAdmin = "$tmp.admin.sql"
     if ($adminTables.Count -gt 0) {
-        Invoke-Dump $AdminDbName @("--single-transaction", "--no-create-info", "--complete-insert", "--skip-triggers") $adminTables $tmpAdmin
+        $tmpAdminSchema = "$tmp.admin.schema.sql"
+        $tmpAdminData = "$tmp.admin.data.sql"
+        Invoke-Dump $AdminDbName @("--single-transaction", "--routines", "--no-data", "--skip-triggers") $adminTables $tmpAdminSchema
+        Invoke-Dump $AdminDbName @("--single-transaction", "--no-create-info", "--complete-insert", "--skip-triggers") $adminTables $tmpAdminData
+        $schemaText = ([IO.File]::ReadAllText($tmpAdminSchema, [Text.Encoding]::UTF8)) -replace "`r`n", "`n" -replace "`r", "`n"
+        $dataText = ([IO.File]::ReadAllText($tmpAdminData, [Text.Encoding]::UTF8)) -replace "`r`n", "`n" -replace "`r", "`n"
+        # mysqldump 不带 --databases 时不会输出建库与 USE 语句，这里手动补上
+        $dbPrelude = @(
+            "CREATE DATABASE IF NOT EXISTS ``$AdminDbName`` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;",
+            "USE ``$AdminDbName``;",
+            ""
+        ) -join "`n"
+        $combined = $dbPrelude + "`n" + $schemaText.TrimEnd() + "`n`n" + $dataText.TrimEnd() + "`n"
+        [IO.File]::WriteAllText($tmpAdmin, $combined, (New-Object Text.UTF8Encoding($false)))
     } else {
         Set-Content -Path $tmpAdmin -Value "-- 元数据库 $AdminDbName 中没有可导出的配置表" -Encoding UTF8
     }

@@ -79,7 +79,15 @@ const bindId = isTopicMode ? topicId : convId
 const mapBlock = ref<any>(null)
 const databaseName = ref('')
 const lastSeq = ref(0)
-let receivedLiveState = false
+// 已应用实时消息的计数：拉取 /map 期间若收到更新的实时消息，以实时消息为准丢弃本次拉取
+let receivedLiveCount = 0
+// 地图页自愈兜底：通道消息丢失/被过滤时，定时与切回前台主动拉取权威地图块
+const MAP_PULL_INTERVAL_MS = Math.max(
+  5000,
+  Number((import.meta as any).env?.VITE_TOPIC_MAP_PULL_INTERVAL_MS || 15000)
+)
+let mapPullTimer: ReturnType<typeof setInterval> | null = null
+let mapPullInFlight = false
 
 /** 图层圆要素结构归一：兼容 center 对象与平铺 lng/lat 两种来源字段。 */
 function normalizeCircles(circles: any): any[] {
@@ -167,26 +175,35 @@ const traceTooltip = computed(() => {
   return `数据来源：${source}｜图层 ${layerCount} 个${refreshed ? `｜最近刷新：${refreshed.replace('T', ' ')}` : ''}；点击查看数据表与 SQL`
 })
 
-/** 判断两个地图块是否等价，避免同一状态重复刷新 Leaflet 图层。 */
+/** 判断两个地图块是否等价，避免同一状态重复刷新 Leaflet 图层。
+ *  签名不包含 refreshedAt 等时间戳字段：定时拉取只更新时间戳时不应触发整图重绘。
+ */
 function isSameMapBlock(next: any, prev: any): boolean {
   if (!next && !prev) return true
   if (!next || !prev) return false
   if (String(next.id || '') !== String(prev.id || '')) return false
   if (String(next.dataHash || '') !== String(prev.dataHash || '')) return false
   const signature = (block: any) => JSON.stringify(
-    (Array.isArray(block.layers) ? block.layers : []).map((layer: any) => ({
-      id: layer?.id,
-      refreshedAt: layer?.refreshedAt,
-      stale: !!layer?.stale,
-      refreshError: layer?.refreshError || '',
-      pointCount: (layer?.geoPoints || []).length,
-      routeCount: (layer?.routes || []).length,
-      areaCount: (layer?.areas || []).length,
-      circleCount: (layer?.circles || []).length,
-      color: layer?.color || '',
-      name: layer?.name || '',
-      truncated: !!layer?.truncated,
-    }))
+    (Array.isArray(block.layers) ? block.layers : []).map((layer: any) => {
+      const points = layer?.geoPoints || []
+      const first = points[0] || {}
+      const last = points[points.length - 1] || {}
+      return {
+        id: layer?.id,
+        stale: !!layer?.stale,
+        refreshError: layer?.refreshError || '',
+        pointCount: points.length,
+        routeCount: (layer?.routes || []).length,
+        areaCount: (layer?.areas || []).length,
+        circleCount: (layer?.circles || []).length,
+        color: layer?.color || '',
+        name: layer?.name || '',
+        truncated: !!layer?.truncated,
+        // 首末点坐标指纹：数量不变但数据变化时也能感知
+        firstPoint: `${first.lng},${first.lat}`,
+        lastPoint: `${last.lng},${last.lat}`,
+      }
+    })
   )
   return signature(next) === signature(prev)
 }
@@ -259,7 +276,7 @@ function applyChannelMessage(message: TopicMapMessage) {
   const seq = Number(message.seq || 0)
   if (seq && seq < lastSeq.value) return
   if (seq) lastSeq.value = seq
-  receivedLiveState = true
+  receivedLiveCount += 1
   if (message.type === 'map-clear') {
     mapBlock.value = null
     return
@@ -269,9 +286,16 @@ function applyChannelMessage(message: TopicMapMessage) {
   }
 }
 
-/** 打开时读取当前会话或历史专题已有地图块，实现自动恢复；通道已先到达实时状态时以实时状态为准。 */
-async function loadInitialMap() {
-  if (!bindId) return
+/**
+ * 拉取当前会话或历史专题的权威地图块并应用。
+ *
+ * 通道推送保证低延迟，本函数保证最终一致：打开页面时恢复、定时轮询、
+ * 切回前台/窗口聚焦时都会调用；拉取期间若收到更新的实时消息则以实时消息为准。
+ */
+async function pullLatestMap(options: { initial?: boolean } = {}) {
+  if (!bindId || mapPullInFlight) return
+  mapPullInFlight = true
+  const liveMark = receivedLiveCount
   try {
     const url = isTopicMode
       ? `/topic/${topicId}/map`
@@ -279,15 +303,44 @@ async function loadInitialMap() {
     const res: any = await api.get(url)
     const data = res?.data || {}
     if (data.databaseName) databaseName.value = String(data.databaseName || '')
-    if (!receivedLiveState) {
-      setMapBlock(data.mapBlock || null)
-    }
+    if (receivedLiveCount !== liveMark) return
+    setMapBlock(data.mapBlock || null)
   } catch (e: any) {
-    if (!receivedLiveState) {
+    if (options.initial) {
       // 会话/专题不存在或网络异常时仍保留默认底图，不阻塞页面展示
       console.warn('[专题地图] 恢复地图图层失败:', e?.serverMessage || e?.message || e)
     }
+  } finally {
+    mapPullInFlight = false
   }
+}
+
+function startMapPullTimer() {
+  if (mapPullTimer) clearInterval(mapPullTimer)
+  mapPullTimer = setInterval(() => {
+    if (document.visibilityState === 'hidden') return
+    pullLatestMap()
+  }, MAP_PULL_INTERVAL_MS)
+}
+
+function stopMapPullTimer() {
+  if (mapPullTimer) {
+    clearInterval(mapPullTimer)
+    mapPullTimer = null
+  }
+}
+
+function handleMapVisibility() {
+  if (document.visibilityState === 'hidden') {
+    stopMapPullTimer()
+  } else {
+    startMapPullTimer()
+    pullLatestMap()
+  }
+}
+
+function handleMapFocus() {
+  if (document.visibilityState !== 'hidden') pullLatestMap()
 }
 
 const detailVisible = ref(false)
@@ -328,12 +381,18 @@ onMounted(() => {
   document.documentElement.classList.add('topic-map-mode')
   document.body.classList.add('topic-map-mode')
   unsubscribe = subscribeTopicMapMessages(applyChannelMessage)
-  loadInitialMap()
+  pullLatestMap({ initial: true })
+  startMapPullTimer()
+  document.addEventListener('visibilitychange', handleMapVisibility)
+  window.addEventListener('focus', handleMapFocus)
 })
 
 onBeforeUnmount(() => {
   document.documentElement.classList.remove('topic-map-mode')
   document.body.classList.remove('topic-map-mode')
+  stopMapPullTimer()
+  document.removeEventListener('visibilitychange', handleMapVisibility)
+  window.removeEventListener('focus', handleMapFocus)
   if (unsubscribe) unsubscribe()
 })
 </script>

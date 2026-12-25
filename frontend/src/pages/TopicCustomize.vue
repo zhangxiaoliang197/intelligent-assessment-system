@@ -263,10 +263,21 @@ function openTopicMap() {
   }
 }
 
-/** 把当前会话地图块（或空状态）推送到同源地图标签页。 */
+/** 把当前会话/专题地图块（或空状态）推送到同源地图标签页。 */
 function publishCurrentMapState() {
-  if (!currentConvId.value) return
   const mapBlock = blocks.value.find((b: any) => b && String(b.type || '') === 'map') || null
+  // 历史专题查看模式没有会话 id，按 topicId 作用域发布，地图页按 topicId 校验接收
+  if (viewingTopic.value && currentTopicId.value) {
+    publishTopicMapMessage({
+      type: 'map-state',
+      source: 'main',
+      convId: '',
+      topicId: currentTopicId.value,
+      mapBlock,
+    })
+    return
+  }
+  if (!currentConvId.value) return
   publishTopicMapMessage({
     type: 'map-state',
     source: 'main',

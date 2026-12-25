@@ -53,6 +53,27 @@
     // 数据源注解把阵营值规范化为英文键时同样吃语义色（与后端 field_resolver 口径一致）
     blue: '#1d4ed8', red: '#dc2626',
   };
+  // 事件家族：eventKind / 事件符号 / 旧 unitKind → 中文类型名、默认形状与默认色。
+  // 与后端 semantic_vocab.EVENT_FAMILIES 保持一致，避免图例与弹窗叫法分裂。
+  var EVENT_FAMILIES = {
+    detect: { label: '探测事件', shape: 'radar', color: '#0e7490' },
+    recon: { label: '侦察事件', shape: 'magnifier', color: '#7c3aed' },
+    strike: { label: '打击事件', shape: 'boom', color: '#ea580c' },
+    damage: { label: '毁伤事件', shape: 'cross', color: '#dc2626' },
+    warning: { label: '告警事件', shape: 'warning', color: '#b45309' },
+    jamming: { label: '干扰事件', shape: 'jamming', color: '#be185d' },
+    cyber: { label: '网络事件', shape: 'cyber', color: '#4f46e5' },
+    generic: { label: '事件', shape: 'boom', color: '#64748b' },
+  };
+  var EVENT_SYMBOL_FAMILIES = {
+    radar: 'detect', magnifier: 'recon', boom: 'strike', cross: 'damage',
+    warning: 'warning', jamming: 'jamming', cyber: 'cyber',
+  };
+  var EVENT_KIND_FAMILIES = {
+    event_recon: 'recon', event_damage: 'damage', event_strike: 'strike',
+  };
+  var EVENT_LABEL_FAMILIES = {};
+  Object.keys(EVENT_FAMILIES).forEach(function (k) { EVENT_LABEL_FAMILIES[EVENT_FAMILIES[k].label] = k; });
 
   // 页面级阵营筛选（宿主浮层下发）：空字符串 = 全部
   var activeFaction = '';
@@ -62,13 +83,6 @@
     friendly: '我方', hostile: '敌方', neutral: '中立', unknown: '未知',
     '我方': '我方', '敌方': '敌方', '中立': '中立', '未知': '未知',
   };
-  // 逐机图层子项 → 全局组开关键
-  var TRACK_PART_GROUPS = {
-    track: 'trackLine',
-    reconSweep: 'reconSweep', strikeSweep: 'strikeSweep',
-    reconCircle: 'reconRange', strikeCircle: 'strikeRange',
-  };
-
   function normalizeFaction(v) {
     var s = String(v == null ? '' : v).trim();
     if (!s) return '';
@@ -89,26 +103,70 @@
     return String(t.missionId || t.id || t.name || '');
   }
 
+  // 默认图层状态：态势页只展示符号（飞机/单位/点位），航迹线、范围圈、扫掠
+  // 默认隐藏，用户可在图例中勾选开启（打开即干扰视图，收起即聚焦当前态势）
   function defaultTrackParts() {
     return {
-      all: true, aircraft: true, track: true,
-      reconCircle: true, strikeCircle: true,
-      reconSweep: true, strikeSweep: true,
+      all: true, aircraft: true, track: false,
+      reconCircle: false, strikeCircle: false,
+      reconSweep: false, strikeSweep: false,
     };
   }
 
   function ensureLayerState(api) {
     if (!api._layerState) {
       api._layerState = {
+        // 全局批量开关（仅作批量动作与图例勾选态，逐单位显隐由 tracks[].parts / symbols / hiddenUnits 决定）
         groups: {
-          trackLine: true, reconSweep: true, strikeSweep: true,
-          reconRange: true, strikeRange: true,
+          trackLine: false, reconSweep: false, strikeSweep: false,
+          reconRange: false, strikeRange: false,
         },
-        tracks: {}, units: {}, circles: {},
-        entityGroups: {},
+        tracks: {},              // 航迹实体逐部位开关：trackKey → {all, aircraft, track, reconCircle, ...}
+        symbols: {},             // 符号级开关：symbolKey → false 隐藏该符号下全部实体
+        hiddenUnits: {},         // 单实体隐藏：entityKey → symbolKey
+        circles: {},             // 静态范围圈：circleKey → false 隐藏
+        entityGroups: {},        // 实体组批量开关
       };
     }
     return api._layerState;
+  }
+
+  // 渲染符号键：形状 + 通用形状内首字 + 类型名。
+  // 设施/船型等同形状但不同“类型”的要素必须各自成行，否则图例会把 7 类设施合并成一行、
+  // 颜色也会被回退成中性色，无法与地图上的类型色对应。
+  function symbolKeyOfVisual(v) {
+    return String((v && v.shape) || 'dot') + '|'
+      + String((v && v.shortLabel) || '') + '|'
+      + String((v && v.label) || '');
+  }
+
+  // 符号中文名（图例行标题）：未覆盖的形状回落该符号下最常见的类型名
+  var SHAPE_LABELS = {
+    fighter: '战斗机', bomber: '轰炸机', awacs: '预警机', recon: '侦察机',
+    helicopter: '直升机', uav: '无人机', transport: '运输机', tanker: '加油机',
+    boat: '水面舰船', carrier: '航母', destroyer: '驱逐舰', frigate: '护卫舰',
+    patrol_boat: '巡逻艇', amphibious: '两栖舰', supply_ship: '补给舰',
+    submarine: '潜艇', uuv: '无人潜航器',
+    base: '设施', airbase: '机场', naval_base: '海军基地', command_post: '指挥所',
+    radar: '雷达/探测', sam: '防空单位', coastal: '岸舰单位', missile_site: '导弹阵地',
+    satellite: '卫星', satellite_comm: '通信卫星',
+    boom: '打击事件', magnifier: '侦察事件', cross: '毁伤事件',
+    infantry: '步兵', armor: '装甲', artillery: '炮兵', air_defense: '防空',
+    engineer: '工兵', signal: '通信', logistics: '后勤', medical: '医疗',
+    cyber: '网络', jamming: '干扰', warning: '预警',
+    ring: '区域', square: '单位', diamond: '平台', triangle: '要素',
+    hex: '组织', dot: '点位', source: '资源', flag: '任务', anchor: '港口',
+  };
+  // 事件类实体独占某符号时的更准确叫法（如探测事件用雷达符号）
+  var EVENT_SHAPE_LABELS = {
+    radar: '探测事件', magnifier: '侦察事件', boom: '打击事件', cross: '毁伤事件',
+  };
+  function mostCommonLabel(counts) {
+    var best = '', n = -1;
+    Object.keys(counts || {}).forEach(function (k) {
+      if (counts[k] > n) { best = k; n = counts[k]; }
+    });
+    return best;
   }
 
   // 状态规范键 → 视觉（与后端 field_resolver.STATUS_KEYS 一一对应）。
@@ -897,6 +955,13 @@
       '.sit-legend-name{overflow:hidden;text-overflow:ellipsis;max-width:118px}',
       '.sit-legend-subs{padding-left:26px}',
       '.sit-legend-subrow{padding:1px 0;color:#475569}',
+      // 单位弹窗内的控制按钮
+      '.sit-popup-ctl{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;padding-top:6px;',
+      '  border-top:1px dashed #cbd5e1;}',
+      '.sit-ctl-btn{border:1px solid #cbd5e1;background:#fff;color:#475569;border-radius:4px;',
+      '  padding:2px 7px;font-size:11px;line-height:16px;cursor:pointer;white-space:nowrap;}',
+      '.sit-ctl-btn:hover{background:#f1f5f9}',
+      '.sit-ctl-btn.active{border-color:#1d4ed8;background:#1d4ed8;color:#fff;}',
       // 时间轴播放条（内置播放器）
       '.sit-playback{background:rgba(255,255,255,.94);border:1px solid #e2e8f0;border-radius:8px;',
       '  box-shadow:0 2px 10px rgba(15,23,42,.12);padding:6px 9px;display:flex;align-items:center;',
@@ -1016,7 +1081,7 @@
     ],
     generic: [
       ['航空母舰', 'carrier'], ['航母', 'carrier'], ['驱逐舰', 'destroyer'],
-      ['护卫舰', 'frigate'], ['登陆舰', 'amphibious'], ['两栖舰', 'amphibious'],
+      ['护卫舰', 'frigate'], ['登陆舰', 'amphibious'], ['两栖舰', 'amphibious'], ['两栖', 'amphibious'],
       ['补给舰', 'supply_ship'], ['巡逻艇', 'patrol_boat'], ['潜艇', 'submarine'],
       ['潜航器', 'uuv'], ['坦克', 'armor'], ['装甲', 'armor'], ['火炮', 'artillery'],
       ['炮兵', 'artillery'], ['步兵', 'infantry'], ['人员', 'infantry'],
@@ -1041,17 +1106,39 @@
 
   function targetShapeOf(cat) { return hintShape('target', cat, 'ring'); }
 
+  // 事件类 unitKind：通用 event 与旧 event_* 均视为事件（时间门控、状态样式、图例统计共用）
+  function isEventKind(kind) {
+    var k = String(kind || '').trim();
+    return k === 'event' || k.indexOf('event_') === 0;
+  }
+
   // 旧 point kind（target/threat/base/event）→ unitKind 兼容映射
   function normalizeUnitKind(u) {
     var k = String(u.unitKind || '').trim();
     if (k) return k;
     k = String(u.kind || '').trim();
-    if (k === 'event') return 'event_strike';
+    if (k === 'event') return 'event';
     if (['aircraft', 'base', 'threat', 'target', 'facility',
          'sea_surface', 'sea_subsurface', 'land_unit', 'land_equipment',
          'installation', 'space', 'sensor',
-         'event_strike', 'event_damage', 'event_recon'].indexOf(k) >= 0) return k;
+         'event', 'event_strike', 'event_damage', 'event_recon'].indexOf(k) >= 0) return k;
     return 'other';
+  }
+
+  // 事件家族解析：eventKind → 事件符号 → 类型中文名 → 旧 unitKind；
+  // 仅旧数据完全无子类线索时才回落 strike（保持存量页面观感）。
+  function resolveEventFamily(u) {
+    var explicit = String(u.eventKind || '').trim();
+    if (explicit && explicit !== 'generic' && EVENT_FAMILIES[explicit]) return explicit;
+    var symbol = String(u.symbol || '').trim();
+    if (EVENT_SYMBOL_FAMILIES[symbol]) return EVENT_SYMBOL_FAMILIES[symbol];
+    var typeText = String(u.type || '').trim();
+    if (EVENT_LABEL_FAMILIES[typeText]) return EVENT_LABEL_FAMILIES[typeText];
+    var kind = String(u.unitKind || u.kind || '').trim();
+    if (EVENT_KIND_FAMILIES[kind]) return EVENT_KIND_FAMILIES[kind];
+    if (explicit && EVENT_FAMILIES[explicit]) return explicit;
+    if (kind === 'event' || kind === 'event_strike') return 'strike';
+    return 'generic';
   }
 
   // 解析单位视觉：shape / color / 中文类别名 / 状态叠加
@@ -1087,14 +1174,18 @@
     installation: 1, space: 1, sensor: 1,
   };
   function genericShapeOf(kind, type) {
+    // 先允许“类型关键词”命中更具体的军种符号（如 驱逐舰→destroyer、潜艇→submarine），
+    // 未命中再回落大类基础形状；这样颜色只表达阵营，类型由符号区分。
+    var refined = hintShape('generic', type, '');
+    if (refined) return refined;
     if (GENERIC_KIND_SHAPES[kind]) return GENERIC_KIND_SHAPES[kind];
-    return hintShape('generic', type, 'ring');
+    return 'ring';
   }
   function genericUnitVisual(kind, type) {
     return {
       shape: genericShapeOf(kind, type),
       label: type || kind || '其它单位',
-      color: kindColor(kind, type || kind) || '#64748b',
+      color: KIND_COLORS[kind] || '#64748b',
       group: KIND_GROUPS[kind] || '其它',
     };
   }
@@ -1129,89 +1220,114 @@
     var type = String(u.type || '');
     var faction = String(u.faction || '').trim();
     var status = String(u.status || '').trim();
-    var customColor = String(u.factionColor || u.groupColor || '').trim();
     var factionColorValue = factionColor(faction, '');
-    var shape, color, label;
+    var shape, label, baseColor = KIND_COLORS.other;
     var shortLabel = '';
+    var eventFamily = '';
+    var eventMeta = null;
 
-    if (kind === 'aircraft') {
+    if (isEventKind(kind)) {
+      // 事件按家族解析符号/类型名：探测事件不再被写成打击事件
+      eventFamily = resolveEventFamily(u);
+      eventMeta = EVENT_FAMILIES[eventFamily] || EVENT_FAMILIES.generic;
+      shape = eventMeta.shape;
+      if (eventFamily === 'damage'
+          && (hasText(status, '坠毁') || hasText(type, '击落') || hasText(type, '坠毁'))) {
+        shape = 'cross';
+        label = '坠毁';
+      } else {
+        label = type || eventMeta.label;
+      }
+      baseColor = eventMeta.color;
+    } else if (kind === 'aircraft') {
       shape = aircraftShapeOf(type);
       label = type || '战机';
-      color = customColor || factionColorValue || KIND_COLORS.threat;
+      baseColor = KIND_COLORS.threat;
     } else if (kind === 'base') {
       shape = 'base'; label = '基地';
-      color = customColor || factionColorValue || '#059669';
+      baseColor = '#059669';
     } else if (kind === 'threat') {
-      if (hasText(type, '雷达')) shape = 'radar';
-      else if (hasText(type, '岸舰')) shape = 'coastal';
-      else shape = 'sam';
+      // 防空/雷达/岸舰等单位优先按类型映射到具体符号
+      shape = hintShape('target', type, 'sam');
       label = type || '防空单位';
-      color = customColor || factionColorValue || '#dc2626';
+      baseColor = KIND_COLORS.threat;
     } else if (kind === 'facility') {
-      // 注解 entityKind=ground_facility 的默认视觉：地面设施用环+紫，区分于防空单位/打击目标
-      shape = 'ring'; label = type || '地面设施';
-      color = customColor || factionColorValue || KIND_COLORS.facility;
+      // 注解 entityKind=ground_facility：按类型映射到具体设施符号（港口/雷达/防空等）
+      shape = hintShape('target', type, 'ring');
+      label = type || '地面设施';
+      baseColor = KIND_COLORS.facility;
+      if (!hintShape('target', type, '') && type) shortLabel = shortLabelOf(type);
+    } else if (kind === 'installation') {
+      // 设施目标：类型由符号区分（港口→锚、机场→跑道、雷达→雷达等），颜色只表达阵营
+      shape = hintShape('target', type, 'base');
+      label = type || '设施';
+      baseColor = KIND_COLORS.base || '#059669';
+      if (!hintShape('target', type, '') && type) shortLabel = shortLabelOf(type);
     } else if (kind === 'target') {
       shape = targetShapeOf(type);
       label = type || '打击目标';
-      color = customColor || '#d97706';
-    } else if (kind === 'event_strike') {
-      shape = 'boom'; label = '打击事件'; color = customColor || EVENT_COLORS.event_strike;
-    } else if (kind === 'event_damage') {
-      if (hasText(status, '坠毁') || hasText(type, '击落') || hasText(type, '坠毁')) {
-        shape = 'cross'; label = '坠毁';
-      } else {
-        shape = aircraftShapeOf(type); label = status ? status + '战损' : '战损事件';
-      }
-      color = customColor || factionColorValue || EVENT_COLORS.event_damage;
-    } else if (kind === 'event_recon') {
-      shape = 'magnifier'; label = '侦察发现'; color = customColor || EVENT_COLORS.event_recon;
+      baseColor = '#d97706';
     } else {
       // 通用实体大类（platform/unit/person/event/task/area/resource/sensor/other 等）：
-      // 基础形状按大类决定，类别首字叠加在图形内，保证任意数据都有可区分的符号。
+      // 类型关键词优先映射到具体军种符号（驱逐舰/护卫舰/潜艇等），未命中用基础形状+类别首字。
       var generic = genericUnitVisual(kind, type);
       shape = generic.shape;
       label = generic.label;
-      color = customColor || factionColorValue || generic.color;
+      baseColor = generic.color;
       shortLabel = (type && !NO_SHORT_LABEL_KINDS[kind]) ? shortLabelOf(type) : '';
     }
 
     // 注解指定的象形符号直驱（须在注册表内，否则继续用上面的推断结果）；
-    // 命中专业图标时不再叠加类别首字，避免图形内文字与图标重叠。
+    // 若注解只给了通用容器符号（boat/base/ring），继续用类型关键词细化为更具体符号。
     var customShape = String(u.symbol || '').trim();
     if (customShape && SIT_SHAPES[customShape]) {
       shape = customShape;
-      shortLabel = '';
+      var refined = '';
+      if (customShape === 'boat') refined = hintShape('generic', type, '');
+      else if (customShape === 'base' || customShape === 'ring') refined = hintShape('target', type, '');
+      if (refined) {
+        shape = refined;
+        shortLabel = '';
+      } else if (shape === customShape) {
+        shortLabel = '';
+      }
     }
 
+    // ── 颜色只表达阵营：注解阵营色 > 红/蓝语义色 > 类别默认色（无阵营时兜底）──
+    var annotationFactionColor = String(u.factionColor || '').trim();
+    var fillColor = annotationFactionColor || factionColorValue || baseColor || '#64748b';
+    var ringColor = '';
+
     // 状态叠加：摧毁 → 灰底+叉；受损/压制/维修 → 角标
-    // 图例按类别合并，不应用状态变色
+    // 图例按类型合并，不应用状态变色（坠毁叉形除外）
     var badge = null, overlayCross = false, dim = false;
     var statusStyle = (u.statusStyle && typeof u.statusStyle === 'object')
       ? u.statusStyle
       : (u.statusKey ? STATUS_STYLES[String(u.statusKey).trim()] : null);
-    var styleApplies = !!statusStyle
-      && (!statusStyle.kinds || statusStyle.kinds.indexOf(kind) >= 0);
+    var styleKinds = statusStyle && statusStyle.kinds;
+    var styleKindsMatch = !styleKinds || styleKinds.indexOf(kind) >= 0
+      || (isEventKind(kind) && styleKinds.some(function (k) { return isEventKind(k); }));
+    var styleApplies = !!statusStyle && styleKindsMatch;
     if (forLegend) {
-      // 坠毁是独立图义，保留叉形；其余状态一律按类别本色出图例
-      if (kind === 'event_damage' && shape === 'cross') { overlayCross = true; }
+      if (isEventKind(kind) && eventFamily === 'damage' && shape === 'cross') { overlayCross = true; }
     } else if (styleApplies) {
       // 注解状态键优先
-      if (statusStyle.color) color = statusStyle.color;
+      if (statusStyle.color) fillColor = statusStyle.color;
       badge = statusStyle.badge || null;
       overlayCross = !!statusStyle.overlayCross;
       dim = !!statusStyle.dim;
-    } else if (hasText(status, '摧毁')) { overlayCross = true; dim = true; color = '#94a3b8'; }
-    else if (kind === 'event_strike' && hasText(status, '未命中')) { color = '#94a3b8'; }
+    } else if (hasText(status, '摧毁')) { overlayCross = true; dim = true; fillColor = '#94a3b8'; }
+    else if (isEventKind(kind) && hasText(status, '未命中')) { fillColor = '#94a3b8'; }
     else if (hasText(status, '重损')) badge = BADGE_COLORS.critical;
     else if (hasText(status, '中损') || hasText(status, '受损') || hasText(status, '压制')) badge = BADGE_COLORS.heavy;
     else if (hasText(status, '轻损') || hasText(status, '战损') || hasText(status, '维修')) badge = BADGE_COLORS.light;
     else if (statusToneOf(status) === 'bad') badge = BADGE_COLORS.critical;
     else if (statusToneOf(status) === 'warn') badge = BADGE_COLORS.light;
 
-    return { kind: kind, shape: shape, color: color, label: label, shortLabel: shortLabel,
-             group: KIND_GROUPS[kind] || '其它',
-             badge: badge, overlayCross: overlayCross, dim: dim };
+    return { kind: kind, shape: shape, color: fillColor, fillColor: fillColor, ringColor: ringColor,
+             label: label, shortLabel: shortLabel,
+             group: KIND_GROUPS[kind] || '其它', eventKind: eventFamily,
+             badge: badge, overlayCross: overlayCross, dim: dim, faction: faction };
   }
 
   function unitIconHtml(v, size, heading) {
@@ -1220,7 +1336,11 @@
       + shapeMarkup(v) + '</svg>';
     var badge = v.badge ? '<span class="sit-ic-badge" style="background:' + v.badge + '"></span>' : '';
     var cross = v.overlayCross ? '<svg class="sit-ic-x" viewBox="0 0 24 24">' + SIT_SHAPES.cross + '</svg>' : '';
-    return '<div class="sit-ic" style="width:' + size + 'px;height:' + size + 'px;background:' + v.color
+    var fill = v.fillColor || v.color || '#64748b';
+    var ring = v.ringColor || '#fff';
+    var ringWidth = v.ringColor ? 2.4 : 1.6;
+    return '<div class="sit-ic" style="width:' + size + 'px;height:' + size + 'px;background:' + fill
+      + ';border-color:' + ring + ';border-width:' + ringWidth + 'px'
       + (v.dim ? ';opacity:.7' : '') + '">' + svg + cross + badge + '</div>';
   }
 
@@ -1264,10 +1384,17 @@
     var rows = [];
     if (u.faction) rows.push(['阵营', u.faction]);
     if (v.label && v.label !== u.name) rows.push(['类型', v.label]);
+    var groupLabel = String(u.groupLabel || '').trim();
+    // 只展示有中文语义的实体组名（如“被探测实体/攻击方”），过滤 location 这类坐标组内部键
+    if (groupLabel && groupLabel !== v.label && groupLabel !== u.name
+        && /[\u4e00-\u9fa5]/.test(groupLabel)) {
+      rows.push(['实体组', groupLabel]);
+    }
     if (u.status) rows.push(['状态', u.status]);
     if (u.time) rows.push(['时间', u.time]);
     appendAttrRows(rows, u.attrs, {});
-    var html = '<b>' + esc(u.name || '军事单位') + '</b>';
+    var title = u.name || v.label || '军事单位';
+    var html = '<b>' + esc(title) + '</b>';
     rows.forEach(function (r) { html += '<br/>' + esc(r[0]) + '：' + esc(r[1]); });
     return html;
   }
@@ -1288,8 +1415,29 @@
     var pb = spec.playback === true ? {} : (spec.playback || {});
     var radiusMode = pb.radius || 'both';
     var trailOn = playbackOn && pb.trail !== false && !!window.turf;
-    var aircraft = [];
+    var tracks = [];
     var seenTracks = {};
+    var symbols = [], symbolMap = {};
+    function addSymbol(visual) {
+      var key = symbolKeyOfVisual(visual);
+      var row = symbolMap[key];
+      if (!row) {
+        row = symbolMap[key] = {
+          key: key, visual: visual, count: 0,
+          colors: {}, rings: {}, labels: {}, eventCount: 0, otherCount: 0,
+        };
+        symbols.push(row);
+      }
+      row.count += 1;
+      var fill = visual.fillColor || visual.color || '';
+      row.colors[fill] = (row.colors[fill] || 0) + 1;
+      var ring = visual.ringColor || '';
+      row.rings[ring] = (row.rings[ring] || 0) + 1;
+      if (isEventKind(visual.kind)) row.eventCount += 1;
+      else row.otherCount += 1;
+      if (visual.label) row.labels[visual.label] = (row.labels[visual.label] || 0) + 1;
+      return row;
+    }
     (spec.tracks || []).forEach(function (t) {
       if ((t.points || []).length < 2) return;
       var key = trackKeyOf(t);
@@ -1302,30 +1450,47 @@
       parts.reconSweep = trailOn && parts.reconCircle;
       parts.strikeSweep = trailOn && parts.strikeCircle;
       var last = (t.points || [])[(t.points || []).length - 1] || {};
-      aircraft.push({
-        key: key, name: t.name || key,
-        color: t.factionColor || FACTION_COLORS[t.faction] || hashColor(t.name),
-        visual: resolveUnitVisual({
-          unitKind: 'aircraft', type: t.category, faction: t.faction,
-          factionColor: t.factionColor, symbol: t.symbol,
-          name: t.name, heading: last.heading,
-        }, true),
-        parts: parts,
-      });
+      var visual = resolveUnitVisual({
+        // 航迹不再限定为飞机：实体类型/符号优先（舰船→水面舰艇符号），缺省回落飞机
+        unitKind: t.unitKind || t.kind || 'aircraft',
+        type: t.type || t.category, faction: t.faction,
+        factionColor: t.factionColor, symbol: t.symbol,
+        name: t.name, heading: last.heading,
+      }, true);
+      tracks.push({ key: key, parts: parts, visual: visual });
+      addSymbol(visual);
     });
 
-    var units = [], seenUnits = {};
     (spec.units || spec.points || []).forEach(function (u) {
-      var v = resolveUnitVisual(u, true);
-      var key = [v.kind, v.label, String(u.faction || ''), v.color].join('|');
-      var row = seenUnits[key];
-      if (!row) {
-        row = seenUnits[key] = {
-          key: key, label: v.label, visual: v, count: 0,
-        };
-        units.push(row);
+      addSymbol(resolveUnitVisual(u, true));
+    });
+
+    // 符号图例收口：同一形状+同一类型一行；标签优先用实际类型名/事件名，
+    // 保证设施类型、船型、事件类型各自成行且色块与地图一致。
+    symbols.forEach(function (row) {
+      var v = row.visual || {};
+      var common = mostCommonLabel(row.labels);
+      var shapeName = SHAPE_LABELS[v.shape] || '';
+      var label = '';
+      if (common && common !== v.kind && !/^[a-z_]+$/.test(common)) label = common;
+      if (!label) {
+        if (v.shortLabel) {
+          label = shapeName || common || '其它符号';
+        } else if (row.eventCount && !row.otherCount) {
+          label = EVENT_SHAPE_LABELS[v.shape] || shapeName || common || '事件';
+        } else {
+          label = shapeName || common || '其它符号';
+        }
       }
-      row.count += 1;
+      row.label = label;
+      var colors = Object.keys(row.colors || {});
+      var rings = Object.keys(row.rings || {});
+      // 同一类型通常同填充色；多色退回中性色。外环仅在归属单一色时展示，混阵营用白边
+      row.visual = Object.assign({}, v, {
+        color: colors.length === 1 ? colors[0] : '#64748b',
+        fillColor: colors.length === 1 ? colors[0] : '#64748b',
+        ringColor: rings.length === 1 ? rings[0] : '',
+      });
     });
 
     var circles = [], seenCircles = {};
@@ -1337,22 +1502,152 @@
       }
     });
 
-    // 全局组只在确实存在对应要素时出现
-    var hasReconCircle = circles.some(function (c) { return c.isRecon; })
-      || aircraft.some(function (a) { return a.parts.reconCircle; });
-    var hasStrikeCircle = circles.some(function (c) { return !c.isRecon; })
-      || aircraft.some(function (a) { return a.parts.strikeCircle; });
+    // 全局批量开关只在确实存在对应要素时出现
+    var trackHasRecon = (spec.tracks || []).some(function (t) { return toNum(t.reconRadiusKm) > 0; });
+    var trackHasStrike = (spec.tracks || []).some(function (t) { return toNum(t.strikeRadiusKm) > 0; });
+    var trackReconCircle = playbackOn && radiusMode !== 'strike' && trackHasRecon;
+    var trackStrikeCircle = playbackOn && radiusMode !== 'recon' && trackHasStrike;
+    var hasReconCircle = circles.some(function (c) { return c.isRecon; }) || trackReconCircle;
+    var hasStrikeCircle = circles.some(function (c) { return !c.isRecon; }) || trackStrikeCircle;
     var groups = [];
-    if (aircraft.length || circles.length) groups.push({ key: 'trackLine', label: '航迹线' });
-    if (aircraft.some(function (a) { return a.parts.reconSweep; })) {
-      groups.push({ key: 'reconSweep', label: '侦察扫掠区域' });
-    }
-    if (aircraft.some(function (a) { return a.parts.strikeSweep; })) {
-      groups.push({ key: 'strikeSweep', label: '打击扫掠区域' });
-    }
+    if (tracks.length) groups.push({ key: 'trackLine', label: '航迹线' });
+    if (trailOn && trackHasRecon) groups.push({ key: 'reconSweep', label: '侦察扫掠区域' });
+    if (trailOn && trackHasStrike) groups.push({ key: 'strikeSweep', label: '打击扫掠区域' });
     if (hasReconCircle) groups.push({ key: 'reconRange', label: '侦察范围圈' });
     if (hasStrikeCircle) groups.push({ key: 'strikeRange', label: '打击范围圈' });
-    return { groups: groups, aircraft: aircraft, units: units, circles: circles };
+    return { groups: groups, tracks: tracks, symbols: symbols, circles: circles };
+  }
+
+  // ── 实体弹窗：信息 + 控制按钮（逐实体显隐 / 航迹线 / 范围圈 / 扫掠带）──
+  function trackPopupHtml(track) {
+    var pts = track.points || [];
+    var first = pts[0] || {}, last = pts[pts.length - 1] || {};
+    var rows = [];
+    if (track.faction) rows.push(['阵营', track.faction]);
+    var typeText = track.type || track.category || '';
+    if (typeText) rows.push(['类型', typeText]);
+    if (track.missionId) rows.push(['任务', track.missionId]);
+    if (track.groupLabel) rows.push(['实体组', track.groupLabel]);
+    if (track.reconRadiusKm != null) rows.push(['侦察半径', track.reconRadiusKm + ' 公里']);
+    if (track.strikeRadiusKm != null) rows.push(['打击半径', track.strikeRadiusKm + ' 公里']);
+    if (first.time && last.time) rows.push(['时间', first.time + ' ～ ' + last.time]);
+    appendAttrRows(rows, last.attrs || first.attrs || track.attrs || [], {});
+    var html = '<b>' + esc(track.name || '航迹') + '</b>';
+    rows.forEach(function (r) { html += '<br/>' + esc(r[0]) + '：' + esc(r[1]); });
+    return html;
+  }
+
+  // 弹窗控制按钮：每次打开/点击后按最新状态重绘（按钮 active = 当前显示）
+  // ctx: { content: function(){ return { html, buttons:[{part,label,on}] } },
+  //        onToggle: function(part) -> false 表示关闭弹窗 }
+  function bindControlPopup(layer, ctx) {
+    function buttonsHtml(buttons) {
+      if (!buttons || !buttons.length) return '';
+      return '<div class="sit-popup-ctl">' + buttons.map(function (b) {
+        return '<button type="button" class="sit-ctl-btn' + (b.on ? ' active' : '')
+          + '" data-ctl="' + esc(b.part) + '">' + esc(b.label) + '</button>';
+      }).join('') + '</div>';
+    }
+    function render(root) {
+      var spec = ctx.content();
+      root.innerHTML = spec.html + buttonsHtml(spec.buttons);
+      Array.prototype.forEach.call(root.querySelectorAll('.sit-ctl-btn'), function (btn) {
+        L.DomEvent.disableClickPropagation(btn);
+        btn.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          var keep = ctx.onToggle(btn.getAttribute('data-ctl'));
+          if (keep === false) {
+            try { layer.closePopup(); } catch (e) { }
+            return;
+          }
+          render(root);
+        });
+      });
+    }
+    layer.bindPopup(function () { return ctx.content().html; });
+    layer.on('popupopen', function (e) {
+      var el = e.popup.getElement();
+      var root = el ? el.querySelector('.leaflet-popup-content') : null;
+      if (root) render(root);
+    });
+  }
+
+  // 航迹实体弹窗上下文：按钮按该航迹能力动态给出（显示该单位 / 航迹线 / 范围圈 / 扫掠带）
+  function trackPopupCtx(api, track) {
+    var state = ensureLayerState(api);
+    function findTrackState() {
+      var key = trackKeyOf(track);
+      if (!state.tracks[key]) state.tracks[key] = defaultTrackParts();
+      return { key: key, st: state.tracks[key] };
+    }
+    return {
+      content: function () {
+        var ts = findTrackState();
+        var btns = [
+          { part: 'all', label: '显示该单位', on: ts.st.all !== false },
+          { part: 'track', label: '航迹线', on: ts.st.track !== false },
+        ];
+        var hasRecon = toNum(track.reconRadiusKm) > 0;
+        var hasStrike = toNum(track.strikeRadiusKm) > 0;
+        if (hasRecon) {
+          btns.push({ part: 'reconCircle', label: '侦察范围圈', on: ts.st.reconCircle !== false });
+          if (window.turf) btns.push({ part: 'reconSweep', label: '侦察扫掠带', on: ts.st.reconSweep !== false });
+        }
+        if (hasStrike) {
+          btns.push({ part: 'strikeCircle', label: '打击范围圈', on: ts.st.strikeCircle !== false });
+          if (window.turf) btns.push({ part: 'strikeSweep', label: '打击扫掠带', on: ts.st.strikeSweep !== false });
+        }
+        return { html: trackPopupHtml(track), buttons: btns };
+      },
+      onToggle: function (part) {
+        var ts = findTrackState();
+        if (part === 'all') ts.st.all = ts.st.all === false;
+        else ts.st[part] = ts.st[part] === false;
+        if (api._applyVisibility) api._applyVisibility();
+        return ts.st.all !== false;   // 隐藏该单位后关闭弹窗
+      },
+    };
+  }
+
+  // 静态单位/事件点弹窗上下文：仅"显示该单位"单实体开关
+  function unitPopupCtx(api, unit, visual, entityKey, symbolKey) {
+    var state = ensureLayerState(api);
+    function isHidden() { return !!state.hiddenUnits[entityKey]; }
+    return {
+      content: function () {
+        return {
+          html: unitPopupHtml(unit, visual),
+          buttons: [{ part: 'visible', label: '显示该单位', on: !isHidden() }],
+        };
+      },
+      onToggle: function (part) {
+        if (part !== 'visible') return true;
+        if (isHidden()) delete state.hiddenUnits[entityKey];
+        else state.hiddenUnits[entityKey] = symbolKey;
+        if (api._applyVisibility) api._applyVisibility();
+        return !isHidden();
+      },
+    };
+  }
+
+  // 静态范围圈弹窗上下文："显示该范围"开关
+  function circlePopupCtx(api, circleKey, infoHtml) {
+    var state = ensureLayerState(api);
+    return {
+      content: function () {
+        return {
+          html: infoHtml,
+          buttons: [{ part: 'visible', label: '显示该范围', on: state.circles[circleKey] !== false }],
+        };
+      },
+      onToggle: function (part) {
+        if (part !== 'visible') return true;
+        state.circles[circleKey] = state.circles[circleKey] === false;
+        if (api._applyVisibility) api._applyVisibility();
+        return state.circles[circleKey] !== false;
+      },
+    };
   }
 
   function addLayerControl(L, map, spec, api, playbackOn) {
@@ -1369,24 +1664,29 @@
           entityGroupList.push(entityGroupMap[gk]);
         }
       });
-    if (!model.groups.length && !model.units.length && !model.aircraft.length
+    if (!model.groups.length && !model.symbols.length
         && !model.circles.length && !entityGroupList.length) return null;
     var state = ensureLayerState(api);
+    // 初始化逐航迹与静态圈状态：航迹默认只显示图标（其余部位关），静态圈默认隐藏
+    model.tracks.forEach(function (t) {
+      if (!state.tracks[t.key]) state.tracks[t.key] = defaultTrackParts();
+    });
+    model.circles.forEach(function (c) {
+      if (state.circles[c.key] === undefined) state.circles[c.key] = false;
+    });
 
-    function trackState(key) {
-      if (!state.tracks[key]) state.tracks[key] = defaultTrackParts();
-      return state.tracks[key];
-    }
     function unitSw(v) {
+      var fill = v.fillColor || v.color || '#64748b';
+      var ring = v.ringColor || '#fff';
+      var ringW = v.ringColor ? 2.4 : 1.6;
       return '<span class="sit-legend-sw" style="background:transparent">'
         + '<svg viewBox="0 0 24 24"><g transform="translate(2,2) scale(0.84)">'
-        + '<circle cx="12" cy="12" r="11.4" fill="' + v.color + '" stroke="#fff" stroke-width="1.6"/>'
+        + '<circle cx="12" cy="12" r="11.4" fill="' + fill + '" stroke="' + ring + '" stroke-width="' + ringW + '"/>'
         + shapeMarkup(v) + '</g></svg></span>';
     }
-    function cb(scope, key, part, checked) {
-      var attrs = ' type="checkbox" data-scope="' + scope + '" data-key="' + esc(key) + '"';
-      if (part) attrs += ' data-part="' + esc(part) + '"';
-      return '<input class="sit-legend-cb"' + attrs + (checked ? ' checked' : '') + '>';
+    function cb(scope, key, checked) {
+      return '<input class="sit-legend-cb" type="checkbox" data-scope="' + scope
+        + '" data-key="' + esc(key) + '"' + (checked ? ' checked' : '') + '>';
     }
     function circleSw(c) {
       return '<span class="sit-legend-circle" style="background:' + c.color
@@ -1394,68 +1694,48 @@
     }
 
     var groupRows = model.groups.map(function (g) {
-      return '<div class="sit-legend-row"><label>' + cb('group', g.key, '', state.groups[g.key] !== false)
+      return '<div class="sit-legend-row"><label>' + cb('group', g.key, state.groups[g.key] === true)
         + '<span>' + esc(g.label) + '</span></label></div>';
     }).join('');
     var entityGroupRows = entityGroupList.map(function (g) {
       return '<div class="sit-legend-row"><label>'
-        + cb('entityGroup', g.key, '', state.entityGroups[g.key] !== false)
+        + cb('entityGroup', g.key, state.entityGroups[g.key] !== false)
         + '<span>' + esc(g.label) + '</span></label></div>';
     }).join('');
-
-    var airRows = model.aircraft.map(function (a) {
-      var st = trackState(a.key);
-      var subs = [];
-      subs.push({ part: 'aircraft', label: '飞机图标' });
-      subs.push({ part: 'track', label: '航迹线' });
-      if (a.parts.reconCircle) subs.push({ part: 'reconCircle', label: '侦察范围圈' });
-      if (a.parts.strikeCircle) subs.push({ part: 'strikeCircle', label: '打击范围圈' });
-      if (a.parts.reconSweep) subs.push({ part: 'reconSweep', label: '侦察扫掠带' });
-      if (a.parts.strikeSweep) subs.push({ part: 'strikeSweep', label: '打击扫掠带' });
-      var subRows = subs.map(function (s) {
-        return '<div class="sit-legend-row sit-legend-subrow"><label>'
-          + cb('track', a.key, s.part, st[s.part] !== false)
-          + '<span>' + esc(s.label) + '</span></label></div>';
-      }).join('');
-      return '<div class="sit-legend-air">'
-        + '<div class="sit-legend-row sit-legend-air-head">'
-        + cb('track', a.key, 'all', st.all !== false)
-        + '<span class="sit-legend-caret">▶</span>' + unitSw(a.visual)
-        + '<span class="sit-legend-name">' + esc(a.name) + '</span>'
-        + '</div>'
-        + '<div class="sit-legend-subs" style="display:none">' + subRows + '</div>'
-        + '</div>';
+    // 符号图例：一个符号一行，勾选即批量显隐该符号下全部单位/航迹
+    var symbolRows = model.symbols.map(function (s) {
+      return '<div class="sit-legend-row"><label>'
+        + cb('symbol', s.key, state.symbols[s.key] !== false)
+        + unitSw(s.visual) + '<span>' + esc(s.label) + ' (' + s.count + ')</span>'
+        + '</label></div>';
     }).join('');
-
-    // 图例按军种/要素类型分组展示（空中/水面/水下/陆上/设施/太空/事件…）
-    var GROUP_ORDER = ['空中', '水面', '水下', '陆上', '设施', '太空', '事件',
-                       '人员', '组织', '任务', '区域', '资源', '其它'];
-    var unitGroups = {};
-    model.units.forEach(function (u) {
-      var g = (u.visual && u.visual.group) || '其它';
-      (unitGroups[g] = unitGroups[g] || []).push(u);
-    });
-    var unitRows = GROUP_ORDER.filter(function (g) { return !!unitGroups[g]; })
-      .concat(Object.keys(unitGroups).filter(function (g) {
-        return GROUP_ORDER.indexOf(g) < 0;
-      }))
-      .map(function (g) {
-        var rows = unitGroups[g].map(function (u) {
-          return '<div class="sit-legend-row"><label>'
-            + cb('unit', u.key, '', state.units[u.key] !== false)
-            + unitSw(u.visual) + '<span>' + esc(u.label) + '</span>'
-            + '</label></div>';
-        }).join('');
-        return '<div class="sit-legend-group"><div class="sit-legend-sub">'
-          + esc(g) + '</div>' + rows + '</div>';
-      }).join('');
-
     var circleRows = model.circles.map(function (c) {
       return '<div class="sit-legend-row"><label>'
-        + cb('circle', c.key, '', state.circles[c.key] !== false)
+        + cb('circle', c.key, state.circles[c.key] !== false)
         + circleSw(c) + '<span>' + esc(c.label) + '</span>'
         + '</label></div>';
     }).join('');
+
+    // 批量开关落盘：航迹各部位 / 静态范围圈（逐单位开关在单位弹窗中单独控制）
+    function applyBulkGroup(key, on) {
+      state.groups[key] = on;
+      var partOf = {
+        trackLine: 'track', reconRange: 'reconCircle', strikeRange: 'strikeCircle',
+        reconSweep: 'reconSweep', strikeSweep: 'strikeSweep',
+      }[key];
+      if (partOf) {
+        Object.keys(state.tracks).forEach(function (k) {
+          if (!state.tracks[k]) state.tracks[k] = defaultTrackParts();
+          state.tracks[k][partOf] = on;
+        });
+      }
+      if (key === 'reconRange' || key === 'strikeRange') {
+        var wantRecon = key === 'reconRange';
+        model.circles.forEach(function (c) {
+          if (!!c.isRecon === wantRecon) state.circles[c.key] = on;
+        });
+      }
+    }
 
     var LegendCtl = L.Control.extend({
       options: { position: 'bottomright' },
@@ -1467,10 +1747,9 @@
           + '<span class="sit-legend-reset" title="全部显示">全显</span>'
           + '<span class="sit-legend-toggle">收起 ▼</span></span></div>'
           + '<div class="sit-legend-body">'
-          + (groupRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">图层开关</div>' + groupRows + '</div>' : '')
+          + (groupRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">图层批量开关</div>' + groupRows + '</div>' : '')
+          + (symbolRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">符号（按符号显隐）</div>' + symbolRows + '</div>' : '')
           + (entityGroupRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">实体组</div>' + entityGroupRows + '</div>' : '')
-          + (airRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">飞机（逐架次）</div>' + airRows + '</div>' : '')
-          + (unitRows ? unitRows : '')
           + (circleRows ? '<div class="sit-legend-group"><div class="sit-legend-sub">范围圈</div>' + circleRows + '</div>' : '')
           + '</div>';
         var bodyEl = box.querySelector('.sit-legend-body');
@@ -1483,45 +1762,49 @@
           bodyEl.style.display = hidden ? '' : 'none';
           toggleEl.textContent = hidden ? '收起 ▼' : '展开 ▲';
         });
-        // 全显：恢复所有开关与勾选状态
+        // 勾选态同步（批量开关可能联动范围圈等勾选框）
+        function syncBoxes() {
+          Array.prototype.forEach.call(box.querySelectorAll('input[type="checkbox"]'), function (el) {
+            var scope = el.getAttribute('data-scope');
+            var key = el.getAttribute('data-key');
+            if (scope === 'group') el.checked = state.groups[key] === true;
+            else if (scope === 'symbol') el.checked = state.symbols[key] !== false;
+            else if (scope === 'entityGroup') el.checked = state.entityGroups[key] !== false;
+            else if (scope === 'circle') el.checked = state.circles[key] !== false;
+          });
+        }
+        // 全显：所有符号/图层/单实体全部恢复显示
         box.querySelector('.sit-legend-reset').addEventListener('click', function () {
           Object.keys(state.groups).forEach(function (k) { state.groups[k] = true; });
           Object.keys(state.tracks).forEach(function (k) {
-            var parts = defaultTrackParts();
-            Object.keys(parts).forEach(function (p) { state.tracks[k][p] = parts[p]; });
+            var st = state.tracks[k] || (state.tracks[k] = defaultTrackParts());
+            Object.keys(st).forEach(function (p) { st[p] = true; });
           });
-          Object.keys(state.units).forEach(function (k) { state.units[k] = true; });
+          Object.keys(state.symbols).forEach(function (k) { state.symbols[k] = true; });
+          state.hiddenUnits = {};
           Object.keys(state.circles).forEach(function (k) { state.circles[k] = true; });
           Object.keys(state.entityGroups || {}).forEach(function (k) { state.entityGroups[k] = true; });
-          Array.prototype.forEach.call(box.querySelectorAll('input[type="checkbox"]'), function (el) {
-            el.checked = true;
-          });
+          syncBoxes();
           api._applyVisibility();
-        });
-        // 逐机展开/收起（点复选框本身不触发）
-        box.addEventListener('click', function (e) {
-          var head = e.target && e.target.closest ? e.target.closest('.sit-legend-air-head') : null;
-          if (!head || (e.target.tagName === 'INPUT')) return;
-          var subs = head.parentNode.querySelector('.sit-legend-subs');
-          var caret = head.querySelector('.sit-legend-caret');
-          var open = subs.style.display === 'none';
-          subs.style.display = open ? '' : 'none';
-          if (caret) caret.textContent = open ? '▼' : '▶';
         });
         box.addEventListener('change', function (e) {
           var t = e.target;
           if (!t || t.tagName !== 'INPUT') return;
           var scope = t.getAttribute('data-scope');
           var key = t.getAttribute('data-key');
-          var part = t.getAttribute('data-part');
           var on = !!t.checked;
-          if (scope === 'group') state.groups[key] = on;
-          else if (scope === 'entityGroup') state.entityGroups[key] = on;
-          else if (scope === 'track') {
-            var st = trackState(key);
-            if (part === 'all') st.all = on; else st[part] = on;
-          } else if (scope === 'unit') state.units[key] = on;
+          if (scope === 'group') applyBulkGroup(key, on);
+          else if (scope === 'symbol') {
+            state.symbols[key] = on;
+            // 重新勾选符号行：清掉该符号下被单独隐藏的实体
+            if (on) {
+              Object.keys(state.hiddenUnits).forEach(function (ek) {
+                if (state.hiddenUnits[ek] === key) delete state.hiddenUnits[ek];
+              });
+            }
+          } else if (scope === 'entityGroup') state.entityGroups[key] = on;
           else if (scope === 'circle') state.circles[key] = on;
+          syncBoxes();
           api._applyVisibility();
         });
         return box;
@@ -1643,7 +1926,9 @@
     // 不创建自带播放条、不使用日内归一化（cfg.external / cfg.axis 由 SitMap.render 注入）
     var externalAxis = Array.isArray(cfg.axis) && cfg.axis.length ? cfg.axis : null;
     var tracks = (spec.tracks || []).filter(function (t) { return (t.points || []).length >= 2; });
-    if (!tracks.length) return null;
+    // 页级时间轴模式下即使没有航迹也建立回放：仅做事件点的时间门控
+    // （否则只有散点/事件点的页面拖动时间轴时地图无任何反应）
+    if (!tracks.length && !externalAxis) return null;
 
     var mode = cfg.radius || 'both';
     var wantStrike = mode !== 'recon';
@@ -1685,10 +1970,11 @@
       });
     });
     var dayCount = Object.keys(daySet).length;
-    var dayNorm = externalAxis ? false
-      : cfg.dayNormalize === true ? true
-        : cfg.dayNormalize === false ? false
-          : (dayCount > 1 && items.length >= 2);
+    // 页面级时间轴带 dayNormalized 标记时（跨日多航迹）由 SitMap 注入 dayNormalize:true，
+    // 把各架次按日内时刻叠加到同一虚拟日演示，避免同刻仅少数飞机在空
+    var dayNorm = cfg.dayNormalize === true ? true
+      : cfg.dayNormalize === false ? false
+        : (externalAxis ? false : (dayCount > 1 && items.length >= 2));
 
     // 生效时刻 et：归一化时为"当日 0 点起毫秒"（跨零点航迹累加一天保持单调递增，
     // 避免插值倒退），否则为真实毫秒；posAt/axis/airborneAt 统一使用 et
@@ -1717,23 +2003,29 @@
     });
 
     // 虚拟基准日：归一化时取时间轴最早的真实日期（跨零点已由 et 加天保持单调），
-    // 时间标签 = 基准日 0 点 + 日内毫秒；非归一化时直接用真实毫秒
+    // 时间标签 = 基准日 0 点 + 日内毫秒；非归一化时直接用真实毫秒。
+    // 页面级日内叠加轴由后端下发 baseDate，直接采用以保证与桶刻度同基准。
     var baseMs = 0;
     if (dayNorm) {
-      var minReal = null;
-      items.forEach(function (it) {
-        it.ts.forEach(function (v) {
-          if (v !== null && (minReal === null || v < minReal)) minReal = v;
+      var baseDay = cfg.baseDate ? parseTime(String(cfg.baseDate) + ' 00:00:00') : null;
+      if (baseDay !== null) {
+        baseMs = baseDay;
+      } else {
+        var minReal = null;
+        items.forEach(function (it) {
+          it.ts.forEach(function (v) {
+            if (v !== null && (minReal === null || v < minReal)) minReal = v;
+          });
         });
-      });
-      baseMs = minReal === null ? 0 : dayStartMs(minReal);
+        baseMs = minReal === null ? 0 : dayStartMs(minReal);
+      }
     }
 
     // 事件类点的生效时刻：与航迹同一口径（归一化时 = 当日 0 点起毫秒）。
     // 只收事件语义（打击/战损/侦察发现）的点——静态阵地即便带记录时间也保持常显。
     var eventMoments = [];
     (spec.units || spec.points || []).forEach(function (p) {
-      if (normalizeUnitKind(p).indexOf('event_') !== 0) return;
+      if (!isEventKind(normalizeUnitKind(p))) return;
       if (toNum(p.lng) === null || toNum(p.lat) === null) return;
       var v = parseTime(p.time);
       if (v === null) return;
@@ -1745,11 +2037,16 @@
     // 2. 旧式回放由航迹点/事件时刻去重排序生成，标签统一为 YYYY-MM-DD HH:MM:SS。
     var axis;
     if (externalAxis) {
+      // 日内叠加模式：外部桶时刻换算为"当日 0 点起毫秒"，与航迹 it.et 同口径
       axis = externalAxis.map(function (b) {
-        return { t: parseTime(b && b.t), label: String((b && b.label) || '') };
-      }).filter(function (b) { return b.t !== null; })
-        .sort(function (a, b) { return a.t - b.t })
-        .map(function (b) { return { t: b.t, label: b.label || fmtDateTime(b.t) }; });
+        var ms = parseTime(b && b.t);
+        if (ms === null) return null;
+        return { t: dayNorm ? ms - baseMs : ms, label: String((b && b.label) || '') };
+      }).filter(function (b) { return b !== null; })
+        .sort(function (a, b) { return a.t - b.t; })
+        .map(function (b) {
+          return { t: b.t, label: b.label || fmtDateTime(dayNorm ? baseMs + b.t : b.t) };
+        });
     } else {
       var axisMap = {};
       items.forEach(function (it) {
@@ -1864,22 +2161,25 @@
       clearLine(it);
     }
 
-    // 飞机图标：机型象形符号、机头朝当前航向；只更新位置与朝向，不重建 DOM
+    // 实体图标：按航迹实体类型取象形符号（缺省飞机）、机头朝当前航向；只更新位置与朝向，不重建 DOM
     function renderPlane(it, pos) {
       var vis = it.vis;
       var ll = toLatLng(pos.lng, pos.lat);
       if (!vis.plane) {
         vis.plane = L.marker(ll, {
           icon: createUnitIcon(L, {
-            unitKind: 'aircraft', name: it.track.name, faction: it.track.faction,
+            unitKind: it.track.unitKind || it.track.kind || 'aircraft',
+            name: it.track.name, faction: it.track.faction,
             factionColor: it.track.factionColor, symbol: it.track.symbol,
-            type: it.track.category, heading: pos.heading,
+            type: it.track.type || it.track.category, heading: pos.heading,
           }, { size: 30, heading: pos.heading }),
           zIndexOffset: 600, keyboard: false,
         });
-        vis.plane.bindTooltip(esc(it.track.name || '飞机'), {
+        vis.plane.bindTooltip(esc(it.track.name || '实体'), {
           direction: 'top', offset: [0, -16], className: 'sit-ic-tip',
         });
+        // 点击移动中的实体：弹出信息 + 控制按钮（显示该单位/航迹线/范围圈/扫掠带）
+        bindControlPopup(vis.plane, trackPopupCtx(api, it.track));
         vis.plane.addTo(map);
         vis.rot = toNum(pos.heading);
       } else {
@@ -1932,10 +2232,10 @@
       ref.shown = visible;
     }
 
-    // 事件点可见性 = 时间门控 && 阵营匹配 && 所属要素分组开关
+    // 事件点可见性 = 阵营匹配 && 符号开关 / 单实体隐藏 / 实体组开关（由 api._unitAllowed 统一判定）
     function eventAllowed(ref) {
       if (ref.faction && !factionAllowed(ref.faction)) return false;
-      if (ref.unitKey && api._unitVisible && !api._unitVisible(ref.unitKey)) return false;
+      if (api._unitAllowed && !api._unitAllowed(ref)) return false;
       return true;
     }
 
@@ -1947,14 +2247,15 @@
     }
 
     // 由 SitMap.render 的 units 渲染调用：把事件点交给播放器按时刻显隐
-    // meta: { faction, unitKey } —— 供阵营筛选与图例分组开关使用
+    // meta: { faction, symbolKey, entityKey, groupKey } —— 供阵营/符号/单实体/实体组开关使用
     function registerEvent(marker, timeText, container, meta) {
       var v = parseTime(timeText);
       var info = meta || {};
       if (v === null) {
         // 时间缺失/不可解析：常显（与历史行为一致），但仍受阵营/分组开关控制
         var ref0 = { marker: marker, et: null, container: container || null, shown: false,
-                     faction: info.faction || '', unitKey: info.unitKey || '' };
+                     faction: info.faction || '', symbolKey: info.symbolKey || '',
+                     entityKey: info.entityKey || '', groupKey: info.groupKey || '' };
         eventRefs.push(ref0);
         setEventShown(ref0, eventAllowed(ref0));
         return;
@@ -1962,7 +2263,8 @@
       var ref = {
         marker: marker, et: dayNorm ? (v - dayStartMs(v)) : v,
         container: container || null, shown: false,
-        faction: info.faction || '', unitKey: info.unitKey || '',
+        faction: info.faction || '', symbolKey: info.symbolKey || '',
+        entityKey: info.entityKey || '', groupKey: info.groupKey || '',
       };
       eventRefs.push(ref);
       // 播放器创建时已渲染过首帧，这里按当前时刻立即判定，避免首帧闪出未到时刻的事件
@@ -2126,8 +2428,9 @@
       on: function (fn) { if (typeof fn === 'function') listeners.push(fn); return playback; },
       off: function (fn) { listeners = listeners.filter(function (f) { return f !== fn; }); return playback; },
       current: function () {
+        var tt = axis[idx] ? (dayNorm ? baseMs + axis[idx].t : axis[idx].t) : null;
         return { index: idx, time: axis[idx] ? axis[idx].label : '',
-                 t: axis[idx] ? fmtDateTime(axis[idx].t) : '' };
+                 t: tt === null ? '' : fmtDateTime(tt) };
       },
       // 页面级时间轴联动：外部时钟直接按桶索引驱动重绘（不改动内部计时器）
       seekIndex: function (i, silent) {
@@ -2138,7 +2441,9 @@
         if (!silent) emit();
       },
       axis: function () {
-        return axis.map(function (b) { return { t: fmtDateTime(b.t), label: b.label }; });
+        return axis.map(function (b) {
+          return { t: fmtDateTime(dayNorm ? baseMs + b.t : b.t), label: b.label };
+        });
       },
       // 把事件类点交给播放器按事件时刻显隐（由 units 渲染调用）
       registerEvent: registerEvent,
@@ -2240,6 +2545,12 @@
     });
   }
 
+  // 时间轴是否为跨日航迹的日内叠加虚拟日轴（后端 build_page_timeline 下发标记）
+  function timelineDayNormalized() {
+    return !!(state && state.data && state.data.timeline
+      && state.data.timeline.dayNormalized);
+  }
+
   // 向宿主浮层同步当前时刻（宿主据此绘制进度线、时刻与按钮状态）
   function postTimelineState(s) {
     try {
@@ -2247,6 +2558,7 @@
         type: 'ipage:timeline',
         index: s.index, total: s.total, ratio: s.ratio,
         time: s.time, t: s.t, playing: s.playing,
+        dayNormalized: timelineDayNormalized(),
       }, '*');
     } catch (e) { }
   }
@@ -2269,7 +2581,8 @@
   }
 
   function createTimelineInstance(axis) {
-    var idx = 0;
+    // 态势页面定位"描述当前最新态势"：时钟初始索引指向最后一个刻度（滑块停在最右）
+    var idx = Math.max(0, axis.length - 1);
     var playing = false;
     var timer = null;
     var listeners = [];
@@ -2336,7 +2649,8 @@
 
     function reset() {
       pause();
-      idx = 0;
+      // 重置 = 回到默认状态（最新时刻），与页面初始定位一致
+      idx = Math.max(0, total - 1);
       notify();
     }
 
@@ -2502,7 +2816,7 @@
           _clickFns: [],
           _userInteracted: false,
         };
-        // 图层可见性状态在同一容器重渲染间保留（默认全显）
+        // 图层可见性状态在同一容器重渲染间保留（默认只显示符号，其余图层收进图例）
         ensureLayerState(api);
         // 用户一旦交互（拖动/缩放/双击），永久锁定视图，后续重渲染不再自动适配
         map.on('mousedown touchstart wheel dblclick', function () { api._userInteracted = true; });
@@ -2519,28 +2833,45 @@
       var bounds = [];
       function pushBounds(ll) { bounds.push(ll); }
 
-      // 逐机图层可见性：阵营 && 总开关 && 全局组 && 子项
+      // 航迹符号键（按 track 缓存，避免回放逐帧重复解析符号）
+      function trackSymbolKey(track) {
+        if (!track) return '';
+        if (track.__sitSymbolKey) return track.__sitSymbolKey;
+        var pts = track.points || [];
+        var last = pts[pts.length - 1] || {};
+        var v = resolveUnitVisual({
+          unitKind: track.unitKind || track.kind || 'aircraft',
+          type: track.type || track.category, faction: track.faction,
+          factionColor: track.factionColor, symbol: track.symbol,
+          name: track.name, heading: last.heading,
+        }, true);
+        track.__sitSymbolKey = symbolKeyOfVisual(v);
+        return track.__sitSymbolKey;
+      }
+      // 逐实体图层可见性：阵营 && 实体组 && 符号开关 && 单位总开关 && 部位开关
       api._partVisible = function (track, part) {
         if (!factionAllowed(track && track.faction)) return false;
         var entityGroup = track && track.groupKey;
         if (entityGroup && layerState.entityGroups[entityGroup] === false) return false;
+        if (layerState.symbols[trackSymbolKey(track)] === false) return false;
         var key = trackKeyOf(track);
         var st = layerState.tracks[key];
         if (!st) st = layerState.tracks[key] = defaultTrackParts();
         if (st.all === false) return false;
-        var group = TRACK_PART_GROUPS[part];
-        if (group && layerState.groups[group] === false) return false;
         return st[part] !== false;
       };
-      api._unitVisible = function (key, groupKey) {
-        if (groupKey && layerState.entityGroups[groupKey] === false) return false;
-        return !key || layerState.units[key] !== false;
+      // 单位/事件点统一可见性判定（ref: { faction, symbolKey, entityKey, groupKey }）
+      api._unitAllowed = function (ref) {
+        if (ref.faction && !factionAllowed(ref.faction)) return false;
+        if (ref.groupKey && layerState.entityGroups[ref.groupKey] === false) return false;
+        if (ref.symbolKey && layerState.symbols[ref.symbolKey] === false) return false;
+        if (ref.entityKey && layerState.hiddenUnits[ref.entityKey]) return false;
+        return true;
       };
       // 统一应用静态图层显隐，并刷新回放当前帧
       api._applyVisibility = function () {
         refs.units.forEach(function (ref) {
-          var groupOk = !ref.groupKey || layerState.entityGroups[ref.groupKey] !== false;
-          var show = factionAllowed(ref.faction) && groupOk && layerState.units[ref.key] !== false;
+          var show = api._unitAllowed(ref);
           try {
             if (ref.cluster) {
               if (show) ref.cluster.addLayer(ref.layer); else ref.cluster.removeLayer(ref.layer);
@@ -2566,9 +2897,8 @@
           setLayer(ref.endMarker, showPlane);
         });
         refs.circles.forEach(function (ref) {
-          var groupOk = layerState.groups[ref.isRecon ? 'reconRange' : 'strikeRange'] !== false;
           var entityOk = !ref.groupKey || layerState.entityGroups[ref.groupKey] !== false;
-          var show = factionAllowed(ref.faction) && groupOk && entityOk
+          var show = factionAllowed(ref.faction) && entityOk
             && layerState.circles[ref.key] !== false;
           try {
             if (show) { if (!map.hasLayer(ref.layer)) ref.layer.addTo(map); }
@@ -2592,16 +2922,22 @@
       }
       var playbackSpec = spec;
       if (pageTimeline) {
-        // 把页面统一刻度注入旧播放器的渲染层：外部时钟 + 关闭归一化 + 不建自带播放条
+        // 把页面统一刻度注入旧播放器的渲染层：外部时钟 + 不建自带播放条。
+        // 跨日航迹的页面时间轴带 dayNormalized 标记：启用日内归一化，各架次按日内时刻
+        // 叠加到同一虚拟日演示（否则同刻仅少数飞机在空，多数时间画面为空）。
+        var tlMeta = (state && state.data && state.data.timeline) || {};
         playbackSpec = Object.assign({}, spec, {
           playback: Object.assign({}, (spec.playback === true ? {} : (spec.playback || {})), {
-            axis: pageTimeline.axis(), external: true, showBar: false, dayNormalize: false,
+            axis: pageTimeline.axis(), external: true, showBar: false,
+            dayNormalize: tlMeta.dayNormalized === true,
+            baseDate: tlMeta.baseDate || '',
           }),
         });
       }
-      if ((spec.playback || pageTimeline) && (spec.tracks || []).length) {
+      if (spec.playback || pageTimeline) {
+        // 页面时间轴存在即建立回放：有航迹走逐帧航迹渲染，无航迹时仅做事件点时间门控
         api.playback = createPlayback(L, map, playbackSpec, api);
-        api._layers.playback = api.playback;
+        if (api.playback) api._layers.playback = api.playback;
       }
       if (api.playback && pageTimeline) {
         // 首帧对齐页面时钟当前索引，之后仅按桶索引变化重绘（避免地图与图表不同刻）
@@ -2615,11 +2951,11 @@
       }
       var playbackOn = !!api.playback;
 
-      // ── 单位/事件点（象形符号，超阈值自动聚合）──
+      // ── 单位/事件点（象形符号；默认不聚合，仅显式 clusterPoints:true 时聚合）──
       // 回放开启时，带可解析时间的事件类点（打击/战损/侦察发现）交给播放器按"事件时刻"
       // 加入地图并此后常显；单位/阵地等非事件点、以及时间不可解析的点保持常显。
       var units = spec.units || spec.points || [];
-      var useCluster = !!L.markerClusterGroup && (spec.clusterPoints || units.length > 300);
+      var useCluster = !!L.markerClusterGroup && spec.clusterPoints === true;
       var cluster = useCluster ? L.markerClusterGroup({
         chunkedLoading: true, maxClusterRadius: 56, showCoverageOnHover: false, zoomToBoundsOnClick: true,
       }) : null;
@@ -2629,21 +2965,32 @@
         var ll = toLatLng(p.lng, p.lat);
         pushBounds(ll);
         var unit = {
-          unitKind: p.unitKind || p.kind, name: p.name, faction: p.faction,
+          unitKind: p.unitKind || p.kind, eventKind: p.eventKind,
+          name: p.name, faction: p.faction,
           type: p.type, status: p.status, time: p.time, heading: p.heading,
           props: p.props || {}, attrs: p.attrs || [],
           groupKey: p.groupKey || '', groupLabel: p.groupLabel || '',
+          // 透传注解视觉字段，保证地图符号与图例按同一口径解析（否则 symbol 丢失符号键不一致）
+          symbol: p.symbol, factionColor: p.factionColor, groupColor: p.groupColor,
+          statusKey: p.statusKey, statusStyle: p.statusStyle, id: p.id,
         };
         var visual = resolveUnitVisual(unit);
-        var marker = L.marker(ll, { icon: createUnitIcon(L, unit), riseOnHover: true, keyboard: false });
-        marker.bindPopup(unitPopupHtml(unit, visual));
-        marker.bindTooltip(esc(unit.name || ''), {
+        var symbolKey = symbolKeyOfVisual(visual);
+        // 单实体键：优先 id + 坐标 + 时间，保证同一实体跨重渲染可保持隐藏状态
+        var entityKey = ['u', visual.kind, String(p.id || unit.name || ''),
+          String(p.lng), String(p.lat), String(unit.time || '')].join('|');
+        var marker = L.marker(ll, {
+          icon: createUnitIcon(L, unit), riseOnHover: true, keyboard: false,
+        });
+        // 点击弹窗：信息 + 控制按钮（显示该单位）
+        bindControlPopup(marker, unitPopupCtx(api, unit, visual, entityKey, symbolKey));
+        marker.bindTooltip(esc(unit.name || visual.label || ''), {
           direction: 'top', offset: [0, -12], className: 'sit-ic-tip',
           permanent: !!spec.showLabels,
         });
         var feat = {
           kind: 'unit', name: unit.name || '', faction: unit.faction || '',
-          unitKind: visual.kind, type: unit.type || '', status: unit.status || '',
+          unitKind: visual.kind, type: unit.type || visual.label || '', status: unit.status || '',
           time: unit.time || '', lng: toNum(p.lng), lat: toNum(p.lat),
           props: unit.props, attrs: unit.attrs,
           groupKey: unit.groupKey, groupLabel: unit.groupLabel,
@@ -2652,19 +2999,18 @@
           clickFns.forEach(function (fn) { fn(feat); });
         });
         featureLayers.push({ layer: marker, feature: feat });
-        // 单位分组开关键：与图例 buildLegendModel 的口径保持一致
-        var unitKey = [visual.kind, visual.label, String(unit.faction || ''), visual.color].join('|');
-        // 事件语义判定复用 normalizeUnitKind，避免与符号解析各自维护一套类别映射
-        var eventGated = playbackOn && normalizeUnitKind(unit).indexOf('event_') === 0;
+        // 事件语义判定复用 normalizeUnitKind/isEventKind，避免与符号解析各自维护一套类别映射
+        var eventGated = playbackOn && isEventKind(normalizeUnitKind(unit));
         if (eventGated) {
           api.playback.registerEvent(marker, unit.time, cluster,
-            { faction: unit.faction || '', unitKey: unitKey });
+            { faction: unit.faction || '', symbolKey: symbolKey, entityKey: entityKey,
+              groupKey: unit.groupKey || '' });
         } else {
-          refs.units.push({ layer: marker, key: unitKey, faction: unit.faction || '',
-                            cluster: cluster, unit: unit, groupKey: unit.groupKey });
-          var unitShow = factionAllowed(unit.faction)
-            && (!unit.groupKey || layerState.entityGroups[unit.groupKey] !== false)
-            && layerState.units[unitKey] !== false;
+          refs.units.push({ layer: marker, symbolKey: symbolKey, entityKey: entityKey,
+                            faction: unit.faction || '', cluster: cluster, unit: unit,
+                            groupKey: unit.groupKey || '' });
+          var unitShow = api._unitAllowed({ faction: unit.faction || '', symbolKey: symbolKey,
+            entityKey: entityKey, groupKey: unit.groupKey || '' });
           if (cluster) { if (unitShow) cluster.addLayer(marker); }
           else if (unitShow) marker.addTo(map);
         }
@@ -2704,26 +3050,9 @@
           props: lastPoint.props || firstPoint.props || {},
           attrs: trackAttrs, groupKey: trackGroupKey, groupLabel: trackGroupLabel,
         };
-        var timeRange = firstPoint.time && lastPoint.time
-          ? '<br/>' + esc(firstPoint.time) + ' ～ ' + esc(lastPoint.time) : '';
-        var catInfo = track.category ? '<br/>机型：' + esc(track.category) : '';
-        var missionInfo = track.missionId ? '<br/>任务：' + esc(track.missionId) : '';
-        var radiusInfo = '';
-        if (track.strikeRadiusKm != null) {
-          radiusInfo += '<br/>打击半径：' + esc(track.strikeRadiusKm) + '公里';
-        }
-        if (track.reconRadiusKm != null) {
-          radiusInfo += '<br/>侦察半径：' + esc(track.reconRadiusKm) + '公里';
-        }
         var trackAttrRows = [];
         appendAttrRows(trackAttrRows, trackAttrs, {});
-        var trackAttrInfo = trackAttrRows.map(function (row) {
-          return '<br/>' + esc(row[0]) + '：' + esc(row[1]);
-        }).join('');
-        line.bindPopup('<b>' + esc(track.name || '航迹') + '</b>'
-          + (track.faction ? '（' + esc(track.faction) + '）' : '')
-          + (trackGroupLabel ? '<br/>实体组：' + esc(trackGroupLabel) : '')
-          + catInfo + missionInfo + radiusInfo + timeRange + trackAttrInfo);
+        line.bindPopup(trackPopupHtml(track));
         line.on('click', function () { clickFns.forEach(function (fn) { fn(feat); }); });
         line.addTo(map);
         featureLayers.push({ layer: line, feature: feat });
@@ -2734,9 +3063,10 @@
         startMarkers.push(startMarker);
         // 终点（最新位置）：机型象形符号，机头朝向最后一点的航向
         var endUnit = {
-          unitKind: 'aircraft', name: track.name, faction: track.faction,
+          unitKind: track.unitKind || track.kind || 'aircraft', eventKind: track.eventKind,
+          name: track.name, faction: track.faction,
           factionColor: track.factionColor, symbol: track.symbol,
-          type: track.category, heading: lastPoint.heading,
+          type: track.type || track.category, heading: lastPoint.heading,
         };
         var endMarker = L.marker(coords[coords.length - 1], {
           icon: createUnitIcon(L, endUnit, { size: 30 }),
@@ -2745,6 +3075,8 @@
         endMarker.bindTooltip(esc(track.name || '') + ' 最新位置', {
           direction: 'top', offset: [0, -14], className: 'sit-ic-tip', permanent: !!spec.showAircraftLabels,
         });
+        // 点击终点符号：信息 + 控制按钮（显示该单位/航迹线/范围圈/扫掠带）
+        bindControlPopup(endMarker, trackPopupCtx(api, track));
         endMarker.on('click', function () { clickFns.forEach(function (fn) { fn(feat); }); });
         endMarker.addTo(map);
         featureLayers.push({ layer: endMarker, feature: feat });
@@ -2790,14 +3122,16 @@
         var circleAttrInfo = circleAttrRows.map(function (row) {
           return '<br/>' + esc(row[0]) + '：' + esc(row[1]);
         }).join('');
-        circle.bindPopup('<b>' + esc(c.name || '范围') + '</b>'
+        var circleInfo = '<b>' + esc(c.name || '范围') + '</b>'
           + (c.faction ? '（' + esc(c.faction) + '）' : '')
           + '<br/>' + esc(c.rangeType || (isRecon ? '侦察范围' : '打击范围'))
-          + '<br/>半径 ' + esc(c.radiusKm) + '公里' + circleAttrInfo);
+          + '<br/>半径 ' + esc(c.radiusKm) + '公里' + circleAttrInfo;
+        var circleMeta = circleMetaOf(c);
+        // 点击范围圈：信息 + "显示该范围"开关
+        bindControlPopup(circle, circlePopupCtx(api, circleMeta.key, circleInfo));
         circle.on('click', function () { clickFns.forEach(function (fn) { fn(feat); }); });
         circle.addTo(map);
         featureLayers.push({ layer: circle, feature: feat });
-        var circleMeta = circleMetaOf(c);
         refs.circles.push({
           layer: circle, key: circleMeta.key, faction: c.faction || '',
           isRecon: circleMeta.isRecon, data: c, groupKey: c.groupKey || '',

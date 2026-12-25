@@ -831,6 +831,21 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
             item["symbol"] = symbol_hint
         return item
 
+    def attach_event_meta(item: Dict[str, Any], type_value: str = "") -> Dict[str, Any]:
+        """事件类要素写入事件家族与中文类型名（非事件要素保持不变）。"""
+        item_kind = str(item.get("unitKind") or item.get("kind") or "")
+        if not (field_resolver.is_event_unit_kind(table_unit_kind)
+                or field_resolver.is_event_unit_kind(item_kind)):
+            return item
+        symbol_key = str(item.get("symbol") or symbol_hint or "")
+        raw_type = str(type_value or item.get("type") or item.get("category") or "")
+        event_kind, label, _shape = field_resolver.event_visual_of(
+            symbol_key, item_kind or table_unit_kind, raw_type)
+        item["eventKind"] = event_kind
+        if not str(item.get("type") or "").strip():
+            item["type"] = label
+        return item
+
     def attach_status_key(item: Dict[str, Any], row: Dict[str, Any],
                           group_hint: str = "") -> Dict[str, Any]:
         """写入状态规范键与可选的注解样式（statusStyle）；多状态列按坐标组名绑定。"""
@@ -910,6 +925,7 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                 } for p in pts],
             }
             attach_symbol(track)
+            attach_event_meta(track)
             attach_faction(track, row, acid)
             attach_status_key(track, row)
             out.append(track)
@@ -944,6 +960,7 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                      "points": [{"lng": lng1, "lat": lat1, "seq": 0, "time": None},
                                 {"lng": lng2, "lat": lat2, "seq": 1, "time": None}]}
             attach_symbol(track)
+            attach_event_meta(track)
             attach_faction(track, row, acid)
             attach_status_key(track, row)
             ft_tracks.append(track)
@@ -1073,6 +1090,7 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                         "status": str(row.get(unit_status_field) or "") if unit_status_field else "",
                     }
                     attach_symbol(unit)
+                    attach_event_meta(unit, unit.get("type") or "")
                     attach_group_measures(unit, row, ge)
                     if ge:
                         attach_group_meta(unit, ge)
@@ -1150,6 +1168,7 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                             "time": str(r0.get(time_field)) if time_field and r0.get(time_field) is not None else None,
                         }
                         attach_symbol(lone)
+                        attach_event_meta(lone, lone.get("type") or "")
                         attach_group_measures(lone, r0, group_entry)
                         attach_group_meta(lone, group_entry)
                         attach_attrs(lone, r0, coord_group)
@@ -1195,6 +1214,7 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                     if multi_source:
                         track["entityId"] = acid
                     attach_symbol(track)
+                    attach_event_meta(track, track.get("category") or "")
                     attach_group_meta(track, group_entry)
                     attach_faction(track, group_rows[0], acid, group_entry)
                     attach_status_key(track, group_rows[0], coord_group)
@@ -1207,6 +1227,144 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
             if tracks:
                 return done({"kind": "tracks", "tracks": tracks, "points": lone_points,
                              "units": lone_points, "circles": []})
+
+    # ── 自动串轨：注解声明实体键+时间列的"移动实体"，按实体串联为航迹 ──
+    # 规划为 points 时（如"最新位置分布"），同一实体每个时刻的记录会被输出成独立
+    # 散点：整段历史堆在地图上、时间轴无回放、图例计数失真。这里把坐标确实随时间
+    # 变化的实体自动输出为 tracks（复用回放链路），坐标恒定的实体去重保留最新一条。
+    # 仅对注解显式声明 trackGroupKey 的数据集生效，避免误判无注解数据。
+    annotated_track_keys: List[str] = []
+    raw_track_keys = resolver.dataset_semantic.get("trackGroupKey")
+    if isinstance(raw_track_keys, list):
+        resolved_keys = [existing_col(col) for col in raw_track_keys]
+        if resolved_keys and all(resolved_keys):
+            annotated_track_keys = [col for col in resolved_keys if col]
+    if annotated_track_keys and time_field \
+            and not field_resolver.is_event_unit_kind(table_unit_kind):
+        entry_at = _pick_coord_pair_entry(pairs, ("track",))
+        if not entry_at:
+            entry_at = _pick_coord_pair_entry(pairs)
+        if entry_at:
+            at_group_hint, at_lng, at_lat = entry_at
+            at_rows_by_key: Dict[str, List[Dict[str, Any]]] = {}
+            for row in rows:
+                lng_v, lat_v = _to_float(row.get(at_lng)), _to_float(row.get(at_lat))
+                if lng_v is None or lat_v is None:
+                    continue
+                ekey = "|".join(str(row.get(col) or "") for col in annotated_track_keys)
+                if not ekey.strip("|"):
+                    continue
+                at_rows_by_key.setdefault(ekey, []).append(row)
+            moving_keys = []
+            for ek, group_rows in at_rows_by_key.items():
+                if len(group_rows) < 2:
+                    continue
+                coords = {
+                    (round(_to_float(r.get(at_lng)) or 0, 4),
+                     round(_to_float(r.get(at_lat)) or 0, 4))
+                    for r in group_rows
+                }
+                if len(coords) >= 2:
+                    moving_keys.append(ek)
+            if moving_keys:
+                at_single_group = None
+                for item in active_groups:
+                    if item["lng"] == at_lng and item["lat"] == at_lat:
+                        at_single_group = group_by_key(item["key"])
+                        break
+                at_fields = group_fields_of(at_single_group)
+                at_name_field = existing_col(at_fields.get("name")) or name_field
+                at_id_field = existing_col(at_fields.get("id")) or id_field
+                at_sort_field = seq_field or time_field
+                at_per_track = max(20, min(
+                    _MAX_POINTS_PER_TRACK,
+                    config.IPAGE_MAP_POINT_LIMIT // max(1, len(at_rows_by_key))))
+                at_tracks: List[Dict[str, Any]] = []
+                at_static_units: List[Dict[str, Any]] = []
+                at_total_points = 0
+                for ek, group_rows in at_rows_by_key.items():
+                    if ek not in moving_keys:
+                        # 坐标恒定的实体（静态目标/阵地）：同实体多条记录只保留最新一条
+                        latest_row = max(group_rows,
+                                         key=lambda r: str(r.get(time_field) or ""))
+                        lng_v = _to_float(latest_row.get(at_lng))
+                        lat_v = _to_float(latest_row.get(at_lat))
+                        s_name = str(latest_row.get(at_name_field) or "") if at_name_field else ""
+                        s_id = str(latest_row.get(at_id_field) or "") if at_id_field else ""
+                        s_type = str(latest_row.get(type_field) or "") if type_field else ""
+                        s_unit = {
+                            "lng": lng_v, "lat": lat_v, "name": s_name[:40],
+                            "kind": table_unit_kind or s_type or "other",
+                            "unitKind": table_unit_kind or "other",
+                            "id": s_id, "type": s_type,
+                            "status": str(latest_row.get(status_field) or "") if status_field else "",
+                            "time": str(latest_row.get(time_field)) if latest_row.get(time_field) is not None else None,
+                            "props": {k: v for k, v in latest_row.items()
+                                      if k not in (at_lng, at_lat)},
+                        }
+                        attach_symbol(s_unit)
+                        attach_event_meta(s_unit, s_type)
+                        attach_group_measures(s_unit, latest_row, at_single_group)
+                        if at_single_group:
+                            attach_group_meta(s_unit, at_single_group)
+                        attach_attrs(s_unit, latest_row, at_group_hint)
+                        attach_faction(s_unit, latest_row, s_id, at_single_group)
+                        attach_status_key(s_unit, latest_row, at_group_hint)
+                        at_static_units.append(s_unit)
+                        continue
+                    group_rows = sorted(group_rows,
+                                        key=lambda r: _ordered_key(r.get(at_sort_field)))
+                    indices = _thin_indices(len(group_rows), at_per_track)
+                    at_points = []
+                    for i in indices:
+                        if at_total_points + len(at_points) >= config.IPAGE_MAP_POINT_LIMIT:
+                            break
+                        r = group_rows[i]
+                        pt = {
+                            "lng": _to_float(r.get(at_lng)),
+                            "lat": _to_float(r.get(at_lat)),
+                            "seq": r.get(seq_field) if seq_field else None,
+                            "time": str(r.get(time_field)) if r.get(time_field) is not None else None,
+                            "alt": r.get(existing_col(at_fields.get("altitude"))) if existing_col(at_fields.get("altitude")) else None,
+                            "speed": r.get(existing_col(at_fields.get("speed"))) if existing_col(at_fields.get("speed")) else None,
+                            "heading": r.get(existing_col(at_fields.get("heading"))) if existing_col(at_fields.get("heading")) else None,
+                            "props": {k: v for k, v in r.items() if k not in (at_lng, at_lat)},
+                        }
+                        attach_attrs(pt, r, at_group_hint)
+                        at_points.append(pt)
+                    if len(at_points) < 2:
+                        continue
+                    tr_name = ""
+                    if at_name_field:
+                        for r in group_rows:
+                            if r.get(at_name_field):
+                                tr_name = str(r.get(at_name_field))
+                                break
+                    tr_id = str(group_rows[0].get(at_id_field) or "") if at_id_field else ""
+                    tr_id = tr_id or ek
+                    tr_type = str(group_rows[0].get(type_field) or "") if type_field else ""
+                    track = {
+                        "id": tr_id, "name": tr_name or tr_id,
+                        "category": tr_type, "type": tr_type,
+                        "unitKind": table_unit_kind or "other",
+                        "kind": table_unit_kind or tr_type or "other",
+                        "missionId": "",
+                        "points": at_points,
+                    }
+                    attach_symbol(track)
+                    attach_event_meta(track, tr_type)
+                    if at_single_group:
+                        attach_group_meta(track, at_single_group)
+                    attach_faction(track, group_rows[0], tr_id, at_single_group)
+                    attach_status_key(track, group_rows[0], at_group_hint)
+                    at_tracks.append(track)
+                    at_total_points += len(at_points)
+                    if at_total_points >= config.IPAGE_MAP_POINT_LIMIT:
+                        break
+                if at_tracks:
+                    return done({"kind": "tracks", "tracks": at_tracks,
+                                 "points": at_static_units, "units": at_static_units,
+                                 "circles": []})
 
     # ── 多坐标组：每组各出一批点（组名 + 组色区分，单组时不进入）──
     # ── 多坐标组：每组各出一批点（组名 + 组色区分）──
@@ -1273,9 +1431,10 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
                     "groupColor": str(g_entry.get("color") or
                                       group_colors[gi % len(group_colors)]),
                 }
+                attach_symbol(unit)
+                attach_event_meta(unit, type_val)
                 if not unit["type"]:
                     unit["type"] = unit["group"]
-                attach_symbol(unit)
                 attach_group_measures(unit, row, ge)
                 if ge:
                     attach_group_meta(unit, ge)
@@ -1357,6 +1516,7 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
             "props": props,
         }
         attach_symbol(unit)
+        attach_event_meta(unit, type_val)
         attach_group_measures(unit, row, single_group)
         if single_group:
             attach_group_meta(unit, single_group)
@@ -1364,6 +1524,25 @@ def build_geo_features(rows: List[Dict[str, Any]], columns: List[str],
         attach_faction(unit, row, acid, single_group)
         attach_status_key(unit, row, group_hint)
         points.append(unit)
+    # 注解声明 trackGroupKey 的非事件实体：同实体多条记录只保留最新一条（静态目标去重）
+    if annotated_track_keys and points \
+            and not field_resolver.is_event_unit_kind(table_unit_kind):
+        def _entity_key_of(u: Dict[str, Any]) -> str:
+            u_props = u.get("props") or {}
+            return "|".join(str(u_props.get(col) or "") for col in annotated_track_keys)
+
+        latest_by_key: Dict[str, Dict[str, Any]] = {}
+        for u in points:
+            k = _entity_key_of(u)
+            if not k.strip("|"):
+                continue
+            cur = latest_by_key.get(k)
+            if cur is None or str(u.get("time") or "") >= str(cur.get("time") or ""):
+                latest_by_key[k] = u
+        if latest_by_key:
+            keep_ids = {id(u) for u in latest_by_key.values()}
+            points = [u for u in points
+                      if not _entity_key_of(u).strip("|") or id(u) in keep_ids]
     indices = _thin_indices(len(points), config.IPAGE_MAP_POINT_LIMIT)
     units = [points[i] for i in indices]
     return done({"kind": "points", "tracks": [], "points": units,
@@ -1732,17 +1911,121 @@ def _parse_any_time(value: Any) -> Optional[str]:
         return None
 
 
+def _intraday_seconds(times: List[dt.datetime]) -> List[float]:
+    """把一条航迹的时刻映射为"当日 0 点起秒数"，跨零点累加一天保持单调递增。
+
+    与前端 page-kit.js 的 it.et（日内归一化）口径完全一致，保证时间轴与回放对齐。
+    """
+    out: List[float] = []
+    carry = 0.0
+    prev: Optional[float] = None
+    for t in times:
+        sec = (t - t.replace(hour=0, minute=0, second=0, microsecond=0)).total_seconds()
+        nts = sec + carry
+        if prev is not None and nts < prev:
+            carry += 86400.0
+            nts += 86400.0
+        prev = nts
+        out.append(nts)
+    return out
+
+
+def _is_short_sortie_tracks(track_times: List[List[dt.datetime]],
+                            span_seconds: float) -> bool:
+    """判断多日航迹是否属于"短时架次、多日分散"（中位单轨时长 ≤ 总跨度的 25%）。
+
+    飞机架次每架只飞几十分钟~几小时、多架次分散在多日 → 需日内叠加才能同时可见；
+    舰船等持续在场实体（中位时间窗接近总跨度）→ 保持真实日期轴，不丢日期语义。
+    """
+    if span_seconds <= 0:
+        return False
+    durations = [
+        abs((max(times) - min(times)).total_seconds())
+        for times in track_times if len(times) >= 2
+    ]
+    if not durations:
+        return False
+    durations.sort()
+    return durations[len(durations) // 2] <= span_seconds * 0.25
+
+
+def _build_day_overlay_timeline(track_times: List[List[dt.datetime]],
+                                other_geo_times: List[dt.datetime]) -> Optional[Dict[str, Any]]:
+    """跨多日航迹的日内叠加时间轴（虚拟日）。
+
+    多架次分散在多个自然日时，同一真实时刻只有少数飞机在空，且真实跨度会把桶宽
+    拉粗到小时级（每架次只闪 2~3 帧）。这里把全部航迹点与事件点映射为"当日 0 点起
+    秒数"叠加到同一个虚拟日上，再按桶数上限选最细档，保证每架次逐帧推进、多架同时可见。
+
+    时间轴中的 t 用"基准日（最早日期）+ 日内偏移"表示（与前端 dayNormalize 对齐），
+    label 只显示日内时刻 HH:MM；返回对象带 dayNormalized/baseDate 标记。
+    """
+    all_seconds: List[float] = []
+    all_real: List[dt.datetime] = []
+    for times in track_times:
+        ets = _intraday_seconds(times)
+        all_seconds.extend(ets)
+        all_real.extend(times)
+    for t in other_geo_times:
+        all_seconds.extend(_intraday_seconds([t]))
+        all_real.append(t)
+    if not all_seconds:
+        return None
+    base_date = min(all_real).date()
+    base_midnight = dt.datetime.combine(base_date, dt.time())
+    start_sec = min(all_seconds)
+    end_sec = max(all_seconds)
+    step = page_frame_step(end_sec - start_sec, config.IPAGE_TIMELINE_MAX_BUCKETS)
+
+    def to_text(offset: float) -> str:
+        d = base_midnight + dt.timedelta(seconds=int(round(offset)))
+        return d.strftime("%Y-%m-%d %H:%M:%S")
+
+    def fmt_label(offset: float) -> str:
+        # 末尾补帧落在非整分时刻时补秒，保证"真实时刻"可读
+        d = base_midnight + dt.timedelta(seconds=int(round(offset)))
+        return d.strftime("%H:%M:%S" if d.second else "%H:%M")
+
+    start_aligned = int(start_sec // step) * step
+    buckets: List[Dict[str, str]] = []
+    cur = start_aligned
+    while cur <= end_sec and len(buckets) < config.IPAGE_TIMELINE_MAX_BUCKETS:
+        buckets.append({"t": to_text(cur), "label": fmt_label(cur)})
+        cur += step
+    # 末尾补帧：对齐桶可能早于最晚航迹点/事件时刻，不补则末刻事件永远等不到自己的帧
+    tail_sec = float(int(round(end_sec)))
+    if buckets and buckets[-1]["t"] != to_text(tail_sec) \
+            and len(buckets) < config.IPAGE_TIMELINE_MAX_BUCKETS:
+        buckets.append({"t": to_text(tail_sec), "label": fmt_label(tail_sec)})
+    if len(buckets) < 2:
+        return None
+    return {
+        "granularity": _BUCKET_NAMES.get(step, f"{step}s"),
+        "bucketSeconds": step,
+        "startTime": buckets[0]["t"],
+        "endTime": buckets[-1]["t"],
+        "buckets": buckets,
+        "sources": {"geo": True, "timeseries": False},
+        "dayNormalized": True,
+        "baseDate": base_date.strftime("%Y-%m-%d"),
+    }
+
+
 def build_page_timeline(entries: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """汇总所有时间源，生成页面级统一时间轴（bundle.timeline）。
 
     时间源：
     1. mode=timeseries 数据集的 bucketKey；
     2. 地理明细的航迹点 / 事件点时刻。
-    桶宽取各源所需的最细档位，再收敛到 ≤ IPAGE_TIMELINE_MAX_BUCKETS。
+    跨多日纯航迹（无 timeseries 桶数据）走"日内叠加"虚拟日轴；
+    其余场景桶宽取各源所需的最细档位，再收敛到 ≤ IPAGE_TIMELINE_MAX_BUCKETS。
     只有一个桶时返回 None（时间轴无意义）。
     """
     moments: List[dt.datetime] = []
     geo_moments: List[dt.datetime] = []
+    ts_moments: List[dt.datetime] = []
+    track_times: List[List[dt.datetime]] = []
+    other_geo_times: List[dt.datetime] = []
     step_hint = 0
     has_geo = False
     has_ts = False
@@ -1755,17 +2038,26 @@ def build_page_timeline(entries: List[Dict[str, Any]]) -> Optional[Dict[str, Any
             for row in entry.get("rows") or []:
                 t = _parse_any_time(row.get("bucketKey"))
                 if t:
-                    moments.append(dt.datetime.fromisoformat(t))
+                    v = dt.datetime.fromisoformat(t)
+                    ts_moments.append(v)
+                    moments.append(v)
         geo = entry.get("geoFeatures") or {}
         for tr in geo.get("tracks") or []:
+            times: List[dt.datetime] = []
             for p in tr.get("points") or []:
                 t = _parse_any_time(p.get("time"))
                 if t:
-                    geo_moments.append(dt.datetime.fromisoformat(t))
+                    v = dt.datetime.fromisoformat(t)
+                    times.append(v)
+                    geo_moments.append(v)
+            if times:
+                track_times.append(times)
         for u in (geo.get("units") or geo.get("points") or []):
             t = _parse_any_time(u.get("time"))
             if t:
-                geo_moments.append(dt.datetime.fromisoformat(t))
+                v = dt.datetime.fromisoformat(t)
+                other_geo_times.append(v)
+                geo_moments.append(v)
         if geo.get("tracks") or geo.get("units") or geo.get("points"):
             has_geo = True
 
@@ -1777,13 +2069,19 @@ def build_page_timeline(entries: List[Dict[str, Any]]) -> Optional[Dict[str, Any
     span = (end_raw - start_raw).total_seconds()
 
     # 桶宽选择：
-    # 1. 单日态势（有地理时间点）按目标帧数选档，避免采样过密，保证逐帧显示；
-    # 2. 跨多日/纯时序沿用"各时间源最细档位 + 桶数上限收敛"，不改变历史页面行为；
-    # 3. 配置 IPAGE_TIMELINE_BUCKET 可强制覆盖（排障用）。
+    # 1. 跨多日"短时架次"（≥2 条航迹、≥2 个自然日、无 timeseries 桶数据、中位单轨时长
+    #    ≤ 总跨度 25%）→ 日内叠加虚拟日轴；持续在场实体（如舰船）保持真实日期轴；
+    # 2. 单日态势（有地理时间点）按目标帧数选档，避免采样过密，保证逐帧显示；
+    # 3. 跨多日/纯时序沿用"各时间源最细档位 + 桶数上限收敛"，不改变历史页面行为；
+    # 4. 配置 IPAGE_TIMELINE_BUCKET 可强制覆盖（排障用）。
     forced = config.IPAGE_TIMELINE_BUCKET
     same_day = start_raw.date() == end_raw.date()
     if forced not in (None, "", "auto"):
         step = bucket_step_for(forced, span)
+    elif geo_moments and not ts_moments and len(track_times) >= 2 \
+            and len({m.date() for m in geo_moments}) > 1 \
+            and _is_short_sortie_tracks(track_times, span):
+        return _build_day_overlay_timeline(track_times, other_geo_times)
     elif same_day and geo_moments:
         step = page_frame_step(span, config.IPAGE_TIMELINE_TARGET_FRAMES)
     else:

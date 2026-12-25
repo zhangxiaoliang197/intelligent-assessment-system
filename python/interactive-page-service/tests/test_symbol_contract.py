@@ -71,6 +71,29 @@ class SymbolContractTest(unittest.TestCase):
             self.assertIn(kind, field_resolver.ENTITY_KIND_TO_UNIT,
                           f"实体大类 {kind} 缺少 unitKind 映射")
 
+    def test_event_kind_is_generic_not_strike(self):
+        """event 大类统一映射为通用事件，不再一律压成 event_strike。"""
+        self.assertEqual(field_resolver.ENTITY_KIND_TO_UNIT["event"], "event")
+        self.assertTrue(field_resolver.is_event_unit_kind("event"))
+        self.assertTrue(field_resolver.is_event_unit_kind("event_strike"))
+
+    def test_event_labels_match_schema(self):
+        """事件符号的事件中文名与 semantic-schema.json 的 symbolMeta.eventLabel 一致。"""
+        symbols = self.schema["$defs"]["symbolMeta"]["symbols"]
+        for symbol_key, family in semantic_vocab.EVENT_SYMBOL_FAMILIES.items():
+            expected = semantic_vocab.EVENT_FAMILIES[family]["label"]
+            self.assertEqual(symbols[symbol_key].get("eventLabel"), expected,
+                             f"符号 {symbol_key} 的 eventLabel 与 Python 事件家族不一致")
+
+    def test_event_visual_of_priority(self):
+        """事件视觉解析：符号优先，旧 unitKind 兼容，无线索回落打击事件。"""
+        self.assertEqual(field_resolver.event_visual_of("radar", "event", ""),
+                         ("detect", "探测事件", "radar"))
+        self.assertEqual(field_resolver.event_visual_of("", "event_strike", ""),
+                         ("strike", "打击事件", "boom"))
+        self.assertEqual(field_resolver.event_visual_of("magnifier", "event", "自定义侦察"),
+                         ("recon", "自定义侦察", "magnifier"))
+
     def test_skill_profile_mapping_covers_new_kinds(self):
         for kind in ("sea_surface", "sea_subsurface", "land_unit", "land_equipment",
                      "installation", "space", "sensor", "event"):

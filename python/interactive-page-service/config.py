@@ -54,7 +54,7 @@ IPAGE_CHART_ROW_LIMIT = max(10, min(int(os.getenv("IPAGE_CHART_ROW_LIMIT", "1000
 # 单个明细数据集（地图/表格）行数上限，超出确定性抽稀/截断
 IPAGE_DETAIL_ROW_LIMIT = max(50, min(int(os.getenv("IPAGE_DETAIL_ROW_LIMIT", "3000")), 10000))
 # 地图可渲染点/航迹点上限（超过由抽稀器压缩；表格仍可保留 detail 上限）
-IPAGE_MAP_POINT_LIMIT = max(100, min(int(os.getenv("IPAGE_MAP_POINT_LIMIT", "2000")), 8000))
+IPAGE_MAP_POINT_LIMIT = max(100, min(int(os.getenv("IPAGE_MAP_POINT_LIMIT", "4000")), 8000))
 # 送给 LLM 的单个数据集行数上限（明细数据在证据摘要之外的采样行）
 IPAGE_LLM_EVIDENCE_ROWS = max(0, min(int(os.getenv("IPAGE_LLM_EVIDENCE_ROWS", "200")), 2000))
 # 送给 LLM 的数据包 JSON 字符上限（超出先压缩长文本，再降采样）
